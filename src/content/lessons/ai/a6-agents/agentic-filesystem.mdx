@@ -1,0 +1,398 @@
+---
+summary: 'An agentic filesystem is a set of file tools the agent calls, plus a storage backend you can swap. The agent sees only paths. The expert point is that the same operation has different costs and guarantees on each backend, and that permissions belong on the mount, not in the prompt.'
+requires: ['ai/a6-agents/tool-design', 'ai/a6-agents/agent-memory', 'ai/a6-agents/long-running-context']
+---
+
+import Callout from '../../../../components/lesson/Callout.astro';
+import Quiz from '../../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../../components/lesson/Diagnose.tsx';
+import Ai6FsRoute from '../../../../components/anim/lessons/Ai6FsRoute.tsx';
+import Ai6FsMatrix from '../../../../components/anim/lessons/Ai6FsMatrix.tsx';
+
+## The problem
+
+Your support agent needs three kinds of data. Customer uploads sit in Amazon Simple Storage Service (S3), a cloud service that keeps files as objects under names called keys. Case notes sit in a database. Scratch files for a script sit on the disk of a sandbox, a locked box where the agent's code runs.
+
+Without one interface, the agent gets three tool sets. One tool reads an S3 object. One runs a database query. One reads a file in the box. Each has its own arguments, its own error style, and its own way to say "read this". Every tool definition also costs tokens on every call, as the [Tool Design for Agents](/learn/ai/a6-agents/tool-design/) lesson showed.
+
+You want one small set of verbs that works for all three places. Every developer already knows the verbs: list a folder, read a file, search, change a file. Behind them you want to be free to swap the place where the data lives.
+
+## What an agentic filesystem is
+
+An **agentic filesystem** is two things put together.
+
+1. A fixed set of file tools that the agent calls: `ls`, `read`, `write`, `edit`, `glob`, `grep`. `glob` finds paths by a name pattern such as `*.md`. `grep` finds lines by a text pattern.
+2. A **backend** you can swap. The backend is the place where the data really lives.
+
+The agent sees only paths. The data can live in the memory of the agent run, in a local folder, in S3, in a database, or in another service.
+
+The everyday picture is a wall socket. The plug has one shape. Behind the wall, the power may come from coal, wind, or a battery. The lamp does not care. Here the agent is the lamp, the tools are the plug shape, and the backend is whatever is behind the wall.
+
+A word you will meet: a **virtual filesystem** is a layer that looks like a filesystem to its user but is not the real disk. Each path in it is answered by some other code.
+
+There is no standard definition and no standards body. We teach the common pattern that shows up across real projects:
+
+- **Deep Agents** is LangChain's open-source library for agents. It exposes the file tools and lets you plug in backends.
+- **AgentFS** from Turso keeps an agent's files and state in one SQLite database. SQLite is a database that lives in a single file.
+- **AFS** is an open-source project. Its README calls it "a virtual filesystem abstraction that gives AI agents a unified, path-based interface to any data source". It stretches the Unix idea "everything is a file" to "everything is context".
+- **ChromaFs** is a virtual filesystem that Mintlify built for its documentation assistant. It is our main example.
+
+One more thing to keep separate. Agents often write big tool results to files so the results stay out of the context window. That is a **use** of an agentic filesystem. It is not the definition. We come back to it near the end.
+
+## The contract the model sees
+
+The model needs a short, strict description of each tool. Here is what each tool does and the guard that makes it safe for a model.
+
+| Tool | What it does | Guard to build in |
+|---|---|---|
+| `ls` | Lists the names in a folder | Cap the number of names it returns |
+| `read` | Returns a file, or a range of lines | Accept a start and end line so the model never loads a huge file by accident |
+| `glob` | Finds paths that match a name pattern | Cap the output |
+| `grep` | Finds lines that match a text pattern | Cap the output and say what was dropped |
+| `write` | Creates a file or replaces it | Check the path and the mount mode first |
+| `edit` | Replaces exact old text with new text | Fail with advice when the old text is not found exactly once |
+| `delete` | Removes a file | Optional. Leave it out of the tool list if the backend cannot do it |
+
+Three details are worth learning.
+
+**A line range on `read`.** Anthropic's text editor tool has the same shape. Its `view_range` is "an array of two integers specifying the start and end line numbers to view", and `-1` for the end line "means read to the end of the file". A model that can ask for lines 100 to 120 does not have to pull a whole 10,000-line file into its window. The [Context Management for Long-running Agents](/learn/ai/a6-agents/long-running-context/) lesson explains why that matters.
+
+**Edit is an exact replace.** The same Anthropic tool says the old text "must match exactly, including whitespace and indentation". Think of find and replace in an editor. If the old text appears twice, which one do you mean? Our design rule is to fail when the old text is found zero times or two or more times, and to say so in the error. We did not check how Anthropic's tool treats several matches, so this is our rule, not a quoted fact.
+
+**Errors are results, not exceptions.** Deep Agents tells backend authors: "Do not raise exceptions". The reason is simple. The model reads results. An exception skips the model and breaks the loop. An error result such as `edit failed: old text found 3 times in /notes/a.md. Include more surrounding lines.` lets the model fix its own call. That is the "fail with advice" habit from the tool design lesson.
+
+The contract is the same for every backend. That is the point of the whole pattern.
+
+## The contract your code implements
+
+The model sees tools. Your code implements a **protocol**, which is a list of methods a backend class must have. Deep Agents calls its list `BackendProtocol`. It requires `ls`, `read`, `grep`, `glob`, `write`, and `edit`. The method `delete` is optional, and the model never sees it if the backend does not support it. A sandbox variant adds an `execute` method that runs a shell command.
+
+Here is a sketch in the same spirit. It is ours, so the names differ from the real library.
+
+```python title="backend_protocol.py"
+from dataclasses import dataclass
+from typing import Protocol
+
+
+@dataclass
+class Result:
+    ok: bool
+    text: str = ""    # what the model sees on success
+    error: str = ""   # advice for the model, never a stack trace
+
+
+class Backend(Protocol):
+    def ls(self, path: str) -> Result: ...
+    def read(self, path: str, start: int = 1, end: int = -1) -> Result: ...
+    def write(self, path: str, content: str) -> Result: ...
+    def edit(self, path: str, old: str, new: str) -> Result: ...
+    def glob(self, pattern: str) -> Result: ...
+    def grep(self, pattern: str, path: str = "/") -> Result: ...
+    # delete(path) is optional. If a backend lacks it, do not offer the tool.
+```
+
+Every method returns a `Result`. A failure sets `ok=False` and puts advice in `error`. Nothing raises.
+
+Deep Agents ships several backends. They show how far apart the places can be.
+
+| Backend | Where the files live | Note |
+|---|---|---|
+| State | In the agent's run state, per thread | A thread is one conversation. "Files are not shared across threads." |
+| Filesystem | Real files under a root folder | Changes are "permanent and irreversible" |
+| Local shell | Real files, plus shell commands on the host | Powerful, so risky |
+| Store | A durable key-value store, which can be Redis (a fast in-memory store), Postgres, or a cloud service | Survives across threads |
+| Composite | A router that picks another backend by path prefix | Covered below |
+
+## Three real backends behind one interface
+
+### One SQLite file
+
+AgentFS puts everything an agent touches into one SQLite file. The Turso blog says it keeps "every file it creates, every piece of state it stores, every tool it invokes". Files are a virtual filesystem. State is a key-value table. Tool calls are "a single append-only table", so you can look back at what the agent did.
+
+Because it is one file, you can copy it. The blog's example is `cp agent.db snapshot.db`, and you can "query your agent's complete history with SQL". The README says it can mount on the host as a normal folder. The project is in beta. We use it as an example of a design, not as a recommendation.
+
+### Bytes in an object store, search in a database
+
+MongoDB describes a version for Deep Agents. The file bytes stay in an object store such as S3. A MongoDB Atlas database holds path data, chunks of text, embeddings, and search indexes. An embedding is a list of numbers that stands for the meaning of a piece of text. Atlas answers `grep`, `glob`, and `ls`. The calls `read`, `write`, and `edit` go directly to the object store.
+
+This split has a catch. MongoDB says search "may lag until synchronization and search indexes are completed". So a file the agent just wrote can be missing from `grep` for a while. This is vendor material, but the idea holds for any index that sits beside the data. The [Freshness and Index Updates](/learn/ai/a5-rag/freshness-updates/) lesson covers it.
+
+### A read-only docs tree on a vector database
+
+This is the best production story, so we spend more time on it.
+
+Mintlify runs a documentation assistant. Its first design was RAG (retrieval-augmented generation, which means looking up pieces of text and pasting them into the prompt). The team says the assistant "could only retrieve chunks of text that matched a query". A chunk is a small piece of a page, cut so it can be searched. When the answer was spread across several pages, the assistant "was stuck".
+
+The obvious fix is to give the assistant a real filesystem in a sandbox, so it can run `grep` and `cat` on the docs. Mintlify says that fails for a user who is "staring at a loading spinner". It also says micro virtual machines, which are small computers simulated by software, "introduced a serious infrastructure bill".
+
+Their answer is ChromaFs. In their words, it is "a virtual filesystem that intercepts" shell commands such as `ls` and `cat` and "translates them into queries against that same database". The database already holds the docs as chunks in a vector database, which stores text as lists of numbers so it can find text by meaning (see [Vector Databases and Filters](/learn/ai/a5-rag/vector-db-filters/)). ChromaFs is built on just-bash, a TypeScript version of bash from Vercel Labs. It has "a pluggable IFileSystem interface", which is the swap point. Here is how each tool maps:
+
+- **`ls`, `cd`, `find`.** The directory tree is stored "as a gzipped JSON document". These commands "resolve in local memory with no network calls".
+- **`cat`.** It "fetches all chunks with a matching page slug, sorts by chunk_index, and joins them into the full page". A slug is the short name of a page in its address.
+- **`grep`.** It runs in two passes. Pass one is a coarse filter: a database query using `$contains` for fixed text or `$regex` for patterns. A regex is a pattern language for text. The matching chunks are then prefetched, which means copied ahead of time, into a Redis cache. Pass two is a fine filter: the real `grep` runs over those cached chunks in memory.
+- **Writes.** "Every write operation throws an EROFS" error. EROFS means "read-only file system". The docs tree is read-only on purpose.
+
+On cost, Mintlify makes a company claim: the p90 session creation time dropped from about 46 seconds to about 100 milliseconds. "p90" means 9 out of 10 sessions start at least that fast. Treat it as a claim from one company, measured their way.
+
+Notice what the agent never learns. It does not know there is a database, a cache, or chunks. It only sees paths and the six tools.
+
+## The mount table
+
+Now the swap point for your own system. A **router** is a small piece of code that looks at the start of a path, called its **prefix**, and picks a backend. **Mounting** a backend means attaching it at a prefix. It is like plugging in a memory stick: its files show up at one place in the tree.
+
+Deep Agents' router is called `CompositeBackend`. It "routes file operations to different backends based on path prefix". Example prefixes are `/memories/` and `/workspace/`. When two prefixes both match, "Longer prefixes win". The list of prefixes and backends is a **mount table**. Here is one for the support agent. It is ours, as a design sketch.
+
+| Prefix | Backend | Mode | Why |
+|---|---|---|---|
+| `/workspace` | Disk inside the sandbox | read and write | Scratch space for code |
+| `/uploads` | S3 bucket | read only | Customer files that the agent must not change |
+| `/memories` | Database table | read and write | Notes that must survive sessions (see [Memory](/learn/ai/a6-agents/agent-memory/)) |
+| `/skills` | Versioned store | read only | Procedures that people reviewed (see [Skills](/learn/ai/a6-agents/skills/)) |
+
+Build one table for each tenant, so the namespace the agent sees is always one customer's data. Here is the router in code.
+
+```python title="router.py"
+import posixpath
+from dataclasses import dataclass
+
+
+@dataclass
+class Mount:
+    backend: "Backend"
+    mode: str  # "ro" or "rw"
+
+
+def build_mounts(tenant_id: str) -> dict[str, Mount]:
+    return {
+        "/workspace": Mount(DiskBackend(f"/sandbox/{tenant_id}"), "rw"),
+        "/uploads": Mount(S3Backend("user-uploads", prefix=tenant_id), "ro"),
+        "/memories": Mount(NotesBackend(table="notes", tenant=tenant_id), "rw"),
+        "/skills": Mount(VersionedStore("skills", ref="reviewed"), "ro"),
+    }
+
+
+def route(mounts: dict[str, Mount], path: str, writing: bool) -> tuple[Backend, str]:
+    clean = posixpath.normpath(path)  # resolves ".." and "//"
+    if not clean.startswith("/"):
+        raise PermissionError("path must be absolute")
+    hits = [p for p in mounts if clean == p or clean.startswith(p + "/")]
+    if not hits:
+        raise PermissionError(f"no mount for {clean}")
+    prefix = max(hits, key=len)  # longer prefix wins
+    mount = mounts[prefix]
+    if writing and mount.mode == "ro":
+        raise PermissionError(f"{prefix} is read-only")
+    return mount.backend, clean.removeprefix(prefix) or "/"
+```
+
+The function catches the `PermissionError` and turns it into an error `Result` for the model. A path such as `/memories/../uploads/id.png` is cleaned first, so the router sees what it really points to. The [Memory](/learn/ai/a6-agents/agent-memory/) lesson covers the same check. Decode URL-encoded characters before you call `normpath`.
+
+### Permissions live on the mount
+
+This is the first of the two expert ideas. Where does the rule "this user may not read the pricing pages" belong?
+
+You can write it in the prompt: "Do not open the pricing pages." That is a sign on an open door. A model can be talked out of it, or it can make a mistake. A rule on the mount is a locked door. The agent has no path to the pages, so no wording can reach them.
+
+ChromaFs does exactly this. It "prunes slugs using the current user's session token". The agent "can't access or even reference a path that was pruned". The tree the agent sees is already the tree this user may see. Deep Agents has the same idea in two forms. It has permission rules that control which files and directories the agent can read or write, and a `virtual_mode=True` setting with a `root_dir` to restrict paths. The [Permissions in Retrieval](/learn/ai/a5-rag/retrieval-permissions/) lesson shows the same rule for search results.
+
+### Follow one call
+
+Watch two calls go through a router. The first is the `grep` on ChromaFs. The second is a `read` that goes to a different backend. The run is scripted and illustrative.
+
+<Ai6FsRoute client:visible />
+
+## Same operation, different cost
+
+This is the second expert idea. The tools look the same on every backend. The work behind them does not.
+
+A **leaky abstraction** is an interface that hides a detail, but the detail still shows through in speed, cost, or failure. A light switch hides the wiring. It does not hide a blown fuse. In a filesystem, `rename` hides the machinery behind it. On one backend it is one safe step. On another it is two steps that can stop in the middle.
+
+The grid below shows six operations on three kinds of backend. Select a cell to see the real call and where the interface leaks. Each cell says where its claim comes from. Some cells are our own design reading, because a vendor doc does not exist for them.
+
+<Ai6FsMatrix client:visible />
+
+Four lessons come out of the grid.
+
+**Rename can be two calls.** In an S3 general purpose bucket there is no rename. The backend copies the object to the new key and then deletes the old one. A crash in between leaves both. The S3 docs say that S3 Express One Zone, a storage class for directory buckets, is "the only storage class that supports `RenameObject`", and that it can "atomically rename an existing object in a directory bucket". Atomic means all or nothing. The Diagnose puzzle below uses this.
+
+**Two writers need a guard.** S3 supports conditional writes. A request can carry `If-Match`, which means "write only if the object is still the version I read", or `If-None-Match`, which means "write only if no object has this key yet". When the condition fails, S3 returns "412 Precondition Failed". On a local disk nothing stops a second writer by default. On a database you add a version column and check it yourself.
+
+**A search can show old data.** S3 has strong read-after-write consistency: after a successful PUT, a GET or list request sees it. A search index beside the bucket may not. MongoDB's note says it may lag.
+
+**A range is in bytes, a request is in lines.** S3's `GetObject` takes a `Range`, "the specified byte range of an object", and only one range per request. The model asks for lines 100 to 120. Someone must turn lines into bytes.
+
+What do you do about the leaks? Put them where the model can see them.
+
+- Say in the tool description which mounts are read-only and which are slow.
+- Return conflict errors as results, with the next step: "File changed since you read it. Read again, then retry."
+- Hide a tool when a backend cannot do it safely, as the optional `delete` does.
+- Cap `grep` and `ls`, and say what was dropped.
+
+## What people use it for
+
+Offloading big results is the best-known use. It is one of several.
+
+- **Offload big tool results.** Deep Agents writes large tool results under `/large_tool_results/` in the backend. Cursor writes tool output, chat history, terminal output, and tool descriptions from MCP (the Model Context Protocol, a standard way to connect tools) to files. Cursor claims that in an A/B test this cut total agent tokens by 46.9% in runs that called an MCP tool. That is a company claim.
+- **Restorable compression.** Manus, an agent product, says its compression is "always designed to be restorable". A web page can be dropped from the context "as long as the URL is preserved". A document can be dropped "if its path remains available". The path is the receipt.
+- **A plan file.** Manus tends to create a `todo.md` file and update it step by step. Rewriting it puts the goals at the end of the context. See [Planning](/learn/ai/a6-agents/planning/).
+- **Memory.** The memory tool is a file tool over `/memories`. See [Memory](/learn/ai/a6-agents/agent-memory/).
+- **Skills.** A skill is a folder of files. See [Skills](/learn/ai/a6-agents/skills/).
+- **Subagent handoffs.** A subagent can leave its full findings in a file and return only a short summary and the path. See [Subagents](/learn/ai/a6-agents/subagents/).
+
+## State and concurrency
+
+An agent that changes files needs a way back. Plan one snapshot per step, so you can roll back.
+
+- AgentFS copies one file.
+- On S3, turn on versioning, which keeps older copies of an object.
+- In a database, keep a version column on each row.
+- On a disk, use Git or an overlay layer that holds changes apart from the original.
+
+Then pick one rule for writers: **one writer per path**. When parallel subagents work, each one writes to its own path, and a merge step joins the results. Where two writers truly must share a path, use a conditional write or a version check, as in the grid above.
+
+## Safety
+
+Deep Agents is blunt about the risk: "Agents can read any accessible file, including secrets." So the defaults matter.
+
+- Clean every path in the router, as in the code above.
+- Make mounts read-only unless the agent must write there.
+- Set a size limit on each mount, so one run cannot fill a disk.
+- Treat file contents as untrusted input. A file can hold text that tries to steer the model. See [Prompt Injection, Direct and Indirect](/learn/ai/a10-safety/prompt-injection/).
+- Review a diff, which is a list of changes, before a change reaches the real target.
+- Keep secrets out of every mount. See [Tool Permissions and Least Privilege](/learn/ai/a10-safety/tool-permissions/).
+
+The box that runs the code is a separate topic. The [Sandboxes and Code Execution](/learn/ai/a7-agents-prod/sandboxes-code-execution/) lesson covers it.
+
+## When not to use it
+
+A fake filesystem has a cost. Arize ran a study, and they are a vendor, so read it as one data point. They asked 10 questions, 10 times each. A Postgres-backed filesystem was right 93 times in 100, and a plain SQL skill was right 99 times in 100. Their conclusion: the SQL skill "avoided the maintenance cost of recreating filesystem semantics". They add: "every time you fake a filesystem, you sign up to maintain one". They also note that every doc read is "a database round-trip dressed as a shell verb".
+
+So use judgment.
+
+- Questions that are really structured, such as totals and joins, get a SQL tool.
+- Small, fixed tasks get one custom tool.
+- A very large body of code needs an index beside `grep`. The [AI Coding Agent](/learn/ai/a13-cases/coding-agent/) case study compares search with an index.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose it when |
+|---|---|---|---|
+| One tool set per data source | Each tool fits its source | Many definitions, many error styles | One or two sources, fixed tasks |
+| Agentic filesystem with swappable backends | One short interface, easy to swap storage | Leaks, and code to maintain per backend | Many sources, or storage that may change |
+| Read-only mounts by default | Safe, nothing to undo | The agent cannot save its work there | Reference data such as docs and uploads |
+| A router with prefixes | One namespace per tenant, rules on the mount | A router that must be correct | More than one backend |
+| Fake files over a database | Familiar tools over existing data | Each call can be a round trip, plus upkeep | The agent must explore text |
+| SQL tool instead | Exact answers, no emulation | Only fits structured data | Totals, filters, joins |
+
+## Interview lens
+
+<Callout type="tip">
+Say: "An agentic filesystem is a fixed set of file tools plus a backend I can swap. The agent sees paths only. I route by path prefix with a mount table, longest prefix wins. Each mount has a mode, and permissions live there, not in the prompt, so a path the user may not see never reaches the agent. I know the abstraction leaks: rename on a general purpose S3 bucket is copy then delete, search indexes can lag, and two writers need a conditional write. I put those leaks in tool descriptions and error results. For structured questions I would use a SQL tool instead."
+</Callout>
+
+<Callout type="mistake">
+Do not say "we just gave the agent a filesystem" as if all backends behave alike. Do not guard private data with a sentence in the prompt. Do not claim that S3 has no rename at all: general purpose buckets have none, and directory buckets in S3 Express One Zone do. And do not state a company claim, such as a start time or a token saving, as a general fact.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Two teams build an agentic filesystem. One uses a local folder. The other uses a database. What stays the same for the agent?',
+      options: [
+        'The speed of every operation it calls',
+        'The safety of two writers on one path',
+        'The tools and paths that it sees',
+        'The cost of a grep over a big tree',
+      ],
+      answer: 2,
+      explain: 'The pattern fixes the tools and the paths, and lets the backend change. Speed, write safety, and grep cost all differ by backend. That difference is the leak.',
+    },
+    {
+      q: 'A user must not see the pricing pages. Where should the rule that hides them live?',
+      options: [
+        'On the mount, so the paths never reach the agent',
+        'In the system prompt, as a polite request not to open them',
+        'In the tool description, as a warning that the model reads',
+        'In the answer step, by deleting any price text afterwards',
+      ],
+      answer: 0,
+      explain: 'A rule on the mount removes the path, so no wording can reach the pages. A prompt or a warning asks the model to behave, and the model can slip. Cleaning the answer afterwards comes too late, because the agent has already read the text.',
+    },
+    {
+      q: 'ChromaFs runs grep in two passes. Why is the first pass not enough on its own?',
+      options: [
+        'It needs the user token before it can read any chunk',
+        'It writes the matches back to the pages it searched',
+        'It must run in a sandbox, and sandboxes start slowly',
+        'It finds chunks that might match, not exact lines',
+      ],
+      answer: 3,
+      explain: 'The database query is a coarse filter that returns chunks which may hold a match. The exact lines come from the second pass in memory. The first pass does not write anything, and it does not need a sandbox.',
+    },
+    {
+      q: 'Right after the agent writes a new file, a grep over a search index beside an object store does not list it. What is the likely cause?',
+      options: [
+        'S3 returns old data after every PUT request',
+        'The index may lag behind writes until it syncs',
+        'The router picked the wrong backend for the path',
+        'Grep cannot match text inside a file that is new',
+      ],
+      answer: 1,
+      explain: 'MongoDB says search may lag until synchronization finishes. S3 itself gives strong read-after-write consistency after a PUT, so it does not return old data. The router and the file age are not the cause.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="ai6-fs-rename-crash"
+  title="Two files after a crash"
+  scenario="Illustrative case. An agent renames draft.md to final.md in a general purpose S3 bucket. The process crashes partway. After a restart, the bucket holds both objects, and the agent is confused."
+  facts={[
+    'backend: S3 general purpose bucket',
+    'call 1: CopyObject draft.md -> final.md   ok',
+    'call 2: DeleteObject draft.md             never ran (crash)',
+    'listing now: draft.md, final.md',
+  ]}
+  steps={[
+    {
+      prompt: 'Which backend property caused the two files?',
+      options: [
+        'S3 returned stale data after the write',
+        'The agent used the wrong tool name',
+        'A rename here is two calls with no atomic step',
+        'The bucket had no room for the new key',
+      ],
+      answer: 2,
+      explain: 'General purpose buckets have no rename. The backend copies, then deletes, and a crash between the calls leaves both keys. S3 gives strong read-after-write consistency, so stale data is not the cause, and the copy succeeded.',
+    },
+    {
+      prompt: 'Which fix is safest?',
+      options: [
+        'Delete the old key first, then copy the new key afterwards',
+        'Copy with If-None-Match, delete the old key, and make each step repeatable',
+        'Add a prompt line that tells the model to avoid any crash',
+        'Turn on strong consistency for the bucket to close the gap',
+      ],
+      answer: 1,
+      explain: 'A create-only write cannot overwrite a newer final.md, and a repeatable delete makes a retry safe after a crash. Deleting first can lose the data. A prompt cannot stop a crash. S3 already has strong consistency. Another option is a directory bucket, which has an atomic RenameObject.',
+    },
+  ]}
+/>
+
+## Further reading
+
+- [LangChain: Deep Agents backends](https://docs.langchain.com/oss/python/deepagents/backends)
+- [Mintlify: How we built a virtual filesystem for our assistant](https://www.mintlify.com/blog/how-we-built-a-virtual-filesystem-for-our-assistant)
+- [Turso: AgentFS](https://turso.tech/blog/agentfs)
+- [AFS project README on GitHub](https://github.com/AIGNE-io/afs)
+- [MongoDB: a virtual filesystem for Deep Agents](https://www.mongodb.com/company/blog/technical/vfs-langchain-deep-agents-searchable-filesystem-agents)
+- [Arize: PostgresFS vs SQL skills](https://arize.com/blog/postgresfs-vs-sql-skills-ai-agent-filesystem/)
+- [Manus: Context engineering for AI agents](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus)
+- [Cursor: Dynamic context discovery](https://cursor.com/blog/dynamic-context-discovery)
+- [Anthropic: Text editor tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool)
+- [Amazon S3: Conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+- [Amazon S3: Renaming objects in directory buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-rename.html)

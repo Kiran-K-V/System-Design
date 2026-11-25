@@ -6,7 +6,7 @@ Date of research: 2026-10-14. Decisions applied: 2026-10-15 and 2026-10-16 (see 
 
 ## Summary: lessons per module
 
-Core path: **119 lessons** (A0 to A15). Electives: **28 lessons** (E1 to E3, optional). Total: **147**.
+Core path: **120 lessons** (A0 to A15). Electives: **28 lessons** (E1 to E3, optional). Total: **148**.
 
 | Part | Module | Title | Lessons |
 |---|---|---|---|
@@ -16,7 +16,7 @@ Core path: **119 lessons** (A0 to A15). Electives: **28 lessons** (E1 to E3, opt
 | Building with models | A3 | LLM APIs and Integration | 10 |
 | Building with models | A4 | Context Engineering | 7 |
 | Building with models | A5 | Retrieval and RAG | 10 |
-| Agents | A6 | Agent Foundations | 11 |
+| Agents | A6 | Agent Foundations | 12 |
 | Agents | A7 | Agents in Production | 10 |
 | Quality and trust | A8 | Evals | 9 |
 | Quality and trust | A9 | Observability and LLMOps | 7 |
@@ -94,7 +94,7 @@ The 10 gaps come from section (b) of `1-platforms.md`.
 |---|---|---|---|
 | 1 | Eval-driven design | Eval plan is step 2 of the A0 method. Every case ends with an eval section. A8 teaches the full method, including agent trajectory evals and simulated users | A0.2, A8.1 to A8.9, all A13 |
 | 2 | Cost as a design constraint | Dollar-per-request model in A2 and A3.9. Cost levers in A2.5, A4, and A9.2. Every case has a cost table | A2.4, A2.7, A3.9, A9.2, all A13 |
-| 3 | Agent system design | Loop, graphs, tools, MCP, memory, durable runtime, loop control, approvals, sandboxes, identity, multi-agent, agent UX | A6.1 to A6.11, A7.1 to A7.10, A13.4 to A13.9 |
+| 3 | Agent system design | Loop, graphs, tools, MCP, memory, durable runtime, loop control, approvals, sandboxes, identity, multi-agent, agent UX | A6.1 to A6.12, A7.1 to A7.10, A13.4 to A13.9 |
 | 4 | LLM serving at scale | Intuition for builders in A2. Mechanisms in elective E3. A platform drill in A13.2 | A2.1 to A2.7, E3.1 to E3.8, A13.2 |
 | 5 | Rollout of AI features | A/B, shadow, canary, rollback, version pinning | A8.7, A8.8, A9.3, A9.6, E1.8 |
 | 6 | Feedback pipelines | Logs to evals to training data, with a build lesson | A8.9, A11.5, A13.1 (eval-platform drill) |
@@ -529,7 +529,7 @@ _Ten lessons, trimmed from twelve. GraphRAG stays as one lesson._
 
 #### A6. Agent Foundations
 
-_Eleven lessons. Agents are the core of the track._
+_Twelve lessons. Agents are the core of the track._
 
 **A6.1 agent-loop: The Agent Loop**
 - requires: A3.4, A0.3
@@ -608,6 +608,29 @@ _Eleven lessons. Agents are the core of the track._
 - Animate: Agent with 30 skills; a task arrives and one skill body loads. Second: context size with skills vs one big prompt.
 - Prove it: Diagnose. An agent prompt holds 40K tokens of rarely used procedures. Redesign it.
 - Src: [A11]. UNVERIFIED in notes: Agent Skills spec; writer must source the primary doc.
+
+**A6.12 agentic-filesystem: The Agentic Filesystem**
+- requires: A6.5, A6.7, A6.9
+- Added: 2026-11-25. Not yet written. Place after A6.11 (a skill is a folder of files). Research notes (verified 2026-11-25): `design/research/a6/agentic-filesystem.md`. Read them first.
+- Definition (lesson core): an agentic filesystem is a set of file tools that the agent calls (`ls`, `read`, `write`, `edit`, `glob`, `grep`) plus a backend you can swap. The agent sees only paths. The data can live in agent state, a local folder, S3, a database, or an external service [FS1][FS2][FS3]. There is no standard definition; present it as the common pattern across these projects. AFS frames it as "everything is context" [FS3]. Offloading big tool results to files is a USE, not the definition.
+- Write:
+  1. Problem: an agent reads uploads in S3, notes in Postgres, scratch files in a sandbox. Without one interface it needs three tool sets, three error styles, three ways to say "read this".
+  2. The interface (contract the model sees): Deep Agents exposes `ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep` [FS1]. `read` takes a line range (the Anthropic text editor `view_range` [FS10]). `grep` caps output and reports what it dropped. `edit` is an exact string replace; `old_str` "must match exactly" [FS10]. Teach "fail on zero or 2+ matches" as a design rule (doc wording not yet verified). Errors are results, not exceptions: "Do not raise exceptions" [FS1]. The contract is the same for every backend.
+  3. The backend protocol (contract your code implements): Deep Agents `BackendProtocol` requires `ls`, `read`, `grep`, `glob`, `write`, `edit`; `delete` is optional and hidden from the model if missing; `SandboxBackendProtocol` adds `execute` [FS1]. Built-ins: StateBackend (per thread), FilesystemBackend (real disk), StoreBackend (durable, for example Postgres or Redis behind BaseStore), CompositeBackend (router) [FS1].
+  4. Three real backends, same interface (expert core):
+     - SQLite: Turso AgentFS keeps files, key-value state, and an append-only tool-call table in one file. Snapshot is `cp agent.db snapshot.db`; history is queryable with SQL; mountable with FUSE or NFS. Beta [FS2].
+     - Vector DB, read-only: Mintlify ChromaFs implements just-bash's `IFileSystem`. `ls` from an in-memory tree, `cat` joins chunks by slug, `grep` is a coarse Chroma `$contains`/`$regex` filter, a Redis prefetch, then an in-memory fine filter. Writes throw `EROFS`. p90 session start ~46 s to ~100 ms vs a sandbox (company claim) [FS5].
+     - Object store plus search DB: MongoDB VFS keeps bytes in S3 and runs `grep`, `glob`, `ls` in Atlas; search "may lag" behind writes (vendor) [FS4].
+  5. Same operation, different cost per backend. Table: `ls`, ranged `read`, `edit`, rename, `grep`, two writers across local disk, S3, database. S3 facts [FS9]: ranged GET reads one byte range; conditional writes `If-Match`/`If-None-Match` return 412 on mismatch; atomic `RenameObject` and append exist only in S3 Express One Zone directory buckets, so in general purpose buckets rename is copy plus delete. Strong read-after-write for PUT, DELETE, and LIST. Writer must source "no partial edit in general purpose buckets" before stating it. Lesson: one interface hides these differences, but a leak can still show them; tool descriptions and errors must cover the leaks.
+  6. Composite backend (mount table): a router sends each path prefix to one backend, "Longer prefixes win" [FS1]. Example `/workspace` sandbox disk rw, `/uploads` S3 ro, `/memories` Postgres rw, `/skills` versioned store ro. One namespace per tenant. Permissions live on the mount, not in the prompt: ChromaFs prunes paths per user before the agent sees the tree [FS5]; Deep Agents has permission rules and `virtual_mode` [FS1].
+  7. Uses (one or two sentences each, then link): offload big tool results (Deep Agents `/large_tool_results/` [FS1]; Cursor writes tool output, chat history, terminal output, and MCP tool descriptions to files, 46.9% fewer tokens in MCP runs, company A/B claim [FS6]); restorable compression, keep the URL or path and drop the content [FS7]; plan file (`todo.md` recitation [FS7], link A6.8); memory (link A6.7); skills (link A6.11); subagent handoffs (link A6.10).
+  8. State and concurrency: snapshot per step for rollback (AgentFS copies one file [FS2]; S3 versioning; row version column; git or OverlayFS on disk). Rule: one writer per path; subagents write to their own paths and a merge step joins them. Conditional writes for two writers [FS9].
+  9. Safety: "Agents can read any accessible file, including secrets" [FS1]. Canonicalize paths in the router (recap A6.7). Read-only by default, size quotas per mount, file contents are untrusted input (link A10.2), diff review before changes reach the real target. The box itself is A7.4.
+  10. When not to use it: Arize found a SQL skill beat a Postgres-backed fake filesystem, 99/100 vs 93/100, and "every time you fake a filesystem, you sign up to maintain one" (vendor study, 10 questions) [FS8]. Structured questions get a SQL tool. Small fixed tasks get a custom tool. Very large corpora need an index beside `grep` (link A13 coding-agent).
+- Overlap, link do not repeat: A6.7 agent-memory (memory tool, path check), A6.9 long-running-context (notes outside the window, just-in-time paths), A7.4 sandboxes (box, egress, file view), A13 coding-agent (agentic search vs index, Cursor Merkle sync).
+- Animate: Step-through: one `grep -r "auth" /docs` call goes tool, router, ChromaFs-style backend (coarse DB filter, prefetch, fine filter), result. Then `read /memories/prefs.md` goes to a store backend. Second: operation-by-backend matrix; click a cell to see the real backend call and where the abstraction leaks. No simulators.
+- Prove it: Diagnose. An agent renames `draft.md` to `final.md` on a general purpose S3 bucket. A crash between copy and delete leaves both objects. Which backend property caused it, and what is the fix? (No atomic rename in general purpose buckets. Write the new object with `If-None-Match`, then delete the old one; make the step idempotent; or use a directory bucket with `RenameObject`.)
+- Src: [FS1] to [FS10], [A7], [A11]. Verified 2026-11-25 by full page fetch; see research notes for quotes. Label [FS4], [FS5], [FS6], [FS8] numbers as company or vendor claims.
 
 #### A7. Agents in Production
 
@@ -1615,7 +1638,7 @@ Only numbers present in the research notes. "Derived" means the notes show the a
 **Phase 1 and later: writing modules.** Each phase replaces stubs with real lessons. The order is agent- and integration-first. The core path comes before any elective.
 1. Phase 1: A0, A1, A2 (18 lessons). A0 (4) and A1 (7) are done. **Next: A2** (7 lessons). These set the vocabulary and numbers for all later work. Review with the user before more content.
 2. Phase 2: A3, A4, A5 (27 lessons). The integration and context layer, then retrieval.
-3. Phase 3: A6, A7 (21 lessons). Agent foundations, then agents in production. A6.3 (agents as graphs) and A7.1 (graph runtime) need the new `AiAgentGraph` component.
+3. Phase 3: A6, A7 (22 lessons). Agent foundations, then agents in production. A6.3 (agents as graphs) and A7.1 (graph runtime) need the new `AiAgentGraph` component.
 4. Phase 4: A8, A9, A10 (23 lessons). The eval, ops, and security spine.
 5. Phase 5: A11, A12 (10 lessons).
 6. Phase 6: A13, 9 deep cases in table order, one or two per batch. A13.1 can start after A3 and A9. A13.3 can start after A5. The agent cases (A13.4 to A13.9, all but the first three) start after A7. Each deep case is larger than a normal lesson. Budget more writer and review time for it.
@@ -1739,6 +1762,16 @@ Application layer (`3-application-layer.md`):
 - [A9] https://docs.temporal.io/evaluate/why-temporal
 - [A10] https://platform.claude.com/docs/en/api/rate-limits
 - [A11] https://claude.com/blog/building-agents-with-the-claude-agent-sdk
+- [FS1] https://docs.langchain.com/oss/python/deepagents/backends (verified 2026-11-25)
+- [FS2] https://turso.tech/blog/agentfs and https://github.com/tursodatabase/agentfs (verified 2026-11-25)
+- [FS3] https://github.com/AIGNE-io/afs (verified 2026-11-25)
+- [FS4] https://www.mongodb.com/company/blog/technical/vfs-langchain-deep-agents-searchable-filesystem-agents (verified 2026-11-25, vendor)
+- [FS5] https://www.mintlify.com/blog/how-we-built-a-virtual-filesystem-for-our-assistant (verified 2026-11-25, company claims)
+- [FS6] https://cursor.com/blog/dynamic-context-discovery (verified 2026-11-25, company claim)
+- [FS7] https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus (verified 2026-11-25)
+- [FS8] https://arize.com/blog/postgresfs-vs-sql-skills-ai-agent-filesystem/ (verified 2026-11-25, vendor study)
+- [FS9] https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html and https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-rename.html (verified 2026-11-25)
+- [FS10] https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool (partly verified 2026-11-25)
 - [E1] https://hamel.dev/blog/posts/evals/
 - [E2] https://arxiv.org/abs/2306.05685
 - [E3] https://arxiv.org/abs/2104.08758

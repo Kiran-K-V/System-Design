@@ -100,6 +100,7 @@ export const aiSyllabus: ModuleOutline[] = [
       { slug: 'long-running-context', title: 'Context Management for Long-running Agents' },
       { slug: 'subagents', title: 'Subagents' },
       { slug: 'skills', title: 'Skills' },
+      { slug: 'agentic-filesystem', title: 'The Agentic Filesystem' },
     ],
   },
   {
