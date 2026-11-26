@@ -11,7 +11,7 @@ export interface LessonOutline {
 export interface ModuleOutline {
   slug: string;
   title: string;
-  /** Overrides the number prefix for this module, e.g. "E1" for an elective. Lesson numbers become "E1.3". */
+  /** Overrides the number prefix for this module, e.g. "E1". Lesson numbers become "E1.3". */
   label?: string;
   lessons: LessonOutline[];
 }
@@ -220,7 +220,7 @@ export interface SyllabusModule {
   title: string;
   /** Position inside the track. */
   number: number;
-  /** Shown to readers: "4" for backend, "A4" for AI, "E1" for an AI elective. */
+  /** Shown to readers: a plain number in both tracks, e.g. "4". */
   label: string;
   track: TrackKey;
   lessons: SyllabusLesson[];

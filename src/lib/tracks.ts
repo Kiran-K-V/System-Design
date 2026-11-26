@@ -22,7 +22,7 @@ export interface Track {
   tagline: string;
   outline: ModuleOutline[];
   parts: Part[];
-  /** '' for backend (4.11), 'A' for ai (A5.1). A module `label` overrides it (E1.3). */
+  /** Prefix before the module number. '' for both tracks (4.11, 5.1). A module `label` overrides it. */
   numberPrefix: string;
   /** Three "you will be able to" lines. Placeholder copy. */
   bullets: string[];
@@ -70,7 +70,7 @@ export const tracks: Record<TrackId, Track> = {
     short: 'AI',
     tagline: 'How to build with models: APIs, context, retrieval, agents, evals and safety, in production.',
     outline: aiSyllabus,
-    numberPrefix: 'A',
+    numberPrefix: '',
     parts: [
       { title: 'Foundations', modules: [0, 1, 2],
         can: ['Explain what a model does from tokens to output.', 'Say why it hallucinates and what the context window costs.', 'Estimate GPU memory, latency and cost for a model call on paper.'],

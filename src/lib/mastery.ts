@@ -1,4 +1,4 @@
-// Client-only store for review cards, confidence calibration, and self-explanations.
+// Client-only store for lesson progress, activity, and self-explanations.
 // Read localStorage only from effects or handlers, never during render, to keep SSR hydration stable.
 
 export type Confidence = 'sure' | 'think' | 'guess';
@@ -10,18 +10,9 @@ export const POINTS: Record<Confidence, [number, number]> = {
   guess: [1, 0],
 };
 
-export interface Card {
-  box: number; // 1..5, Leitner box
-  due: number; // epoch ms
-  seen: number;
-  right: number;
-}
-type Cards = Record<string, Card>;
-type Calibration = Record<Confidence, [number, number]>; // [right, total]
 type Explain = Record<string, { text: string; at: number }>;
 
 const DAY = 86_400_000;
-const BOX_DAYS = [0, 1, 2, 4, 8, 16];
 const EVENT = 'sd-mastery';
 
 function read<T>(key: string, fallback: T): T {
@@ -40,10 +31,7 @@ function write(key: string, value: unknown) {
   dispatchEvent(new Event(EVENT));
 }
 
-export const loadCards = () => read<Cards>('sd-cards', {});
-export const loadCalibration = () =>
-  read<Calibration>('sd-calibration', { sure: [0, 0], think: [0, 0], guess: [0, 0] });
-export const loadExplain = () => read<Explain>('sd-explain', {});
+const loadExplain = () => read<Explain>('sd-explain', {});
 export const loadDone = () => read<string[]>('sd-progress', []);
 
 const ACTIVITY_DAYS = 200;
@@ -54,7 +42,7 @@ export const isoDay = (d = new Date()) =>
 
 export const loadActivity = () => read<string[]>('sd-activity', []);
 
-/** Log one activity for today (a lesson marked complete or a review answer). One ISO date per event, last 200 days kept. */
+/** Log one activity for today (a lesson marked complete or a quiz answer). One ISO date per event, last 200 days kept. */
 export function recordActivity(now = new Date()) {
   const cutoff = isoDay(new Date(now.getTime() - ACTIVITY_DAYS * DAY));
   const days = loadActivity().filter((d) => d >= cutoff);
@@ -62,30 +50,10 @@ export function recordActivity(now = new Date()) {
   write('sd-activity', days);
 }
 
-export function recordAnswer(id: string, correct: boolean, confidence: Confidence, now = Date.now()) {
-  const cards = loadCards();
-  const prev = cards[id] ?? { box: 1, due: now, seen: 0, right: 0 };
-  const box = correct ? Math.min(5, prev.box + 1) : 1;
-  cards[id] = { box, due: now + BOX_DAYS[box] * DAY, seen: prev.seen + 1, right: prev.right + (correct ? 1 : 0) };
-  const cal = loadCalibration();
-  cal[confidence] = [cal[confidence][0] + (correct ? 1 : 0), cal[confidence][1] + 1];
-  try {
-    localStorage.setItem('sd-calibration', JSON.stringify(cal));
-  } catch {}
-  write('sd-cards', cards);
-  recordActivity();
-}
-
 export function saveExplain(id: string, text: string) {
   const all = loadExplain();
   all[id] = { text, at: Date.now() };
   write('sd-explain', all);
-}
-
-/** Share of "sure" answers that were right. Null until there are 5 samples. */
-export function sureAccuracy(cal: Calibration): number | null {
-  const [right, total] = cal.sure;
-  return total >= 5 ? right / total : null;
 }
 
 /** Deterministic permutation of 0..n-1 from a string seed (mulberry32 + Fisher-Yates). */

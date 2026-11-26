@@ -1,6 +1,6 @@
 // AI track outline. Titles only. Source: AI_SYSTEM_DESIGN_PLAN.md section 3.
 // Lesson ids are "ai/<module.slug>/<lesson.slug>". Every lesson is "coming soon" until an MDX file exists.
-// Core modules are A0 to A15. Elective modules E1 to E3 carry a `label` so they show as "E1", "E1.3".
+// Modules are numbered 0 to 18 by position. Electives are the last three: 16, 17, 18.
 import type { ModuleOutline } from './syllabus';
 
 export const aiSyllabus: ModuleOutline[] = [
@@ -223,7 +223,6 @@ export const aiSyllabus: ModuleOutline[] = [
   {
     slug: 'ai/e1-classic-ml',
     title: 'Classic ML Systems',
-    label: 'E1',
     lessons: [
       { slug: 'problem-framing', title: 'From Business Goal to ML Objective' },
       { slug: 'data-labels', title: 'Data and Labels' },
@@ -243,7 +242,6 @@ export const aiSyllabus: ModuleOutline[] = [
   {
     slug: 'ai/e2-training',
     title: 'Training at Scale',
-    label: 'E2',
     lessons: [
       { slug: 'data-pipelines', title: 'Data Pipelines and Data Quality' },
       { slug: 'memory-per-parameter', title: 'Memory Per Parameter' },
@@ -257,7 +255,6 @@ export const aiSyllabus: ModuleOutline[] = [
   {
     slug: 'ai/e3-inference-deep',
     title: 'Inference Systems Deep Dive',
-    label: 'E3',
     lessons: [
       { slug: 'continuous-batching', title: 'Continuous Batching Internals' },
       { slug: 'paged-attention', title: 'PagedAttention' },

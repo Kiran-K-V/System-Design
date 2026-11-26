@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { POINTS, canShuffle, recordAnswer, saveExplain, seededOrder, type Confidence } from '../../lib/mastery';
+import { POINTS, canShuffle, recordActivity, saveExplain, seededOrder, type Confidence } from '../../lib/mastery';
 import { questionId, type Question } from '../../lib/questionId';
 
 const LEVELS: { key: Confidence; label: string }[] = [
@@ -35,7 +35,7 @@ export default function QuestionCard({ question, index, attempt = 0, onResult }:
     if (!confidence || choice !== null) return;
     const ok = orig === question.answer;
     setChoice(orig);
-    recordAnswer(id, ok, confidence);
+    recordActivity();
     onResult(POINTS[confidence][ok ? 0 : 1], ok);
   };
 
