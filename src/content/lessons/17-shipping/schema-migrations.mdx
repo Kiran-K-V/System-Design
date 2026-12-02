@@ -1,0 +1,258 @@
+---
+summary: 'A schema change can take a lock that stops a busy table. Safe migrations avoid long locks, set a lock timeout, and use expand and contract so old and new app versions both work at every step.'
+requires: ['08-technologies/postgresql', '04-data/indexing', '17-shipping/deploy-strategies']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import ShipMigrateLockQueue from '../../../components/anim/lessons/ShipMigrateLockQueue.tsx';
+import ShipMigrateExpand from '../../../components/anim/lessons/ShipMigrateExpand.tsx';
+
+## The problem
+
+A food delivery app, built like Swiggy, keeps every order in one database table called `orders`. A **table** is a grid of data. Each **row** is one order. Each **column** is one fact about it, such as the customer or the amount. By now the table holds a huge number of rows.
+
+The "My orders" page is slow. A developer knows the fix. She will add an **index** on the customer column. An index is a sorted copy of one column that lets the database find rows without reading the whole table, as the [Indexing](/learn/backend/04-data/indexing/) lesson showed. She tests it on a small staging copy of the database. It takes a second. Then she runs it in production at lunchtime.
+
+Nobody can place an order. Checkout hangs. The build takes many minutes, and the whole time, every new order waits.
+
+The shape of a table is its **schema**: its columns, their types, and its indexes. A **migration** is a script that changes the schema. The goal of this lesson is a **zero-downtime migration**: a change that the app keeps serving through. The [PostgreSQL](/learn/backend/08-technologies/postgresql/) lesson showed the database used here. The rules below are for PostgreSQL. Other databases have their own rules, so check your database's documentation.
+
+Two things make this hard.
+
+1. Some statements take a **lock** that stops other queries on the table. A lock is a rule that makes one query wait while another uses the same data.
+2. During every deploy, old and new versions of the app run at the same time, as the [Deploy Strategies](/learn/backend/17-shipping/deploy-strategies/) lesson showed. The database must work for both.
+
+## The naive way: run it like you did on staging
+
+The naive plan is to run the same statement in production. It fails for three reasons.
+
+- **Staging is small.** A change that takes a second on a small table can take a very long time on a huge one. Nobody sees the lock in staging.
+- **The statement may hold a strong lock for its whole run.** While it runs, other queries wait.
+- **The app and the schema change at different times.** If you rename a column, the new code needs the new name and the old code needs the old name. Both run for a while. One of them breaks.
+
+## The mechanism
+
+### Why some changes block the table
+
+PostgreSQL protects a table with several kinds of **table lock**. Different queries take different kinds. Two queries conflict when their kinds clash. A conflicting query waits. Here are the four you need.
+
+- A plain read (`SELECT`) takes the weakest lock, an **access share** lock.
+- A write (`INSERT`, `UPDATE`, `DELETE`) takes a **row exclusive** lock. It does not conflict with a read lock. Reads and writes run together.
+- A plain `CREATE INDEX` takes a **share** lock. It conflicts with write locks, so writes wait. Reads do not.
+- Most `ALTER TABLE` forms take an **access exclusive** lock by default. It conflicts with every other lock, even a read.
+
+A lock is normally held until the end of the transaction that took it. A **transaction** is a group of statements that succeed or fail together. So a long statement holds its lock for a long time. The harm of a change is the strength of its lock, times how long it holds it.
+
+How long it holds depends on the work. Two kinds of work are slow. A **table rewrite** means the database copies every row into a new table file. A **table scan** means it reads every row to check something. The PostgreSQL documentation is exact about which changes do which.
+
+| Change | What happens | Effect on a busy table |
+|---|---|---|
+| `ADD COLUMN` with no default, or a default that is the same for every row, such as `0` | The default is stored once in the table's description. No rewrite. | Very fast. Safe in PostgreSQL 11 and newer. |
+| `ADD COLUMN` with a default that is worked out per row, such as `clock_timestamp()`, or a stored generated column, or an identity column | The whole table and its indexes are rewritten. | Long lock. Avoid on a big table. |
+| `ADD CONSTRAINT` of a check, or `SET NOT NULL` | The table is scanned to check each row. No rewrite. | Other updates are locked out until it finishes. |
+| Plain `CREATE INDEX` | The table is locked against writes while the index is built. | Reads work. Writes wait for the whole build. |
+| `CREATE INDEX CONCURRENTLY` | Builds without a lock that stops writes. | Writes continue. It takes longer. See below. |
+| `RENAME COLUMN` | Changes only the name. No stored data changes. | Instant. But it breaks every query that uses the old name. |
+
+The first row changed over time. Before PostgreSQL 11, adding a column with a default rewrote the table. Many old articles still say "adding a column locks the table for a long time". For a fixed default, that is no longer true. Check your version.
+
+Two tricks keep a scan short.
+
+- **Add a check as `NOT VALID`, then validate it.** `ADD CONSTRAINT ... NOT VALID` does not scan the table, and commits at once. New rows are checked from then on. Then `VALIDATE CONSTRAINT` checks the old rows. It takes a much weaker lock than the scan above, so normal reads and writes continue.
+- **`SET NOT NULL` skips its scan if a valid check already proves there are no nulls.** So add `CHECK (col IS NOT NULL) NOT VALID`, validate it, and then `SET NOT NULL` is quick.
+
+### Build an index without stopping writes
+
+`CREATE INDEX CONCURRENTLY` builds the index without a lock that blocks writes. The PostgreSQL documentation lists the price.
+
+- It scans the table twice, and waits for all older transactions that could use the index to finish. It "requires more total work" and "takes significantly longer".
+- If it fails, for example from a deadlock or a duplicate in a unique index, it leaves behind an **invalid index**. Queries ignore it, but it still slows every write. You must drop it and try again.
+- It cannot run inside a transaction block. Run it as a statement on its own. Some migration tools wrap each migration in a transaction by default, so you may have to turn that off for this one.
+
+So the answer to "my index build took the site down" is almost always "use `CONCURRENTLY`, and check afterwards that the index is valid".
+
+### A waiting change blocks everyone
+
+There is a trap that catches careful teams too. Suppose a change is fast, such as adding a column with no default. It needs an access exclusive lock. But a slow report query is reading the table. The report's read lock conflicts with the change, so the change **waits**.
+
+Now what about new queries? A new read could run beside the report. But PostgreSQL serves lock requests in order. A new read conflicts with the waiting change, so it joins the line behind it. So does every new write. Picture a ticket counter with one clerk. The first customer in line has a long job. The next person needs the clerk to themselves for a minute, so they wait. Everyone behind them waits too, even people with a tiny question that the clerk could answer between jobs.
+
+The result is that a fast change, stuck behind one slow query, stalls the whole table. This is a common way for a "harmless" migration to cause an outage.
+
+<ShipMigrateLockQueue client:visible />
+
+The fix is a **lock timeout**. The setting `lock_timeout` tells PostgreSQL to abort any statement that waits too long for a lock. The PostgreSQL documentation says the limit applies to each lock attempt, and that, unlike `statement_timeout`, it can only fire while waiting for a lock. `statement_timeout` caps the whole statement, including the time it is running. The documentation also advises against setting `lock_timeout` for the whole server, because it would affect every session. Set it in the session that runs the migration.
+
+With a short lock timeout, a migration that cannot get its lock quickly gives up and leaves no damage. Then you retry, after a pause, when the table is quiet. Two more habits help. Run long reports on a replica, so they do not hold locks on the main database. And watch for long-running queries before you start.
+
+## Expand and contract
+
+Locks are one half of the problem. The other half is that the app and the schema change at different moments. The answer is a method called **expand and contract**. Martin Fowler calls it parallel change, and notes that most database refactorings follow it. It has three phases.
+
+- **Expand.** Change the database in a way that supports both the old and the new shape. Add things. Do not remove or rename anything.
+- **Migrate.** Move the app, and the data, over to the new shape. This is the longest phase.
+- **Contract.** Once nothing uses the old shape, remove it.
+
+The rule behind it is the one from the deploy lesson. At every moment, the database must work for **every app version that might be running**. That means the version before, the version after, and both together during a roll-out. Each step below is a separate deploy, so each can be undone alone.
+
+Take the standard hard case: **renaming a column**. The app has a column `mobile` and wants `phone_number`. One `RENAME` is instant for the database. But a server still running old code would look for `mobile` and crash. So you use expand and contract. Step through it.
+
+<ShipMigrateExpand client:visible />
+
+Notice what changes at each step.
+
+1. **Add** the new column. Empty, no default. It is quick.
+2. **Write both.** The new code writes every change to both columns. Do both writes in one transaction, so they cannot disagree.
+3. **Backfill.** Copy old values into the new column for rows that existed before.
+4. **Read the new column.** Switch reads only when a check shows the new column is complete.
+5. **Stop writing the old column.**
+6. **Drop the old column**, when no running code uses it.
+
+A rename is several changes, not one statement. The same method changes a column's type, splits one column into two, or drops a column. Dropping is the contract step on its own: first remove every use of the column from the code, deploy that, wait until no old version runs, and only then drop the column.
+
+### Backfill in small batches
+
+The backfill copies data for millions of rows. The naive way is one huge `UPDATE` over the whole table. It has three problems.
+
+- It runs inside one long transaction, so it holds row locks for a long time. Any user who wants to change one of those rows waits.
+- It makes a huge burst of changes. A **replica** is a copy of the database that follows the main one by replaying its changes, as the [Replication](/learn/backend/04-data/replication/) lesson showed. A huge burst makes the replica fall behind. This delay is called **replica lag**. Reads from a lagging replica return old data.
+- If it fails near the end, all of it is undone, and you start again.
+
+The better way is to copy in **small batches**. Each batch updates a small range of rows by their key, commits, and then pauses. Between batches, the job checks how far behind the replicas are, and waits if they are behind. Write the job so it is safe to stop and restart: copy only rows where the new column is still empty. Then a restart picks up where it left off. You choose the batch size and pause for your system, and you adjust them while watching real lag, so this lesson gives no fixed numbers.
+
+### Tools that do this for you
+
+For large tables, teams use **online schema change tools**. They follow one idea. Build a hidden copy of the table with the new shape. Copy the rows over in small chunks. Keep the copy in step with live changes. At the end, swap the copy in for the original in one quick move. GitHub's gh-ost is an open-source tool for MySQL. It avoids triggers, and "uses the binary log stream to capture table changes", which is MySQL's record of every change. You can pause it, and it can wait before the final swap. Tools for other databases follow the same idea.
+
+### Where migrations run
+
+Keep migrations as files in version control, reviewed like code. Run each one from a single job in the deploy pipeline, in order. Do not let every app server run migrations when it starts. With many servers booting at once, they race, and you cannot control when a lock is taken. Order the work with the deploy: run the expand step before the code that needs it, and the contract step after the old code is gone.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Pick it when |
+|---|---|---|---|
+| Plain statement in production | Simple and fast to write | Locks and waits on a busy table | The table is small, or traffic is near zero |
+| `CONCURRENTLY` index build | Writes continue during the build | Longer build. Possible invalid index. No transaction block. | Any index on a busy PostgreSQL table |
+| `NOT VALID` then `VALIDATE` | Short lock for a new check | Two steps, and a wait in between | Adding a check or a not-null rule to a large table |
+| Lock timeout and retry | A stuck change gives up and cannot stall the app | The migration may need several tries | Every migration on a live table |
+| Expand and contract | Safe for old and new app versions at every step | Many deploys for one change. Dual writes. A cleanup to remember. | Renames, type changes, and drops on a live system |
+| Online schema change tool | Built-in chunking, throttling and swap | An extra tool to learn and run | Very large tables, or a database where the plain change locks too long |
+
+## Interview lens
+
+<Callout type="tip">
+When a design changes a live table, say: "I'd use expand and contract: add the new column, write to both, backfill in small batches while I watch replica lag, switch reads, stop the old writes, and drop the old column last, each as its own deploy, so old and new app versions both work at every step. I'd build indexes concurrently, and set a lock timeout on the migration so it can never queue the whole table behind it."
+</Callout>
+
+<Callout type="mistake">
+Do not say "I'd just run an ALTER TABLE in a quiet moment". On a table with constant traffic there may be no quiet moment, and a change stuck behind one slow query can stall every query on the table. Do not say "adding a column always rewrites the table" either. For a fixed default, PostgreSQL 11 and newer do not rewrite it. And never describe a rename as one statement. The statement is instant, and the app breaks anyway, because old and new code run together.
+</Callout>
+
+<Callout type="deep" title="Why the same change is safe in staging and unsafe in production">
+Locks are about waiting, and waiting depends on what else is running. In staging, nothing else is running, so every lock is granted at once. In production, a long query, an idle transaction that was left open, or a busy hour can make the lock wait. So the real risk of a migration is not its own speed. It is the line of queries that forms behind it while it waits. This is why teams test migrations under load, and why a lock timeout belongs in every migration script.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'On PostgreSQL 11 or newer, a team adds a column with a fixed default of 0 to a very large table. What should they expect?',
+      options: [
+        'The whole table is rewritten, so they should do the change in a maintenance window.',
+        'It is fast: the default is stored once, though a brief lock is still needed.',
+        'The change is impossible while the table is in use, so they must stop the app first.',
+        'The database copies the table in small batches in the background, so it is slow but safe.',
+      ],
+      answer: 1,
+      explain: 'A fixed default is stored once, in the table description, and no row is rewritten. That is why it is fast. It still has to get its lock, which is why a lock timeout is still wise. A rewrite happens only for defaults that are worked out per row, such as clock_timestamp().',
+    },
+    {
+      q: 'A fast ALTER TABLE waits for a slow report query that holds a read lock. Why do checkout inserts stall too?',
+      options: [
+        'The insert is blocked by the report, because reads and writes always block each other.',
+        'The database restarts all connections whenever a schema change is waiting for a lock.',
+        'The insert must wait until the report ends, because the report uses the same index.',
+        'The insert conflicts with the waiting change, so it queues behind that change.',
+      ],
+      answer: 3,
+      explain: 'Reads and writes do not conflict with each other, so the report alone would not block the insert. But the waiting change needs a lock that conflicts with every other, and lock requests are served in order. The insert joins the line behind the change. A lock timeout lets the change give up and frees the line.',
+    },
+    {
+      q: 'Why is renaming a live column done as add, write both, backfill, switch reads, stop old writes, then drop?',
+      options: [
+        'Old and new code run together, and each needs its own column to exist.',
+        'A rename statement locks the table for the full time it takes to copy the data.',
+        'PostgreSQL cannot rename a column that has an index on it without a restart.',
+        'Dropping a column must always come first, because a rename needs a spare name.',
+      ],
+      answer: 0,
+      explain: 'The rename statement itself is instant. The problem is the app: old code needs the old name while new code needs the new name, at the same time. Expand and contract keeps both columns until nothing uses the old one. A rename does not copy data and needs no restart.',
+    },
+    {
+      q: 'Why should a backfill job copy rows in small batches with pauses, instead of one big UPDATE?',
+      options: [
+        'A single UPDATE is not allowed to change more than one row at once, by database rules.',
+        'Small batches make the whole backfill finish in less total time than one big UPDATE.',
+        'A big UPDATE holds locks long and makes replicas lag. Batches avoid both.',
+        'Pauses let the database delete the old column before the backfill finishes copying.',
+      ],
+      answer: 2,
+      explain: 'A big transaction holds row locks for a long time, and its burst of changes makes replicas lag. Small batches keep each lock short and let replicas catch up. The total time is usually longer, not shorter, and one UPDATE can change many rows.',
+    },
+  ]}
+/>
+
+## Prove it
+
+No lesson text covers these cases directly. Use what you learned.
+
+<Diagnose
+  client:visible
+  id="schema-migrations-index-outage"
+  title="The harmless index"
+  scenario="At lunchtime a developer adds an index to speed up the My orders page. Within a minute, order inserts hang and checkout errors climb. Pages that only read still work."
+  facts={[
+    'CREATE INDEX idx_orders_customer ON orders (customer_id);',
+    'staging: finished in 1 second',
+    'production: still running',
+    'reads on orders: normal   inserts and updates: waiting',
+  ]}
+  steps={[
+    {
+      prompt: 'Why did a statement that only adds an index stop checkout?',
+      options: [
+        'The new index made every read slower, so the pages timed out before any data was returned.',
+        'A plain index build locks the table against writes for its whole run, so every order insert waits.',
+        'The index build keeps the database so busy that it has no time left to run inserts.',
+        'The index changed the table schema, so the app had to restart before it could use the table.',
+      ],
+      answer: 1,
+      explain: 'A plain CREATE INDEX takes a lock that stops inserts, updates and deletes on the table until the build ends. Reads still work, which fits the symptoms. Staging was fast only because its table was small.',
+    },
+    {
+      prompt: 'What should the developer run instead, and what must she check afterwards?',
+      options: [
+        'The same statement at 3 a.m., and then check that the CPU has returned to normal.',
+        'CREATE INDEX CONCURRENTLY as a statement on its own, then check that the index is not marked invalid.',
+        'ALTER TABLE with an access exclusive lock, then check that the app has restarted without errors.',
+        'CREATE INDEX inside a transaction block, so that it can be rolled back if it takes too long.',
+      ],
+      answer: 1,
+      explain: 'The concurrent build lets writes continue. It cannot run inside a transaction block, and it can leave an invalid index if it fails, so she must check and, if needed, drop it and try again. A later hour only moves the problem, and a plain ALTER TABLE would lock the table too.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the primary sources used above.
+
+- [PostgreSQL docs: ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html) (which changes rewrite or scan the table, and which lock each takes)
+- [PostgreSQL docs: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) (building indexes concurrently, and invalid indexes)
+- [Martin Fowler: Parallel Change](https://martinfowler.com/bliki/ParallelChange.html) (expand, migrate, contract)
+- [GitHub: gh-ost, an online schema migration tool for MySQL](https://github.com/github/gh-ost)

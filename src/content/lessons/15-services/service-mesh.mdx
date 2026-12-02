@@ -1,0 +1,214 @@
+---
+summary: 'A service mesh puts a small proxy beside every service instance and one control plane over all of them. Retries, timeouts, encryption and metrics move out of app code, but layered retries can multiply load.'
+requires: ['02-networking/load-balancing', '07-reliability/circuit-breaker', '07-reliability/observability']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import SvcSidecarPath from '../../../components/anim/lessons/SvcSidecarPath.tsx';
+import SvcRetryStorm from '../../../components/anim/lessons/SvcRetryStorm.tsx';
+
+## The problem
+
+A broking platform has grown to 50 services, written in four languages: Java, Go, Python and Node. Every service calls other services over the network. Every one of those calls needs the same careful handling.
+
+- A **timeout**: a limit on how long to wait for an answer.
+- A **retry**: trying a failed call again, within limits.
+- **Encryption**: scrambling the bytes so that someone on the network cannot read them.
+- **Metrics**: counts and timings, so you can see how the call is doing.
+
+Each team wrote this handling itself, in its own language and its own way. The result is a mess. The Java services retry three times. One Python service retries forever. Two services forgot a timeout and hang when a neighbour stalls. A security auditor asks, "Which service-to-service calls are encrypted?" and nobody can answer, because the answer lives in fifty codebases.
+
+You could write one shared library and ask every team to use it. That means four libraries (one per language), and every fix needs fifty releases. This lesson shows a different way: move the handling out of the apps and into a helper that sits beside each one.
+
+First, a smaller question that comes before all of it. How does one service find another at all?
+
+## Finding the other service
+
+Service A needs to call service B. In the old world, B lived on one server with a fixed address, and you wrote that address in a config file. In a modern system, B runs as several **instances** (several copies of the same program). Instances start, stop, crash and move to new machines all day. Their addresses change. A fixed address goes stale within hours.
+
+**Service discovery** is how a caller finds a healthy instance of the service it wants, at the moment it needs one. Picture a hospital switchboard. You do not memorise each doctor's phone. You call the desk and ask for "cardiology", and the desk connects you to someone on duty.
+
+The switchboard's list has a name: the **service registry**. It is a live list of which instances exist and which are healthy. Instances add themselves when they start and are removed when their health checks fail (the [Load Balancing](/learn/backend/02-networking/load-balancing/) lesson).
+
+There are two ways for the caller to use it.
+
+**Client-side discovery.** The caller asks the registry itself, gets the list of healthy instances, and picks one. Picture looking up the doctors' list yourself and choosing who to phone. It is direct, with no extra hop. The price: the caller needs discovery code, and a copy of that code is needed for every language. It also ties the client to the registry, so a registry change touches every client.
+
+**Server-side discovery.** The caller sends its request to a fixed address, a router or load balancer. The router asks the registry and forwards the request. Picture calling the front desk. Callers stay simple. The price: one more hop for every call, and one more piece of infrastructure that must run in many copies so that it does not become a single point of failure. Platforms that run containers usually give you this built in (the [Containers and Orchestration](/learn/backend/17-shipping/containers-orchestration/) lesson).
+
+Hold on to this idea: the work of finding and choosing an instance can live in the caller's code, or in something next to it, or in the middle. The rest of the lesson is about the "next to it" option.
+
+## The sidecar proxy
+
+A **proxy** is a program that passes requests on behalf of another program. A **sidecar proxy** is a proxy that runs right beside one instance of a service, on the same machine. Its name comes from the sidecar of a motorbike: attached to the bike, riding along, and parked with it.
+
+The sidecar starts and stops with the app. The app sends every outgoing call to its own sidecar, on the same machine. Every incoming call arrives at the sidecar first. The sidecar does the hard parts, and the app does only business logic.
+
+Picture a conference where each guest has a personal assistant sitting at their elbow. The guest tells the assistant, "Ask the finance guest for the figures." The assistant finds the finance guest's assistant, shows ID, asks, waits, asks again if needed, and notes how long it took. The guests never learn how.
+
+Because the sidecar is a separate program, it does not care what language the app uses. One proxy design serves Java, Go, Python and Node alike.
+
+Step through what changes.
+
+<SvcSidecarPath client:visible />
+
+## The service mesh
+
+One sidecar is a helper. Fifty services give you hundreds of sidecars, and now you need to tell all of them what to do. A **service mesh** is the full setup: the sidecar proxies, which carry the traffic and are called the **data plane**, and a **control plane**, a program that holds the rules and pushes them out to every proxy. The control plane never touches user requests. It is the manager. The proxies are the workers.
+
+Now product names, since the idea is clear. **Istio** is a popular mesh. Its proxies are built on **Envoy**, a widely used proxy program, and its control plane is a program called `istiod`. Besides pushing rules, `istiod` also issues the certificates that proxies use to prove who they are. **Linkerd** is another mesh. It turns on encryption between meshed services automatically.
+
+## What the mesh gives you
+
+**Encryption with identity (mTLS).** TLS is the lock on a web page (the [HTTP and TLS](/learn/backend/02-networking/http-tls/) lesson). Normally only the server shows a certificate, a signed proof of who it is, and the client checks it. In **mutual TLS (mTLS)**, both sides show a certificate. Picture two spies who each ask for the other's passcode before they speak. The proxies do the handshake. The control plane hands out and renews each service's certificate. So every call is encrypted, and every service knows exactly which service is calling. That identity is what lets you write a rule like "only Checkout may call Payments" (the [Authorization Models](/learn/backend/16-security/authorization/) lesson).
+
+**Timeouts and retries in one place.** You set the rule once in the control plane, such as "give Payments five seconds and retry safe calls twice", and every proxy follows it. Check the defaults for your mesh before you rely on it. In Istio, a failed HTTP call is retried twice by default, and the HTTP request timeout is off until you set one.
+
+**Traffic splitting.** The proxies can send a small share of calls to a new version of a service and the rest to the old one. That gives you gradual rollouts without code (the [Deploy Strategies](/learn/backend/17-shipping/deploy-strategies/) lesson).
+
+**The same metrics from every service.** Each proxy counts requests, errors and delay in the same format, whatever language the app uses. That feeds the dashboards and traces in the [Observability](/learn/backend/07-reliability/observability/) lesson without changing any app code. The proxies also give you a circuit breaker (the [Circuit Breaker and Bulkhead](/learn/backend/07-reliability/circuit-breaker/) lesson) in one place, not fifty.
+
+All of this arrives with no change to the apps. That is the reason teams adopt a mesh.
+
+## The danger: retries in two layers
+
+The mesh can retry for you. Your app code may already retry too. Together they are dangerous, and this is the most important thing to understand about meshes.
+
+The reason is that the layers do not know about each other. The app cannot see the proxy retrying. It only sees one slow call, times out, and tries again. Each of those app attempts then goes through the proxy, which does its own full set of attempts. The attempts do not add. They **multiply**.
+
+The [Timeouts, Retries, Backoff](/learn/backend/07-reliability/timeouts-retries/) lesson showed this with layers of app code. A mesh adds one more layer that nobody wrote, so it is easy to forget. Istio's own documentation warns that recovery rules set in the mesh and in app code work independently, and might conflict.
+
+Step through a retry storm, and then through the fix.
+
+<SvcRetryStorm client:visible />
+
+The fix has three parts.
+
+1. **Retry in one layer only.** Google's reliability book says requests should be retried only at the layer directly above the one that is rejecting them. Pick the mesh or the app, and turn retries off in the other.
+2. **Cap the attempts per request.** The same book suggests a per-request limit of three attempts.
+3. **Add a retry budget.** A budget limits retries as a share of normal traffic, so they cannot swell without bound. The book describes a client that retries only while its retries stay under about a tenth of its requests. Envoy, the proxy under Istio, lets you cap concurrent retries as a share of active requests.
+
+Also let a struggling service say "I am overloaded, do not retry". Google's book recommends a special status for it, so that callers further up back off and do not pile on.
+
+## The cost
+
+A mesh is not free. Know the price before you pay.
+
+- **An extra hop.** Each call now passes through two proxies, one on each side. Each adds a small delay. A guide from Microsoft notes that sidecars add overhead, mostly latency, so they suit badly where components talk very often.
+- **Memory and computing power on every instance.** Every instance carries a proxy. With hundreds of instances, that adds up. Some meshes now offer a design with no sidecar beside each instance, to cut this cost.
+- **One more system to run.** The control plane must be installed, upgraded and kept healthy. A wrong rule pushed to all proxies can break every call at once, so changes need the same care as a deploy (the [Configuration as a Deploy](/learn/backend/17-shipping/config-changes/) lesson).
+- **A new thing to debug.** When a call fails, the cause may be the app, the proxy on either side, or a rule in the control plane.
+
+A mesh pays off when you have many services, several languages, and a real need for uniform encryption and rules. For ten services in one language, a shared library or a managed load balancer is often enough.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Pick it when |
+|---|---|---|---|
+| Handling in app code or a shared library | No extra hop, no new system | Each language needs its own copy, and every fix is many releases | A few services in one language |
+| Client-side discovery | No extra hop | Discovery code in every client, tied to the registry | One language, a good library |
+| Server-side discovery | Simple callers | An extra hop, a router to keep alive | Callers should stay simple |
+| Service mesh | Same encryption, retries and metrics for all, no app changes | Extra hop, memory per instance, a control plane to run, retry layering | Many services, many languages, strict security needs |
+
+## Interview lens
+
+<Callout type="tip">
+Say what the mesh does and also what it costs. For example: "We run a mesh, so every service-to-service call uses mTLS and gets the same metrics. Retries live in the mesh only, with a per-request cap and a budget, and the apps do not retry. We accept an extra hop and a sidecar per instance." Naming the retry rule shows you know how a mesh fails.
+</Callout>
+
+<Callout type="mistake">
+Do not say "add a service mesh" as the answer to every reliability problem. A mesh does not fix a slow database, a bad timeout value or a missing fallback. Also do not leave retries on in both the app and the mesh. And remember the control plane is not on the request path, so it can be down briefly and calls still flow, but its rules and certificates can go stale.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'service-mesh-server-side-discovery-price',
+      q: 'Compared with client-side discovery, what is the main price of server-side discovery?',
+      options: ['Every client must carry discovery code in its own language', 'The registry can no longer know which instances are healthy', 'An extra hop on every call, plus a router to keep running', 'Callers can no longer reach more than one instance of a service'],
+      answer: 2,
+      explain: 'In server-side discovery the caller sends to a fixed router, which asks the registry. That adds a hop and a component to keep alive. Discovery code in every client is the price of the client-side way, not this one.',
+    },
+    {
+      id: 'service-mesh-mtls-meaning',
+      q: 'What does "mutual" mean in mutual TLS between two services?',
+      options: ['Both sides show a certificate, so each knows who the other is', 'Both sides share one secret key that never changes', 'The two sides take turns being the server on each call', 'The traffic is sent twice, so a lost message is not a problem'],
+      answer: 0,
+      explain: 'In ordinary TLS only the server proves its identity. In mutual TLS the client does too. That gives encrypted calls and a known caller, which lets you write rules about who may call whom.',
+    },
+    {
+      id: 'service-mesh-control-plane-job',
+      q: 'What does the control plane of a service mesh do?',
+      options: ['It carries every user request from one service on to the next one', 'It holds rules and certificates and pushes them to each proxy', 'It replaces the load balancer in front of the whole system', 'It runs the business logic that the apps used to run'],
+      answer: 1,
+      explain: 'The proxies carry the traffic. The control plane is the manager: it configures them and issues identities. It is not on the request path, so a short control-plane outage does not stop calls.',
+    },
+    {
+      id: 'service-mesh-app-and-mesh-both-retry',
+      q: 'Your app retries a failed call, and the mesh is also set to retry. A dependency slows down. What happens to the load on it?',
+      options: ['It stays the same, since the mesh drops the extra attempts it sees', 'It doubles at most, because the layers share one retry counter between them', 'It falls, because the proxy answers from a cache', 'It rises far more, because the layers multiply'],
+      answer: 3,
+      explain: 'Each layer retries without knowing about the other. Every app attempt goes through the proxy, which makes its own set of attempts, so the attempts multiply. The fix is to retry in one layer, with a cap and a budget.',
+    },
+    {
+      id: 'service-mesh-install-no-timeout-set',
+      q: 'A team installs Istio and sets no rules. A downstream service hangs. What is the risk?',
+      options: ['Calls can still wait a long time, since the HTTP timeout is off by default', 'Every call fails at once, because the mesh blocks unknown services by default', 'The mesh retries the call without end, until the service answers again', 'The control plane restarts the hung service by itself'],
+      answer: 0,
+      explain: 'In Istio, the HTTP request timeout is disabled until you set one, so a hung neighbour can still hold callers. Installing a mesh gives you the tools. You still have to set the rules.',
+    },
+  ]}
+/>
+
+## Prove it
+
+<Diagnose
+  client:visible
+  id="service-mesh-retry-pile-on"
+  title="One slow service, far too many requests"
+  scenario="The Holdings service of a broking platform slows down for a minute. User traffic stays flat. But the number of requests reaching Holdings climbs far past normal, and it stays down for much longer than the first slowdown."
+  facts={[
+    'user requests per second: flat',
+    'requests arriving at holdings per second: several times normal',
+    'app code: retries a failed call up to 3 times',
+    'mesh: default retry policy on, never changed',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the most likely cause?',
+      options: [
+        'A few heavy users are sending far more requests than usual',
+        'The retries at the app layer and the mesh layer multiply, so each user call becomes many attempts',
+        'The control plane is sending duplicate requests on its own',
+        'Holdings is slow because the network encryption is too heavy',
+      ],
+      answer: 1,
+      explain: 'User traffic is flat, so the extra load comes from attempts, not users. App retries and mesh retries run in separate layers, so each app attempt gets its own set of mesh attempts. The slow service then gets slower, and that causes even more retries.',
+    },
+    {
+      prompt: 'What is the best fix?',
+      options: [
+        'Raise the number of retries, so more calls eventually succeed',
+        'Remove all timeouts, so callers never give up and never retry',
+        'Retry in one layer only, with a per-request cap and a retry budget',
+        'Add a second mesh in front of the first one for safety',
+      ],
+      answer: 2,
+      explain: 'Pick one layer to own retries, cap the attempts per request and cap retries as a share of traffic. More retries make the pile-on worse. Removing timeouts leaves callers hanging. A second mesh adds more layers to multiply.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the primary documents behind the claims above.
+
+- [Istio: Architecture](https://istio.io/latest/docs/ops/deployment/architecture/) (the sidecar proxies, the control plane and how certificates are issued)
+- [Google SRE book: Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/) (how retries at several layers multiply)
+- [Google SRE book: Handling Overload](https://sre.google/sre-book/handling-overload/) (retry only one layer up, per-request and per-client budgets)
+- [Microsoft Azure: Sidecar pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/sidecar) (what a sidecar is, and when it is not worth the overhead)

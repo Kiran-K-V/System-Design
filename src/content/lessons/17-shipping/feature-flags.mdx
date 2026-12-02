@@ -1,0 +1,273 @@
+---
+summary: 'A feature flag separates putting code on servers from turning it on for users. Stable bucketing rolls a feature out to a growing share of users, and a kill switch turns it off without a deploy.'
+requires: ['17-shipping/deploy-strategies', '04-data/consistent-hashing']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import IncidentCard from '../../../components/lesson/IncidentCard.astro';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import ShipFlagDial from '../../../components/anim/lessons/ShipFlagDial.tsx';
+import ShipFlagKnight from '../../../components/anim/lessons/ShipFlagKnight.tsx';
+
+## The problem
+
+A shopping app, built like Flipkart, is rebuilding its checkout before the big sale. The rebuild is large. It will take six weeks. One developer opens a branch and works on it. A **branch** is a separate copy of the code where changes live until they are merged back into the main code.
+
+Meanwhile, 20 other developers change the main code every day. After three weeks the branch is far from the main code. When the developer tries to merge, hundreds of lines conflict. Fixing them takes a week. Nobody knows whether the merged code still works.
+
+There is a second problem. The sale starts at midnight. To launch the new checkout, the team must deploy the new code at midnight. The [Deploy Strategies](/learn/backend/17-shipping/deploy-strategies/) lesson showed how risky a deploy is, and how slow a rollback is. The team has tied two things together: putting the code on servers, and showing it to users.
+
+This lesson splits them apart. The tool is a **feature flag**: an `if` in the code whose answer comes from a setting, not from the code. In 2012 a flag that was reused for a new meaning woke old code on one server. About 45 minutes of runaway orders left a trading firm with a $460 million loss. [The story](#incident) is later in this lesson.
+
+## The naive way: a long branch and a launch-day deploy
+
+The naive plan has two parts.
+
+- Keep unfinished work on a long-lived branch until it is done.
+- On launch day, deploy the finished code. The deploy is the launch.
+
+Both fail in the same way. Everything lands at once. A giant merge hides bugs. A giant launch exposes every user at the same moment. And if something goes wrong, the only way back is another deploy.
+
+A better habit is to merge small changes into the main code every day, even when the feature is not done. That raises a question. How do you ship half a feature, safely, to production? The answer: you ship it, but keep it switched off.
+
+## The mechanism
+
+### Deploy is not release
+
+A **deploy** puts code on servers. A **release** makes a feature visible to users. A flag lets you do these at different times. Picture a shop that builds a new section behind a curtain. The staff finish the stock, shelves and lights over many weeks. The curtain stays closed. On the day of the launch, someone pulls the curtain. The work was done long before. The launch is one small action.
+
+In code, it looks like this.
+
+```
+if flag_is_on("new-checkout", user):
+    show_new_checkout()
+else:
+    show_old_checkout()
+```
+
+The code for the new checkout is deployed with everything else, in small merges. The function `flag_is_on` looks up the setting. Turning the feature on is a change of setting, not a change of code. That has three results.
+
+- Developers merge small changes to the main code often. No long branch.
+- The launch can happen at any time, by anyone with the right to change the flag, with no deploy.
+- Undoing a release is flipping the flag back. That is faster than any rollback.
+
+### Four kinds of flag
+
+Martin Fowler's article on feature toggles sorts flags by what they are for. The kinds live for different lengths of time.
+
+| Kind | What it does | How long it lives |
+|---|---|---|
+| **Release flag** | Hides unfinished or new work until it is ready, then rolls it out | Short. Fowler says it should not stay "much longer than a week or two" |
+| **Kill switch** (an operations flag) | Turns a feature or a costly part of the system off in an emergency | Usually short. A few stay for years, to let operators "gracefully degrade" the system under load |
+| **Experiment flag** | Shows different versions to different users to compare results, as in an A/B test, where two groups of users see two versions | Hours to weeks, long enough to give a valid result |
+| **Permission flag** | Gives a feature to a group, such as paying customers or staff | Can last "multiple years" |
+
+The kinds matter because each has a different owner and a different deadline. A release flag that is still in the code six months later is a mistake, as the next sections show.
+
+### Roll out to a share of users
+
+Flipping a flag for everyone at once is just a launch with a different name. The better use is a **percentage rollout**. You show the feature to 1% of users, then 10%, then 50%, then 100%, and watch the metrics at each stage. It is the same idea as a canary in the [Deploy Strategies](/learn/backend/17-shipping/deploy-strategies/) lesson, but it works per user, and the code is already on every server.
+
+There is one trap. How do you choose which 10% of users? If you pick at random on every request, a user sees the new checkout on one click and the old checkout on the next. That is confusing, and it breaks tests of whether the feature helps. A user must stay in the same group.
+
+The fix is **stable bucketing**. A **hash function** turns any input into a number that looks random, but is always the same for the same input. The [Consistent Hashing](/learn/backend/04-data/consistent-hashing/) lesson used a hash to give each key a fixed position. Flags use the same idea with a smaller space. For each user, you work out a bucket from 0 to 99:
+
+```
+bucket = hash(flag name + user id) mod 100
+```
+
+"Mod 100" means the remainder after dividing by 100, so the answer is always from 0 to 99. The rule is: the user sees the new feature if the bucket is below the dial. At 10%, buckets 0 to 9 see it.
+
+Three properties make this work.
+
+- **A user stays put.** The same user id and flag name always give the same bucket. Asha sees the same version on every request, on every server.
+- **The dial only adds users.** Raising the dial from 10% to 50% adds buckets 10 to 49. Nobody who had the feature loses it.
+- **The flag name is part of the hash.** Without it, the same 1% of users would be first in line for every flag. They would take every new risk. With the name mixed in, each flag picks its own 1%.
+
+Fowler's article describes the same idea: use "some sort of consistent cohorting algorithm based on that user's id", for example "a modulo of user ID".
+
+The picture shows it. In it, each dot is one user. The buckets are worked out with a simple rule so you can see them scatter. A real system uses a hash function.
+
+<ShipFlagDial client:visible />
+
+Notice steps 6 and 8. The kill switch works at once, because the code is already deployed. Notice the last step too. A flag at 100% is not finished work. It is a task: delete the flag.
+
+### How flags reach your servers
+
+The `flag_is_on` call runs on every request, maybe many times. Where does it get its answer? There are three common designs.
+
+1. **Ask a flag service on every check.** Simple, always fresh. But every check is a network call. It adds delay to every request. And if the flag service is down, so is every feature that checks it. Grab, the Southeast Asian delivery and payments company, wrote that its older flag library, which wrapped a shared Redis (a fast in-memory store), "started to become a single point of failure" as its services grew. A **single point of failure** is one part whose failure stops the whole system.
+2. **Poll, then check in memory.** Each server fetches all flag settings on a timer, and keeps a copy in memory. A check reads the copy. This is **local evaluation**: the decision happens inside the server, with no network call. Grab's newer library works this way. It regularly fetches its settings from S3 (Amazon's file storage service) and "no network I/O happens during the GetVariables() call". The cost is freshness. A change reaches a server only at its next poll. For a kill switch, the poll interval is how long the bad feature keeps running.
+3. **Stream the changes.** The flag service pushes each change to the servers as it happens. A change reaches them in moments. The cost is a long-lived connection to run and watch.
+
+Whatever you choose, give every flag a **safe default** in code. This is the value the code uses if it cannot reach the flag settings at all. For a new feature, the safe default is usually "off".
+
+Fowler adds a point about where settings live. He says managing flag configuration through source control and re-deploys is preferable, because it moves through the same pipeline and review as code. But some flags, such as kill switches, need a more dynamic path that can change at runtime. The [Configuration as a Deploy](/learn/backend/17-shipping/config-changes/) lesson covers how to change settings safely.
+
+### Flags and deploy strategies work together
+
+A flag does not replace a canary. They guard different things. A canary checks that a new version of the program is healthy on real traffic. A flag checks that a new behaviour is healthy for real users. A mature team uses both. It deploys the code through a canary, with the feature off. Then it releases the feature through a flag, in steps.
+
+### Flag debt
+
+Every flag is a second code path. Code that runs only when the flag is on, and code that runs only when it is off. Both must work. Both need tests. A team with 30 live flags has a huge number of possible combinations.
+
+Fowler's advice: "Savvy teams view their Feature Toggles as inventory which comes with a carrying cost." The cost is real. Flags that stay after the launch are **flag debt**. Dead code piles up. Nobody remembers what the flag does. And someone may flip it, or reuse its name, years later.
+
+Good habits are simple.
+
+- Give each flag an owner and a date to remove it.
+- When a release flag reaches 100% and the metrics are good, delete the flag and the old path in the next deploy.
+- Never reuse an old flag for a new meaning. Give the new feature a new name.
+- Delete old code. Do not leave it "just in case".
+
+## A real outage: Knight Capital, 2012
+
+<IncidentCard
+  org="Knight Capital Americas, a US stock-market trading firm"
+  date="1 August 2012"
+  title="A reused flag woke old code on one server out of eight."
+  cost="About 45 minutes of runaway orders: 4 million executions in 154 stocks, for more than 397 million shares. The firm realized a $460 million loss. The US Securities and Exchange Commission (SEC) also ordered a $12 million penalty."
+  missing="Delete dead code, and never give an old flag a new meaning. Our reading: use a new flag name for a new feature, and do not let the flag be set to yes until every server runs the new code."
+  source="https://www.sec.gov/litigation/admin/2013/34-70694.pdf"
+  sourceLabel="SEC, Release No. 34-70694: In the Matter of Knight Capital Americas LLC"
+>
+
+Knight sent its customers' stock orders to the market through a router called SMARS, which ran on eight servers. A customer's big order is a "parent order". The router splits it into many small "child orders" and sends them to stock exchanges. The numbers below come from the SEC order against Knight.
+
+1. SMARS still held old code for a feature called Power Peg, which Knight had stopped using in 2003. The old code stayed in place and could still be called. In 2005 Knight had moved the counter that tracked how many shares were already filled, and did not retest Power Peg after the move (paragraphs 13 and 14).
+2. For a new stock-exchange programme starting on 1 August 2012, Knight wrote new code to replace the unused code. The new code "repurposed a flag that was formerly used to activate the Power Peg code". Knight meant to delete the old code, so that setting the flag to "yes" would run the new feature (paragraph 13).
+3. From 27 July Knight put the new code on a limited number of servers on successive days. One technician did not copy the new code to one of the eight servers. No second technician reviewed the work, and no written rule required it (paragraph 15).
+4. On 1 August, orders arrived with the flag set to "yes". The seven updated servers handled them correctly. The eighth server ran the old Power Peg code. Because the counter had moved, that code sent child orders again and again, without regard to how many shares were already filled (paragraph 16).
+5. For 212 incoming parent orders, the system sent millions of child orders. Before the market opened, an internal system had sent 97 error emails that mentioned "Power Peg disabled". Knight did not design those emails as alerts, and staff generally did not review them (paragraphs 17 and 19).
+
+</IncidentCard>
+
+<ShipFlagKnight client:visible />
+
+Map it to this lesson. Four of the habits above are missing here. The old code was never deleted, so it was dead code that could wake up. The flag was reused, so one setting had two meanings, depending on which version of the code a server held. Orders that carried the flag reached servers that ran a mix of versions, the same trap the [Deploy Strategies](/learn/backend/17-shipping/deploy-strategies/) lesson warned about. And the SEC notes that Knight had no written protocol for testing unused code on production servers (paragraph 26). Our reading: a flag needs the same discipline as a deploy. Check every server before the flip, and clean up after.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Pick it when |
+|---|---|---|---|
+| Release flag, then roll out by percentage | Small merges. Launch by setting. Fast undo. | A second code path to test. Flag to clean up. | A feature is large, risky, or must launch at a set time |
+| Kill switch | Turn off a failing feature in seconds | Must be built and tested before the incident. Each one is more code. | A feature depends on something that can fail, or costs a lot under load |
+| Ask the flag service on every check | Always fresh | Delay on each check. The flag service is a single point of failure. | Few checks, and freshness matters most |
+| Poll and check in memory | No network call per check. Survives a flag-service outage. | A change reaches servers only at the next poll | Most services, most of the time |
+| Flags kept in source control | Reviewed, tested, auditable | Slow to change. A change needs a deploy. | Release flags and permission flags |
+
+## Interview lens
+
+<Callout type="tip">
+When a design needs a safe launch, say: "I'd ship the code dark, behind a flag, and roll it out by user id: hash the user id with the flag name into a bucket from 0 to 99, so a user stays in one group, and I raise the dial in steps while I watch error rate and latency. The flag also gives me a kill switch with no deploy." Then add the cost: "Each flag is a second code path, so each gets an owner and a removal date."
+</Callout>
+
+<Callout type="mistake">
+Do not say "a feature flag is a deploy". A deploy puts code on servers. A flag controls who sees it. Do not bucket by request id or by a random number per request, because a user will flip between versions. Do not reuse an old flag name for a new feature. And do not say flags are free. Every live flag doubles the paths through that code, and flags that nobody removes are the old code that can wake up.
+</Callout>
+
+<Callout type="deep" title="Why a flag check must never block a request">
+Think about what happens when the flag system itself fails. If every check calls a remote service, the failure of that service becomes a failure of your whole product, even for features that have nothing to do with it. That is why many designs keep a local copy of the settings in memory, set a safe default in code, and treat a failed fetch as "keep using the last good copy". The same pattern appears in the config lesson: a service should keep running on the last settings that worked, and not stop when it cannot read new ones.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A team says "we use flags, so we do not need canaries". What is wrong with that claim?',
+      options: [
+        'Flags cannot be used on servers that run in more than one region of a cloud provider.',
+        'A flag already runs the whole deploy, so a canary would only repeat the same step twice.',
+        'Flags are slower than canaries, so they should only be used for very small features.',
+        'A flag controls who sees a behaviour. It does not check that the program is healthy.',
+      ],
+      answer: 3,
+      explain: 'A canary checks a new program version on real traffic. A flag decides who sees a feature. They guard different things, and mature teams use both: canary the code with the feature off, then release it with the flag.',
+    },
+    {
+      q: 'A flag rolls out to 20% of users. Why is the flag name part of the hash, along with the user id?',
+      options: [
+        'Without it, the same 20% of users would get every new flag first.',
+        'Without it, the hash function would return a different number each time it runs.',
+        'Without it, the dial could not go above 50% for any single flag at all.',
+        'Without it, the flag could not be turned off by the kill switch in an emergency.',
+      ],
+      answer: 0,
+      explain: 'If the bucket depended only on the user id, the same people would get every new feature first and take every new risk. Mixing in the flag name gives each flag its own sample. The hash is stable either way, and the kill switch does not depend on it.',
+    },
+    {
+      q: 'Why do many flag libraries read settings from a copy in memory instead of calling a flag server on every check?',
+      options: [
+        'A server call would always return old data, because flag servers cache their answers.',
+        'The flag server cannot store more than a few settings, so each server needs its own.',
+        'Each check adds delay, and the flag server becomes a single point of failure.',
+        'A copy in memory makes the settings change faster, because there is no polling.',
+      ],
+      answer: 2,
+      explain: 'Checks run on every request. A network call each time adds delay, and an outage of the flag service would hurt every feature that checks it. A local copy avoids both. The price is that a change arrives only at the next poll, so it is not faster.',
+    },
+    {
+      q: 'In the Knight Capital story, which habit would have most directly prevented old code from waking up on the eighth server?',
+      options: [
+        'Raise the flag to 100% in steps, starting from 1%, so the damage is spread out.',
+        'Delete the old code, and give the new feature its own new flag name.',
+        'Turn the flag into a kill switch, so that engineers could turn it off in a few seconds.',
+        'Send the flag to the servers by streaming, so that every server gets it at the same time.',
+      ],
+      answer: 1,
+      explain: 'The harm came from old code that was still present, under a flag whose meaning had changed. If the old code was gone, the eighth server had nothing to run. A new flag name would also have meant that "yes" could not wake the old feature. A faster switch or a slower rollout helps after the damage starts.',
+    },
+  ]}
+/>
+
+## Prove it
+
+No lesson text covers these cases directly. Use what you learned.
+
+<Diagnose
+  client:visible
+  id="feature-flags-request-bucket"
+  title="The page that flips on every refresh"
+  scenario="A flag shows a new home page to 30% of users. Testers say the home page changes between old and new each time they refresh."
+  facts={[
+    'flag: new-home  dial: 30%',
+    'bucket = hash(request id) mod 100',
+    'show new page if bucket < dial',
+  ]}
+  steps={[
+    {
+      prompt: 'Why does one tester see both pages?',
+      options: [
+        'The servers poll the flag settings too slowly, so they hold different values for the dial.',
+        'The cache keeps the last page, so the tester sees an old copy after a refresh.',
+        'The bucket comes from the request id, and each request has a new id, so the same user lands in a new bucket each time.',
+        'The dial is too low, so the new page does not have enough users to be shown reliably.',
+      ],
+      answer: 2,
+      explain: 'A request id is new for every request, so the hash changes, and the user moves between buckets. Slow polling could make servers disagree, but the dial is the same here. The bucket must come from something that stays fixed for the user.',
+    },
+    {
+      prompt: 'What is the best fix?',
+      options: [
+        'Raise the dial to 100%, so that every user sees the same page and the problem goes away.',
+        'Compute the bucket from the user id together with the flag name, so a user stays in one group.',
+        'Store the first page that the user sees in the server memory, and reuse it on the next request.',
+        'Lower the poll interval to one second, so all servers agree on the dial at the same time.',
+      ],
+      answer: 1,
+      explain: 'The user id with the flag name gives the same bucket on every request and on every server, and each flag gets its own sample. Raising the dial to 100% hides the bug and removes the test. Memory on one server does not help when the next request lands on another.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the primary sources used above.
+
+- [Martin Fowler (Pete Hodgson): Feature Toggles](https://martinfowler.com/articles/feature-toggles.html) (the four kinds of flag, lifetimes, flag debt)
+- [Grab Engineering: Feature toggles and A/B testing](https://engineering.grab.com/feature-toggles-ab-testing) (polling, local evaluation, and the single point of failure)
+- [SEC Release No. 34-70694: Knight Capital Americas LLC](https://www.sec.gov/litigation/admin/2013/34-70694.pdf) (the order that tells the Knight story; paragraphs 12 to 19 and 26)

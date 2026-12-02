@@ -1,0 +1,358 @@
+---
+summary: 'AI-written backend code rarely fails on syntax. It fails in repeatable ways that tests on one machine never show: no idempotency, check-then-write races, retries without limits, N+1 queries, missing indexes, unbounded reads, time zone slips and swallowed errors. Each one maps to a lesson you already know, so you can review for them in order of damage.'
+requires: ['03-api-design/idempotency', '07-reliability/timeouts-retries', '09-patterns/contention']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import CrossTrackLink from '../../../components/CrossTrackLink.astro';
+import Ai13FailLostUpdate from '../../../components/anim/lessons/Ai13FailLostUpdate.tsx';
+
+## The problem
+
+A marketplace in Pune pays its sellers every evening by UPI (India's instant bank-to-bank payment system). A developer asks an assistant for a payout endpoint. An **endpoint** is one address on your server that answers one kind of request, here `POST /payouts`. The assistant writes it in minutes. The tests pass. The code reads cleanly. The team ships it. This story is illustrative.
+
+Two weeks later, finance sees two problems. Some sellers were paid twice for one payout. And the seller dashboard is slow, with the database processor sitting near 90% busy.
+
+Nobody wrote a wrong line. Each line does what it says. The code was written for one request at a time, on a fast network, with an empty database. Production has none of those.
+
+This lesson is a field guide to that gap. AI-written code fails in patterns, and each pattern is a bug class that backend engineers have met for years. You already know the cure for each one from an earlier lesson. The new skill is to look for them on purpose, because the code comes fast and looks finished.
+
+The [next lesson](/learn/backend/13-building-with-ai/ai-code-security/) covers the security side of the same problem. Here we stay with correctness and load.
+
+<CrossTrackLink id="ai/a15-craft/driving-coding-agents">
+That lesson teaches the general habits for driving a coding agent: instruction files, plans, specs, and a generic order for reading a diff. This lesson adds what to look for in a backend diff.
+</CrossTrackLink>
+
+## What the studies say, and what they do not
+
+Start with what is measured, so we do not claim more than the evidence gives.
+
+- A study of six code models on 164 small programming tasks looked at their wrong answers. The most common cause was a wrong direction in the logic or a wrong condition. Most errors spread across several lines ([Wang et al., 2025](https://arxiv.org/html/2406.08731v3)).
+- A study of 333 bugs from three older code models found the most common pattern was misreading what was asked (about one bug in five), then a missed corner case (about 15%) ([Tambon et al., 2024](https://arxiv.org/html/2403.08937)).
+- A **vendor** study is a study by a company that sells a related product, so read its numbers with care. CodeRabbit, which sells an AI code review tool, compared 320 open-source pull requests co-authored with AI against 150 written by people. It reported about 10.8 issues per pull request for AI against about 6.5 for people, and about eight times as much excessive input and output work in the AI ones. It decided "written by AI" from co-author signals, and it says it cannot guarantee that the others were fully human ([CodeRabbit, December 2025](https://www.coderabbit.ai/blog/state-of-ai-vs-human-code-generation-report)).
+
+Now the gap. Those studies mostly test small, single-function tasks. No rate is given here for how often AI code has an N+1 query, a missing index, an unbounded query, a time zone bug or a missing idempotency check. We teach them as known backend bug classes, linked to the lessons that explain each one. Our reading: assistants learn from public code, and public code is full of tutorials and demos that run on one machine for one user. Code written in that style is correct at small scale and breaks at larger scale. We have no study that proves this cause. It is a reasonable guess that matches the pattern of bugs.
+
+## Why "the tests pass" tells you little
+
+A test sends one request at a time, to a database with ten rows, over a network that never drops a message. Think of a driving test held in an empty car park at noon. Passing it says you can steer. It says nothing about rush hour.
+
+Every bug in this lesson needs something the test did not have: two requests at the same moment, a lost reply, ten million rows, a slow bank, a clock in another time zone. So the fix is not "write more of the same tests". The fix is to know the list, read the diff for each item, and add the one test that creates the missing condition.
+
+The list below is ordered by **blast radius**, which means how much damage a bug does when it goes wrong. Money bugs come first. Slow pages come after. Untidy code comes last.
+
+## Group 1: money and repeats
+
+### 1. No idempotency
+
+**What it is.** An operation is **idempotent** when doing it twice has the same effect as doing it once. The [Idempotency](/learn/backend/03-api-design/idempotency/) lesson showed the cure: the client sends a unique key with each request, and the server stores the result under that key.
+
+**Picture.** A lift button. Pressing it five times does not call five lifts.
+
+**Why assistants skip it.** A tutorial `POST /payouts` takes the request, does the work, and returns. It has no retry in its world. In production, a phone on a weak network times out and the app sends the request again. The server did the work the first time, so now the seller is paid twice.
+
+**What to check.** Every endpoint that moves money or creates something must accept a key, and the database must back it with a unique constraint. A **unique constraint** is a rule inside the database that refuses a second row with the same value. A check in application code is not enough, because two requests can both pass it at the same time (see the next item).
+
+### 2. Check, then write, with no protection
+
+**What it is.** The code reads a value, decides, and writes. In between, another request can change the value. The [Contention](/learn/backend/09-patterns/contention/) lesson called this a lost update, and the [Transactions](/learn/backend/04-data/transactions/) lesson showed why the default database setting does not stop it.
+
+**Picture.** Two people check the same cheque book balance at the same time, then each writes a cheque for most of it.
+
+**Why assistants write it.** "Read the balance, check it is enough, subtract, save" is how people explain the rule in plain words. The code mirrors the words. It is correct for one request and wrong for two.
+
+**Example.** Step through the payout code the assistant wrote. Two requests ask to pay out ₹80 from a wallet that holds ₹100.
+
+<Ai13FailLostUpdate client:visible />
+
+The fix is a **conditional update**: one statement that checks and changes in the same step, then a look at how many rows changed. Zero rows means the condition failed, so refuse. An assistant often writes the update and forgets to read the row count. Check that.
+
+Two other cures, from the Contention lesson, are a row lock and a version check. All three are fine. The one that does not work is the original: read, check, write.
+
+### 3. Retries with no timeout, no backoff and no limit
+
+**What it is.** A **timeout** is how long you wait for an answer before you give up. A **retry** is a second try after a failure. **Backoff** means each retry waits longer than the last, and **jitter** adds a small random delay so many clients do not retry in step. The [Timeouts and Retries](/learn/backend/07-reliability/timeouts-retries/) lesson explained all of it, including how retries multiply across layers: five layers with three attempts each can turn one request into 243 calls on the database.
+
+**Picture.** A crowd that all rings the same shop bell again every second, because the door is closed.
+
+**Why assistants write it.** The usual shape is a loop of five attempts with a short fixed sleep. It has no timeout on the call, no jitter, and it retries every kind of error, including the ones that can never succeed. It also retries a `POST` that is not idempotent, which links straight back to item 1. The two bugs compound: the retry code that "adds reliability" is what creates the double payout.
+
+**What to check.** Three questions for any retry loop. Is there a timeout on each call? Does the delay grow, with jitter? Is the operation safe to repeat? And does only one layer in the chain retry?
+
+## Group 2: slow under real data
+
+### 4. N+1 queries
+
+**What it is.** The code runs one query to get a list, then one more query for each row in the list. The [GraphQL and RPC](/learn/backend/03-api-design/graphql-rpc/) lesson named it N+1 and showed the fix: gather the lookups into one batch.
+
+**Picture.** Going to the shop 50 times for one item each time, instead of once with a list.
+
+**Why assistants write it.** Code that loops over orders and asks for each order's items reads naturally. With an object-relational mapper (a library that turns database rows into objects) the extra query can be hidden inside an innocent-looking line like `order.items`. With 5 test orders you cannot feel it.
+
+**Example.** A Swiggy-style order history page loads 500 orders. The code runs 1 query for the orders and 500 more for the items. The page takes seconds, and the database does most of its work answering tiny questions. The fix is one query that joins the items, or one batched lookup for all 500 order ids.
+
+### 5. A new query with no index
+
+**What it is.** An **index** is a sorted side structure that lets the database find rows without reading the whole table. The [Indexing](/learn/backend/04-data/indexing/) lesson showed how a B-tree does that. Without one, the database does a **full scan**: it reads every row.
+
+**Picture.** Finding one name in a phone book that has no alphabetical order.
+
+**Why assistants write it.** The assistant adds a query like "this seller's pending payouts, newest first". It does not see your table size, and it does not add a migration for an index unless you ask. On a test table the query is instant. On a table of millions of rows it reads all of them, on every page view.
+
+**What to check.** For every new query in a diff, ask: which index serves this filter and this sort? Run `EXPLAIN` on the query against a realistically sized table. A full scan on a big table is the answer you are looking for.
+
+### 6. Unbounded queries
+
+**What it is.** A query with no `LIMIT`, or an API that returns every row. The [Pagination](/learn/backend/03-api-design/pagination/) lesson showed the safer shape: a page size and a cursor.
+
+**Picture.** Asking a library for "the books" and getting a lorry-load.
+
+**Why assistants write it.** `SELECT * FROM payouts WHERE seller_id = ?` answers the question as asked. With 10 test rows it returns 10. After two years it returns 200,000 and the server runs out of memory. Always ask: what is the largest this result can ever grow to?
+
+### 7. Leaked connections
+
+**What it is.** A **resource leak** is when code opens something, such as a database connection or a file, and does not close it on every path. The [PostgreSQL](/learn/backend/08-technologies/postgresql/) lesson showed that a server holds a small pool of connections. A **connection pool** is a fixed set of ready-made connections that requests borrow and return.
+
+**Picture.** Library books that are borrowed and never returned. Soon the shelf is empty and everyone waits.
+
+**Why assistants write it.** The happy path closes the connection. The error path, where an exception jumps out early, does not. Each failed request leaks one. After enough failures the pool is empty, every new request waits, and the whole service looks dead although the database is fine. Check that every opened resource sits inside a block that closes it on error too (`with` in Python, `try`/`finally`, or `using`).
+
+## Group 3: quiet wrongness
+
+### 8. Time zones and clocks
+
+**What it is.** A **time zone** is a region's rule for what the clock shows. India Standard Time (IST) is 5 hours 30 minutes ahead of UTC, the world reference time. The [IDs and Time](/learn/backend/10-advanced/ids-and-time/) lesson showed that clocks can disagree and jump. A second fact sits on top: the same moment has different dates in different zones.
+
+**Example.** The server runs in UTC. A job builds "today's orders" with the server's date. An order placed at 1:00 am IST on 5 December is 7:30 pm UTC on 4 December. It lands in the 4 December report, and the seller sees it on the wrong day.
+
+**Fix.** Store every moment in UTC. Convert to a zone only when you show it. When a rule means "the Indian business day", say so in code, with the zone named.
+
+### 9. Swallowed errors
+
+**What it is.** The code catches an error and carries on as if nothing happened. It logs nothing, or it logs and still returns success.
+
+**Picture.** A smoke alarm with the battery taken out. The room is quiet, and it is on fire.
+
+**Why assistants write it.** A broad `except` that returns a default makes the demo keep running, and the demo is what the assistant is trying to produce. A failed bank call then marks the payout "paid". Finance finds it a week later. The [Observability](/learn/backend/07-reliability/observability/) lesson covers how to see such failures. Check that every failure is raised, retried or recorded, and never turned into success.
+
+### 10. Copy-paste instead of reuse
+
+Assistants add new code easily and often do not search for the helper that already exists. GitClear, a vendor that analyses code, reported that blocks of five or more duplicated lines grew about eightfold during 2024, across 211 million changed lines ([DevClass, February 2025](https://www.devclass.com/ai-ml/2025/02/20/ai-is-eroding-code-quality-states-new-in-depth-report/1626250)). Duplicates are not a bug today. They are a bug later: someone fixes the payout rule in one copy and the other copy stays wrong. Name the existing helper in your prompt.
+
+### 11. Library calls that do not exist or are out of date
+
+An assistant learned from older code. It may call a function that was renamed, or one that never existed. A 2026 study of 11 models on 270 real library updates found that, without current documentation in the prompt, only about 43% of generated examples ran ([study](https://arxiv.org/abs/2604.09515)). Another study looked at deprecated calls in seven models ([study](https://arxiv.org/abs/2406.09834)). The cheap defence is to run the code, and to paste the current documentation for the version you use. The security cousin of this problem, a package name that does not exist, is in the [next lesson](/learn/backend/13-building-with-ai/ai-code-security/).
+
+## A review order by blast radius
+
+Use this table when you read an AI-written backend diff. Go from the top. Stop and fix before you read the next row.
+
+| Look for | What breaks | Where you learned the cure |
+|---|---|---|
+| A write with no idempotency key and no unique constraint | Double payments, double orders | [Idempotency](/learn/backend/03-api-design/idempotency/) |
+| Read, then decide, then write | Lost updates, overspending | [Contention](/learn/backend/09-patterns/contention/) |
+| A retry loop | Retry storms, repeated side effects | [Timeouts and Retries](/learn/backend/07-reliability/timeouts-retries/) |
+| `except` that returns success | Silent failure | [Observability](/learn/backend/07-reliability/observability/) |
+| Dates built from the server's local time | Wrong day, wrong cut-off | [IDs and Time](/learn/backend/10-advanced/ids-and-time/) |
+| A query inside a loop | N+1, slow pages | [GraphQL and RPC](/learn/backend/03-api-design/graphql-rpc/) |
+| A new filter or sort with no matching index | Full scans | [Indexing](/learn/backend/04-data/indexing/) |
+| A list with no limit | Memory blow-up | [Pagination](/learn/backend/03-api-design/pagination/) |
+| A connection or file opened without a guaranteed close | Empty pool, frozen service | [PostgreSQL](/learn/backend/08-technologies/postgresql/) |
+
+## Make the missing condition appear
+
+For each bug class, one small test creates what the test suite lacked.
+
+- **Two at once.** Fire two identical requests in parallel at a payout. Expect one success and one refusal.
+- **Same request twice.** Send the same key twice. Expect one payout and the same reply both times.
+- **Lost reply.** Make the bank stub time out after it has done the work. Expect no second payout on retry.
+- **Count the queries.** Load a page with 100 rows and assert the number of queries stays small. It should not grow with the row count.
+- **Big table.** Run the slow query on a table with millions of generated rows and look at the plan.
+
+An assistant can write all of these. It will not write them unless the prompt asks. Put the list in the prompt, or in the repo's instruction file.
+
+## Trade-offs
+
+| Check | You gain | You pay | Choose it when |
+|---|---|---|---|
+| A checklist read of every diff | Finds the whole bug class by eye | Reviewer time and discipline | Every change that touches money, retries or queries |
+| Database constraints (unique, check) | The database refuses what the code forgets | A schema change, and clear errors to handle | Always for money and for anything that must be unique |
+| A parallel-requests test | Shows races that serial tests hide | Harder to write, and it can be flaky | Any read-then-write on shared data |
+| A query-count assertion | Catches N+1 early and cheaply | Needs test data with many rows | List pages and anything with nested data |
+| Review on a large table | Shows full scans and big result sets | A realistic copy of data, with privacy care | Before a new query reaches production |
+| Asking the assistant to critique the diff for these classes | A fast first pass | It shares the blind spots of the model that wrote the code | As a first read only, never in place of your own |
+
+## What experienced teams know
+
+1. **Most AI bugs are misread requirements, not typos.** In the 333-bug study, misreading the prompt was the top pattern and missed corner cases came second ([Tambon et al.](https://arxiv.org/html/2403.08937)). Our reading: the prompt is the specification. Write the failure cases into it (retries, duplicates, timeouts, partial failure) before the assistant writes the first line.
+
+2. **AI pull requests carry more issues, per one vendor.** CodeRabbit found about 10.8 issues per AI pull request against about 6.5 for human ones, and far more excessive input and output work ([CodeRabbit](https://www.coderabbit.ai/blog/state-of-ai-vs-human-code-generation-report)). It is a vendor with a product to sell, and the sample was 470 pull requests. Our reading: treat it as a pointer to where to look, namely loops with I/O inside, and not as a rate for your team.
+
+3. **Retry code is the most dangerous code to accept as written.** The AWS Builders' Library says to set timeouts on every remote call and to retry only operations that are safe to repeat ([AWS](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter)). Our reading: when an assistant adds "reliability", ask which layer retries, and whether the call is idempotent.
+
+4. **Copy-paste is the quiet cost.** GitClear reports duplicated blocks growing about eightfold in 2024, and says assistants see only a limited window of the code around them ([DevClass](https://www.devclass.com/ai-ml/2025/02/20/ai-is-eroding-code-quality-states-new-in-depth-report/1626250)). Our reading: point the assistant at the existing helper by name, and refuse a diff that re-implements one.
+
+5. **Give the model current docs.** Without documentation for the changed library, about 43% of generated examples ran in the 2026 study. Even with it, the best run reached about two in three ([study](https://arxiv.org/abs/2604.09515)). Our reading: paste the docs for your exact version, then run the code. Never trust a call you did not execute.
+
+## Interview lens
+
+<Callout type="tip">
+Say it as a method: "I read an AI-written backend diff for a fixed list of failure classes. First money: is the write idempotent, and is a read-then-write protected by a conditional update or a lock? Then retries: is there a timeout, backoff with jitter, and a safe operation to repeat? Then load: queries in a loop, new filters with no index, lists with no limit. Then quiet failures: swallowed errors and time zones. For each one I add a test that creates the missing condition, such as two parallel requests." That shows you know the bugs and the cures, not only the tool.
+</Callout>
+
+<Callout type="mistake">
+Do not say "the assistant's code passed the tests, so it is safe". Tests on one machine never show a race or an N+1. Do not claim "AI code has N+1 queries in X% of cases" without a study, because none that we found measures it. Do not say "add more servers" to a slow list page before you count the queries.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'aifail-why-tests-pass',
+      q: 'An AI-written payout endpoint passes every test, yet pays some sellers twice in production. What is the most likely reason?',
+      options: [
+        'The tests sent one request at a time and never repeated a request or sent two at once',
+        'The assistant used a programming language that the database driver does not support',
+        'The tests were run with too many sellers in the test data, so the endpoint slowed down',
+        'The payout code had a syntax error that only shows when real traffic reaches the server',
+      ],
+      answer: 0,
+      explain: 'A double payout needs a repeated request or two overlapping requests. Tests that send one request at a time never create that. A syntax error would fail at once, not under load. A language mismatch would fail in the tests too. More test data would show slowness, not double pay.',
+    },
+    {
+      id: 'aifail-conditional-update',
+      q: 'Two requests each try to take ₹80 from a ₹100 wallet. Which code stops both from succeeding?',
+      options: [
+        'Read the balance, check it is at least 80, then write the new balance back',
+        'Read the balance twice and compare both reads before doing the write',
+        'One UPDATE that subtracts 80 only if the balance is at least 80',
+        'Add a short sleep before the write so the first request can finish first',
+      ],
+      answer: 2,
+      explain: 'The database applies the check and the subtraction together, and the second statement sees the new balance and changes zero rows. Reading twice still leaves a gap before the write. A sleep only shrinks the gap. The first option is the bug itself.',
+    },
+    {
+      id: 'aifail-n-plus-one',
+      q: 'An order list page for 500 orders makes 501 database queries. What is the right fix?',
+      options: [
+        'Add more application servers behind the load balancer so each one runs fewer queries',
+        'Fetch the items for all 500 orders in one joined or batched query',
+        'Raise the database connection pool size so the 501 queries can run at the same time',
+        'Add an index on the order id column so that each of the 501 queries runs a bit faster',
+      ],
+      answer: 1,
+      explain: 'The cost comes from the number of queries, so cut the number: one query for the orders and one batched lookup for all their items. More servers or a bigger pool spread or hide the same work. An index makes each query faster but still leaves 501 of them.',
+    },
+    {
+      id: 'aifail-ist-date',
+      q: 'A server in UTC builds "today\'s orders" from its own date. A seller in India sees an order placed at 1:00 am IST on 5 December in the 4 December report. Why?',
+      options: [
+        'The database stored the order with the wrong time because the server clock had drifted several hours',
+        'The assistant forgot to add an index on the order date column of the orders table',
+        'IST is behind UTC, so the order was placed on 4 December and the report is right',
+        'It is 7:30 pm UTC on 4 December, and the code used the server date',
+      ],
+      answer: 3,
+      explain: 'IST is 5 hours 30 minutes ahead of UTC, so 1:00 am IST on 5 December is 7:30 pm UTC on 4 December. The fix is to store UTC and name the zone when you cut a business day. Clock drift is a separate problem, and an index would not change which date the code picks.',
+    },
+    {
+      id: 'aifail-evidence-honesty',
+      q: 'A colleague says "studies show AI code has N+1 queries in about 30% of cases." What is the best reply?',
+      options: [
+        'Agree, because N+1 is the most common bug in every AI generated backend code base',
+        'Ask for the study, because none that we know of counts N+1 queries',
+        'Agree, but say that the true rate is probably higher in code written for older databases',
+        'Reject it, because assistants never produce an N+1 query when they use an ORM library',
+      ],
+      answer: 1,
+      explain: 'The measured studies cover logic errors, misread prompts and vendor review counts, not N+1 queries. N+1 is a known bug class that is cheap to check for, so teach it as that, without an invented rate. Saying assistants never write it is just as unsupported.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="aifail-double-payout"
+  title="Paid twice"
+  scenario="A UPI payout call to the bank times out after 10 seconds. The assistant-written code retries up to 3 times. Some sellers get the same payout 2 or 3 times."
+  facts={[
+    'POST /payouts  body: seller_id, amount',
+    'no Idempotency-Key header',
+    'bank log: 3 transfers, same seller, same amount, about 12 s apart',
+    'bank reply to attempt 1: success, but it arrived after the 10 s timeout',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the root cause?',
+      options: [
+        'The bank processed attempt 1, the reply arrived late, and the retry had no key to match',
+        'The bank has a bug that runs every transfer three times whenever it is called more than once',
+        'The timeout of 10 seconds is too short, so a longer timeout alone would remove the problem',
+        'The sellers pressed the pay button three times, so the three payouts are the correct result',
+      ],
+      answer: 0,
+      explain: 'The first transfer did happen. Only the reply was late. With no key, the retry looks like a new payout. A longer timeout would reduce but not remove the case, since replies can always be lost. The bank log shows our own retries, not a bank bug.',
+    },
+    {
+      prompt: 'Which fix removes the bug class?',
+      options: [
+        'Retry less often, with a delay of 30 seconds between each of the three attempts',
+        'Remove the retry loop so the endpoint tries the bank exactly once, then reports failure',
+        'Send a unique payout key with each transfer, store it with a unique constraint, reuse it on retry',
+        'Check the seller balance after each attempt and stop retrying as soon as it looks lower',
+      ],
+      answer: 2,
+      explain: 'A stable key lets the bank and your database recognise a repeat and return the saved result. Slower retries still double pay. Removing retries loses real failures. Reading the balance afterwards is the same check-then-act gap again.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="aifail-order-list-cpu"
+  title="Database at 90%"
+  scenario="The seller dashboard lists the latest 500 orders. After launch, the database CPU sits at 90% and the page takes 4 seconds."
+  facts={[
+    'queries per page load: 501',
+    'orders table: 40 million rows, index on (seller_id, created_at)',
+    'slow query log: 500 copies of  SELECT * FROM items WHERE order_id = ?',
+    'items.order_id has an index',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the root cause?',
+      options: [
+        'The items table is missing an index, so every lookup reads the whole table',
+        'A loop asks for the items of each order one at a time, which is the N+1 pattern',
+        'The orders table is too big, so any query that touches it must be slow to answer',
+        'The connection pool is too small, so queries wait for a free connection each time',
+      ],
+      answer: 1,
+      explain: 'The facts show one list query plus 500 tiny lookups, and the lookup column already has an index. The problem is the count of queries, not their speed. A bigger table or pool would not explain 500 identical queries.',
+    },
+    {
+      prompt: 'What is the best fix?',
+      options: [
+        'Fetch the items for all 500 order ids in one query, or join them into the list query',
+        'Cache each single-order lookup in memory for one hour so repeated lookups are free',
+        'Move the items table to a second database so that the lookups stop blocking the first',
+        'Show only 50 orders per page and leave the code that loops over them as it is',
+      ],
+      answer: 0,
+      explain: 'One batched query replaces 500 round trips. A cache helps only on repeats and adds stale data. A second database moves the cost. Fewer rows per page cuts the damage tenfold but keeps the loop, which will come back on the next list.',
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Wang et al., "Where Do Large Language Models Fail When Generating Code?"](https://arxiv.org/html/2406.08731v3): the study of six models on 164 small tasks, and the semantic error types.
+- [Tambon et al., "Bugs in Large Language Models Generated Code"](https://arxiv.org/html/2403.08937): the 333-bug study and its bug patterns.
+- [CodeRabbit, "State of AI vs Human Code Generation"](https://www.coderabbit.ai/blog/state-of-ai-vs-human-code-generation-report): a vendor's own report on 470 pull requests.
+- [AWS Builders' Library, "Timeouts, retries, and backoff with jitter"](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter): why retries multiply, and how to bound them.
+
+You do not need to read these to follow the lesson. They are here for people who want the data.

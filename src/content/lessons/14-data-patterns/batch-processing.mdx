@@ -1,0 +1,276 @@
+---
+summary: 'A batch job splits a large, fixed set of data across many machines, groups records by key, and combines them. The shuffle is the costly step, one hot key can ruin it, and reruns must be safe.'
+requires: ['08-technologies/flink', '08-technologies/blob-storage', '14-data-patterns/analytics-storage']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import DataShuffleSkew from '../../../components/anim/lessons/DataShuffleSkew.tsx';
+import DataRerunSafe from '../../../components/anim/lessons/DataRerunSafe.tsx';
+
+## The problem
+
+A marketplace pays its sellers every day. Each night a job reads the day's orders, takes out returns and fees, and works out one payout per seller. The finance team sends those payouts to the banks at 6 a.m. If the job is late, sellers are paid late, and finance phones the engineers.
+
+Last year the job ran for two hours. It started at midnight and finished at 2 a.m. Then the marketplace grew, and a big sale added more orders. This morning the job was still running at 6 a.m. The payouts missed the cut-off, which is the time after which the banks will not take the file.
+
+This job is a **batch job**. It takes a fixed pile of data (all of yesterday's orders), runs from start to end, writes its result, and stops. Its input has an end. That is different from a **stream** job, which never stops and reacts to each new event. The [Flink](/learn/backend/08-technologies/flink/) lesson covered streams.
+
+Batch work is common because many answers are only needed by a deadline. Payouts, invoices, monthly reports and rebuilds of search indexes all fit. A batch job reads a large amount of data in one go. It is cheap per record, and it is easy to run again.
+
+This lesson shows how the job gets spread across many machines, why one huge seller can still make it crawl, and how to run it again without paying anyone twice.
+
+## The naive version: one machine, one loop
+
+The first version is a single program:
+
+1. Read every order of the day.
+2. Keep a running total for each seller in a map in memory.
+3. Write one payout per seller.
+
+It works for 100,000 orders. It breaks as data grows, in three ways.
+
+- **Memory.** The totals for every seller must fit on one machine.
+- **Time.** One machine reads one stream of records. Doubling the data about doubles the time. You cannot buy a machine that is twice as fast for long.
+- **Crashes.** If the machine dies at hour three, the whole job starts again from the beginning.
+
+The fix is to share the work among many machines. The hard part is that a seller's orders are spread across the whole file, and one total needs all of them.
+
+## Split, process in parallel, combine
+
+In 2004, engineers at Google published a paper on a method called **MapReduce**. The idea has three steps. Every batch engine since then follows it.
+
+Take the payout job.
+
+1. **Map.** Cut the input into slices. Give each slice to a different machine, called a **worker**. Each worker runs a small function on each record on its own: it turns an order into a pair, the seller id and the amount. A pair of a name and a value is a **key-value pair**. The seller id is the **key**. Workers need no talk with each other, so you can add as many as you have slices.
+2. **Shuffle.** Now move the pairs so that every pair with the same key lands on the same machine. All orders of seller 7 must meet, or nobody can add them up. Each key is sent to a **reducer**, a worker that handles a group of keys. The paper's default rule for picking the reducer is `hash(key) mod R`. A **hash** is a fixed recipe that turns a key into a number. **Mod R** takes the remainder after dividing by R, the number of reducers. So each seller id always gives the same reducer number.
+3. **Reduce.** Each reducer runs a function over all the values of each key it holds. For payouts, it adds the amounts, takes out fees, and writes one line per seller.
+
+The paper's own example is counting words in a huge pile of documents. Map turns each word into a pair of the word and the number 1. Reduce adds up the ones for each word. Same shape, different data.
+
+Picture a school election. Many volunteers each take a box of ballots and sort them into piles by candidate (map). Piles for the same candidate go to the same table (shuffle). Each table counts its piles (reduce).
+
+When a worker dies, the library runs that worker's tasks again on another machine. A **task** is one unit of work given to one machine. The crash no longer restarts the whole job.
+
+### The shuffle is the costly step
+
+Map and reduce work on data that is already on the machine. The shuffle sends data between machines. The Spark guide says that "The Shuffle is an expensive operation since it involves disk I/O, data serialization, and network I/O." (Serialization is turning data into bytes that can be sent.)
+
+So the engineer's habit is to send less through the shuffle. Spark's guide advises that if you group in order to total something, use `reduceByKey` instead of `groupByKey`. It says this "will yield much better performance". Our reading of why: each worker adds up what it has locally first, so it sends one subtotal per seller instead of every order.
+
+### Spark
+
+**Spark** is the engine most teams use for batch work today. It is open source. It runs the same split, shuffle and combine plan across a cluster, a group of machines that act as one. The difference is how it treats the steps between. The original MapReduce wrote the result of each job to files, and the next job read them. In Spark one job can chain many steps. When you ask, it can keep a dataset in memory across steps. The Spark guide calls this "persisting (or caching) a dataset in memory across operations", and says it is one of Spark's most important abilities. In-memory reads are much faster than disk reads.
+
+## Data skew: one giant seller
+
+Now see what happens to the nightly job. The animation shows a small model. Seller E is a giant: most of the orders belong to E.
+
+<DataShuffleSkew client:visible />
+
+The shuffle sent all of E's records to one reducer, because the rule maps one key to one reducer. The other reducers finished fast and waited. The whole job takes as long as its **slowest task**.
+
+This is **data skew**: the data is uneven across partitions, so one task has far more work than its peers. A **partition** is one slice of the data that one task handles. A big sale makes it worse. One mega-seller can have more orders than a thousand small ones.
+
+AWS's guide on Spark gives a typical sign: "as observed in Spark UI, a single task is processing 25 times more data than other tasks." The **Spark UI** is the web page that shows each task of a running job.
+
+Note what does not help: **more machines**. If you double the number of reducers, E still lands on one of them. A key is never split by the shuffle rule. Extra machines sit idle while one works.
+
+### The fix: salting
+
+**Salting** means adding a random piece to a hot key so it becomes several keys. Picture one till in a shop with a queue of 100 people. You open four tills and hand each customer a random till number. The queue splits four ways.
+
+For seller E, the job adds a random suffix, `E0` to `E3`, before the shuffle. The shuffle sees four different keys and spreads them. Each reducer now has a fair share. The job adds one small step at the end: sum `E0` to `E3` into one total for E. For a total, this is a two-stage sum: sum with the suffix, drop the suffix, sum again.
+
+For a **join** (a step that attaches data from a second table, such as each seller's fee rate, by matching on the key), the salt must match on both sides. The big side gets the random suffix. The small side is copied once per suffix, so each salted key finds its match. The [ONS Spark guide](https://best-practice-and-impact.github.io/ons-spark/spark-concepts/salted-joins.html) states the rule: "Provided the salting is identical in both DataFrames the result of the join will be correct."
+
+Salting has a cost. The AWS guide warns that it can create "numerous tiny tasks for non-skewed keys". The small side is also copied several times. So salt only the hot keys, not every key. Find them first, from the Spark UI or a quick count of records per key.
+
+Recent Spark versions can also fix some skew alone. [Spark's tuning guide](https://spark.apache.org/docs/latest/sql-performance-tuning.html) describes an option, adaptive query execution, that "dynamically handles skew in sort-merge join by splitting (and replicating if needed) skewed tasks". A **sort-merge join** is one way Spark joins two big tables. The docs list default limits: a partition counts as skewed when it is over 5 times the median partition size and over 256 MB. Defaults change between versions, so check the docs for yours. The feature is described for sort-merge joins, so for a plain sum you may still need to salt by hand.
+
+## Rerunning safely
+
+Jobs fail. A machine dies, a network drops, a bug is fixed and the job is run again. A good batch job must be safe to run twice. The [Idempotency](/learn/backend/03-api-design/idempotency/) lesson called an operation **idempotent** if doing it many times has the same effect as doing it once.
+
+Appending is the trap. Watch what happens to the payouts.
+
+<DataRerunSafe client:visible />
+
+The safe pattern has two parts:
+
+1. **Write to a temporary place, and publish with one swap.** The MapReduce paper does this. A task writes its output to a temporary file, and "atomically renames" it to the final name when it is complete. **Atomic** means it happens all at once or not at all. The paper says it is the app's job to make such side effects atomic and idempotent. A reader sees nothing from the run, or all of it.
+2. **Make the output depend only on the input.** Use the date of the run as a parameter. Do not call "the current time" inside the job. Read a fixed slice of data, such as one day of orders, and not "everything in the table now". Then a rerun gives the same answer.
+
+A table format such as Iceberg, from the [Analytics Storage](/learn/backend/14-data-patterns/analytics-storage/) lesson, does the swap by replacing one metadata file in one atomic step. On a file system, a rename can do it.
+
+A related habit: write each day to its own folder, named by date, such as `payouts/2026-12-01/`. A rerun replaces that whole folder. It never adds to the old one. The [Blob Storage and CDN](/learn/backend/08-technologies/blob-storage/) lesson covers storing such files as objects under keys.
+
+## Backfills
+
+A bug in the fee calculation went live on 1 November. You fix it on 10 November. Ten days of results are wrong. A **backfill** is a rerun of the job over old dates to fix them.
+
+Because the job takes a date as a parameter and is safe to run twice, a backfill is just the same job run for each of the ten dates. Three cautions:
+
+- **Order.** If one day's output depends on the day before (running balances), run the days in order.
+- **Share the cluster.** A ten-day backfill can starve tonight's run. Limit how many days run at once, so the nightly cut-off is still met.
+- **The world has moved.** Rerunning does not take back money that was already sent. If sellers were underpaid, you send a correction as a new payment, the same idea as the compensating event in the [Event Sourcing and CQRS](/learn/backend/14-data-patterns/event-sourcing-cqrs/) lesson. If downstream systems read the old output, tell them.
+
+## Batch or stream: Lambda and Kappa
+
+**Batch** gives high throughput and simple reruns. The price is late results. **Stream** gives results in seconds. The price is a system that must run all day and handle events in any order.
+
+[Razorpay](https://razorpay.com/blog/?p=2488), an Indian payments company, wrote in 2020 about this move. Its first analytics pipeline ran a batch job that queried its MySQL application database on a schedule, and it could not slice the data in real time. It replaced it with a pipeline that reads the database's changes and uses Spark to write them out in small batches every few seconds. It said that was close to half a billion events a day. A batch of a few seconds is still a batch. That is why Spark can serve both styles.
+
+Many teams need both: fresh numbers now and exact numbers later. Jay Kreps, in a 2014 article, described two ways to get them.
+
+- **Lambda architecture.** Send the same input to a batch system and a stream system in parallel. The stream gives quick answers. The batch gives exact ones later. At query time you stitch the two together. Kreps' complaint is that you must "maintain code that needs to produce the same result in two complex distributed systems", which he says "is exactly as painful as it seems like it would be".
+- **Kappa architecture.** Keep the stream, and make it the only system. Keep the full log for a long time. When you need to reprocess, start a second copy of the stream job from the beginning of the retained log, and write to a new output table. When it has caught up, switch readers to the new table and delete the old one. One code path. The cost is long log retention and double output while both versions exist.
+
+Kreps wrote in 2014 that he saw Lambda as "just a temporary state driven by the current limitation of off-the-shelf tools". That is his opinion, from a time when stream tools were younger. Our reading: choose by the need. Payouts due at 6 a.m. suit a batch job. A fraud check on each payment needs a stream. When you need both, ask whether one engine can run the same logic over a stored log and over live events before you build two systems.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose when |
+|---|---|---|---|
+| Batch job | Throughput, simple reruns, cheap per record | Results arrive late, deadline risk | Payouts, reports, rebuilds due by a cut-off |
+| Stream job | Fresh results in seconds | Always on, harder state and ordering | Fraud checks, live dashboards |
+| More machines | More parallel tasks | Does nothing for one hot key | Evenly spread work |
+| Salting a hot key | Spreads one key over many tasks | Extra step, the other side copied, tiny tasks if overused | A known few hot keys in a join or sum |
+| Adaptive skew handling | Automatic splitting | Tied to certain joins, version differences | Join-heavy Spark jobs on a recent version |
+| Write then swap | A crash leaves no partial output | Temporary space, a publish step | Every job that others read |
+| Lambda | Fast and exact answers | Two code paths to keep equal | Tools force a split |
+| Kappa | One code path, easy reprocessing | Long log retention, double output while reprocessing | The stream engine can replay the log |
+
+## Interview lens
+
+<Callout type="tip">
+Describe the plan in the three steps: "Map each order to the seller id and amount, shuffle by seller id, reduce to one payout per seller." Name the cost: "The shuffle is the expensive part, so I add up locally before it." Then show you know the failure: "One mega-seller makes one task slow, so I find the hot keys and salt them." Close with the rerun rule: "Output goes to a temp path and is swapped in by date, so a rerun is safe."
+</Callout>
+
+<Callout type="mistake">
+Do not say "the job is slow, add machines" before you look at task times. One hot key keeps one task long, whatever the cluster size. Do not append on a rerun. Do not salt every key. And do not say "Kappa always wins". The right choice depends on the deadline and on how well the engine can replay.
+</Callout>
+
+<Callout type="deep" title="Why a hash rule cannot split one key">
+The shuffle rule is a function of the key alone. The same key always gives the same reducer, and that is what lets a reducer see every record of a key. It is also why one key cannot be spread by adding reducers. Salting works by changing the key itself, so the rule sees four keys. The price is the extra combine step, which is why it works best for sums, counts and joins where partial results can be merged.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'batch-processing-shuffle-costly-step',
+      q: 'In a map, shuffle, reduce job, what does the shuffle do, and why is it the costly step?',
+      options: [
+        'It sorts records by time, which needs a second pass over the data',
+        'It copies the input to every worker so each can run a map task',
+        'It moves records so equal keys meet, using disk and network',
+        'It writes the final output to storage, which is slow for large files',
+      ],
+      answer: 2,
+      explain: 'The shuffle sends each record to the reducer that owns its key. That means writing data to disk, turning it into bytes and sending it across the network. Map and reduce mostly work on data already on the machine.',
+    },
+    {
+      id: 'batch-processing-double-machines-hot-key',
+      q: 'One task in a batch job runs far longer than the others because of one hot key. A teammate doubles the number of machines. What most likely happens?',
+      options: [
+        'The job barely speeds up, because the hot key still goes to one task',
+        'The job runs twice as fast, because each machine does half the work',
+        'The job gets slower, because more machines make the shuffle larger',
+        'The hot key splits over the new machines on its own with no code change',
+      ],
+      answer: 0,
+      explain: 'The shuffle rule sends all records of one key to one task, however many tasks exist. The extra machines handle other keys that were already fast. You must change the key, for example by salting, or use skew handling that splits the task.',
+    },
+    {
+      id: 'batch-processing-safe-rerun-write-rule',
+      q: 'A payout job crashed halfway and must be run again. Which output rule makes the rerun safe?',
+      options: [
+        'Append the new payouts to the table and remove duplicates by hand',
+        'Delete the table first, then write each payout straight into it',
+        'Run the job once more and keep whichever output looks bigger',
+        'Write to a temporary path, then swap it into place in one step',
+      ],
+      answer: 3,
+      explain: 'Readers of the final path see nothing, or the whole result, and never half of it. The rerun writes a fresh temporary output, so a crash leaves no half-written output behind. Appending risks paying a seller twice. Deleting first leaves a window with no table.',
+    },
+    {
+      id: 'batch-processing-salted-join-small-side',
+      q: 'You salt the hot key on the big side of a join with a random suffix from 0 to 3. What must you do to the small side?',
+      options: [
+        'Nothing, since the join simply ignores the suffix on the key',
+        'Copy its rows once per suffix so every salted key finds a match',
+        'Remove the hot key from it so the join skips that seller',
+        'Salt it with its own random suffixes, chosen again for each row',
+      ],
+      answer: 1,
+      explain: 'The salted keys, such as E0 and E3, must find a matching row on the other side, or the rows are lost. So each small-side row is copied once per suffix. Random, independent suffixes on the small side would not match.',
+    },
+    {
+      id: 'batch-processing-lambda-main-cost',
+      q: 'What is the main cost of the Lambda architecture?',
+      options: [
+        'It needs a log that keeps every event for many years',
+        'It cannot give a fast answer, only exact ones after the batch finishes running',
+        'The same logic is written twice, for batch and stream, and must match',
+        'It can only run on a single machine, so it does not scale out',
+      ],
+      answer: 2,
+      explain: 'Lambda runs a batch path and a stream path in parallel and stitches the answers. Keeping two code bases in step is the pain Kreps describes. The long log retention is a cost of the Kappa style. Lambda does give fast answers, through its stream path.',
+    },
+  ]}
+/>
+
+## Prove it
+
+No lesson text covers this case directly. Use what you learned.
+
+<Diagnose
+  client:visible
+  id="batch-processing-one-slow-task"
+  title="199 fast tasks and one slow one"
+  scenario="The nightly seller payout job runs on Spark. It sums orders by seller id. Since the sale it misses the 6 a.m. cut-off."
+  facts={[
+    'Stage: sum orders by seller_id',
+    'Tasks: 200',
+    '199 tasks finished in about 3 minutes each',
+    '1 task still running after 2 hours',
+    'The slow task read far more records than any other',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the most likely cause?',
+      options: [
+        'One seller id has far more orders, and all its records go to one task',
+        'The cluster has too few machines, so tasks wait in a long queue for their turn',
+        'The input files are corrupt, so one task retries the same read over and over',
+        'The shuffle lost some records, and the slow task is waiting for them to arrive',
+      ],
+      answer: 0,
+      explain: 'The slow task is the one with far more input. That is skew on a hot key. A shortage of machines would slow many tasks, not one. Corrupt files and lost records would show as errors, not a long read.',
+    },
+    {
+      prompt: 'Which fix targets the cause?',
+      options: [
+        'Double the number of machines in the cluster before the next run',
+        'Salt the hot seller id, then add the pieces in a small final step',
+        'Give every task more memory and run the whole job again',
+        'Run the job on two clusters at once and keep whichever finishes first',
+      ],
+      answer: 1,
+      explain: 'Salting makes the hot key into several keys, so the shuffle spreads its records over many tasks. More machines or memory do not split a single key. Running twice just doubles the cost, and the same task is slow on both.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the sources for the claims above.
+
+- [Dean and Ghemawat, "MapReduce: Simplified Data Processing on Large Clusters" (OSDI 2004)](https://static.googleusercontent.com/media/research.google.com/en//archive/mapreduce-osdi04.pdf) (map, reduce, hash partitioning, atomic rename)
+- [Apache Spark: RDD programming guide](https://spark.apache.org/docs/latest/rdd-programming-guide.html) (shuffle cost, `reduceByKey`, persisting in memory)
+- [AWS EMR best practices: data skew](https://aws.github.io/aws-emr-best-practices/docs/bestpractices/Applications/Spark/data_skew) (how to spot skew and salt)
+- [Jay Kreps: Questioning the Lambda Architecture](https://www.oreilly.com/radar/questioning-the-lambda-architecture/) (Lambda and Kappa)

@@ -1,0 +1,281 @@
+---
+summary: 'One system, thousands of customer companies. Learn the three isolation levels, how one missing filter leaks data, how row-level security catches it, and how per-tenant limits and queues stop one customer from slowing the rest.'
+requires: ['04-data/sharding', '07-reliability/rate-limiting', '08-technologies/postgresql']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import SecTenantLevels from '../../../components/anim/lessons/SecTenantLevels.tsx';
+import SecTenantNoisy from '../../../components/anim/lessons/SecTenantNoisy.tsx';
+
+## The problem
+
+Picture a payroll product sold to companies. We call it PayDesk. It is **SaaS**: software that you do not install. The vendor runs it and the customer logs in through a browser. It is also **B2B**, which means business to business: the buyers are companies, not shoppers.
+
+Each customer company is a **tenant**. The word comes from renting. Many tenants live in one building and share its pipes and wiring. In PayDesk's building there are 5,000 tenants.
+
+At 10 am on the first of the month, a retail chain with 2 lakh employees uploads its salary file. PayDesk starts 2 lakh small jobs. For the next ten minutes, a twelve-person clinic cannot open its payslip page. Support gets calls from hundreds of companies. None of them did anything unusual. They all shared the building with a very loud neighbour.
+
+The same week, a developer ships a new report page. One of its database queries lacks the condition that picks the customer's own rows. A clinic opens the page and sees the retail chain's salaries.
+
+These are two different failures, but they have one cause. Tenants share things, and sharing needs walls. This lesson covers the walls: how to build them, how to check them, and what to do when one tenant outgrows the others.
+
+## Three levels of sharing
+
+Before the levels, three words. A **row** is one record in a database, such as one invoice. A **table** is a set of rows of the same kind. A **schema** is a named set of tables inside one database. (The [PostgreSQL](/learn/backend/08-technologies/postgresql/) lesson showed these in use.)
+
+Now the question: where do tenants' rows live?
+
+**Pool.** All tenants share the same tables. Each row carries a label, a column named `tenant_id`, that says which company owns it. Picture a hostel dormitory. Everyone's belongings sit in the same room. Each item has a name tag. It is cheap and easy to run, because there is one dormitory to heat and clean. The only wall between two guests' things is the tag, and whether people read it.
+
+**Bridge.** Tenants share one database, but each has its own schema. Picture a block of flats. One building, one set of pipes, one lock per flat. AWS's guidance on SaaS calls any mix of shared and separate parts a *bridge* model, chosen part by part. Schema per tenant is a common form of that mix in a database. The walls are stronger than name tags. The cost is that every change to the table design must be applied once per tenant, and thousands of schemas are hard to manage.
+
+**Silo.** Each tenant gets its own database, and often its own application servers. Picture separate houses. AWS describes siloed isolation as an end-to-end idea that covers a tenant's whole stack. It is the easiest model to prove safe. It is also the costliest: much of the saving that makes SaaS attractive is lost, because separate stacks run partly idle. Onboarding a new tenant means building a new stack, and watching 5,000 stacks is harder than watching one.
+
+<SecTenantLevels client:visible />
+
+| Level | What is shared | Gain | Pay |
+|---|---|---|---|
+| Pool | Tables, machines | Lowest cost. Scales with total load. One system to run. | One missing filter leaks data. A noisy neighbour hurts everyone. An outage hits every tenant. |
+| Bridge | The database server | Stronger walls than name tags. | Every schema change repeats per tenant. Many schemas to manage. |
+| Silo | Nothing, apart from shared tooling | Strongest walls. No noisy neighbour. An outage stays inside one tenant. Cost per tenant is easy to see. | Highest cost. Heavy onboarding and monitoring. Hard to scale to thousands of tenants. |
+
+AWS gives a feel for the limit of silo. Running 20 accounts for each of your tenants might be manageable. Across a thousand tenants, it would likely begin to hurt how efficiently you operate. For PayDesk with 5,000 tenants, a silo for every one is not realistic.
+
+Pool is the usual start. AWS also warns that a shared design is not a reason to relax isolation: "you cannot use this as a rationale to relax the isolation requirements". The next two sections show the two risks that pool brings, and the fixes.
+
+<Callout type="deep" title="Authentication is not isolation">
+AWS draws a line between security and isolation. A user can be authenticated (we know who she is) and authorized (her role allows the action), and *still* reach another tenant's data, because nothing in those two checks looks at which tenant owns the object. Isolation is a third layer. It uses the tenant context to decide which resources are reachable at all. The [Authorization Models](/learn/backend/16-security/authorization/) lesson covered the per-object check. Isolation applies the same thinking to a whole company at once.
+</Callout>
+
+## The leak: one missing condition
+
+In a pool, every query must carry a condition on the tenant. Here is the safe form and the dangerous form.
+
+```sql
+-- Safe: only this tenant's invoices
+SELECT * FROM invoices WHERE tenant_id = 42 AND status = 'overdue';
+
+-- Leak: the tenant condition is gone
+SELECT * FROM invoices WHERE status = 'overdue';
+```
+
+The second query is valid. It runs. It returns the overdue invoices of every company. No error, no alarm. A tired developer, a new hire or a code generator can write it at any time.
+
+Two layers of defence help.
+
+**Layer one: one door.** Make it hard to write the second query. Route every database call through one small data layer. That layer adds the tenant condition itself, so a handler cannot forget it. If a call arrives with no tenant, the layer refuses to run. It must *fail closed*, which means "when unsure, answer nothing" and not "when unsure, answer everything".
+
+**Layer two: the database as a safety net.** Code layers can still have bugs. So let the database enforce the wall as well. PostgreSQL has a feature for this called **row-level security**, or **RLS**. It attaches a rule to a table. The database applies the rule to *every* query on that table, including the one the developer got wrong.
+
+Picture a building guard who checks every door, whatever the visitor claims. The guard does not trust the visitor to ask for the right room. The rule is called a **policy**. Here is a typical one. The Postgres manual has no tenant example, so this is a pattern you write yourself.
+
+```sql
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_only ON invoices
+  USING (tenant_id = current_setting('app.tenant_id', true)::int);
+```
+
+At the start of each request, inside the same **transaction** as its queries (a group of steps that succeed or fail together),  the app tells the database who the tenant is.
+
+```sql
+BEGIN;
+SET LOCAL app.tenant_id = '42';   -- in code: set_config('app.tenant_id', $1, true)
+SELECT * FROM invoices WHERE status = 'overdue';   -- sees only tenant 42
+COMMIT;
+```
+
+The "leak" query above now returns only tenant 42's rows, because the policy adds the missing condition. If the app forgets to set the value, the query returns zero rows or fails with an error. It does not return everyone's rows. `SET LOCAL` lasts only until the transaction ends. That matters because services reuse database connections through a **connection pool** (a set of open connections that requests borrow in turn). A setting that outlived its transaction would pass to the next borrower, who might belong to another tenant.
+
+The PostgreSQL manual lists the catches. These are facts the safety net depends on.
+
+- With RLS enabled and no policy, the default is *deny*: no rows are visible.
+- A table owner normally bypasses RLS, unless the table has `FORCE ROW LEVEL SECURITY`.
+- Superusers, and roles that carry the `BYPASSRLS` attribute, always bypass it. A **role** is a login identity inside the database. The app must connect as an ordinary role, never as the owner or a superuser.
+
+With only a `USING` expression, the same rule also applies to new rows: an insert for another tenant is refused. RLS is a safety net, not a replacement for good code. It guards the table. It does not guard a cache key, a file path or a log line. We come back to those below.
+
+## The noisy neighbour
+
+Back to the first failure. The big import slowed the clinic. This is the **noisy neighbour** problem. AWS states it plainly: "The more resources are shared, the more chances there are for one tenant to impact the experience of another."
+
+Quick fixes fail.
+
+- **Add more servers.** It costs money, and the shared database or queue is still shared. The next big tenant fills the new servers too.
+- **One global rate limit.** The [Rate Limiting Algorithms](/learn/backend/07-reliability/rate-limiting/) lesson caps total traffic. A global cap slows the loud tenant and the quiet ones equally. The clinic is still blamed for the chain's import.
+
+The fix is fairness *per tenant*. Two tools work together.
+
+**Per-tenant limits and quotas.** A **rate limit** caps how fast one tenant may send work. A **quota** caps how much it may use over a longer period, such as jobs per day. Both are counted per tenant, using the same token-bucket idea from the Rate Limiting lesson, with the tenant as the key. OWASP is a non-profit group that publishes security guides. Its API guide gives the same advice: limit how often one client may call an operation, and set spending limits on paid services your API calls.
+
+**Per-tenant queues.** A queue holds jobs until a worker is free. If all tenants share one queue, a big tenant's jobs sit in front of everyone else's. Give each tenant its own queue instead. Workers take a job from each queue in turn. This is **fair share**. They also limit how many workers a single tenant may hold at once. The big import now fills only its own queue.
+
+<SecTenantNoisy client:visible />
+
+The big tenant pays with a slower import. That is by design. If other tenants are idle, you can let a big tenant use the spare capacity. You can also sell bigger limits to the tenants who need them.
+
+## When one tenant outgrows the pool
+
+Even with fair queues, one tenant can be so large that it needs its own machines. It may be big enough to dominate the shared database. Or a customer may require a dedicated setup for legal reasons. In both cases the answer is to *move that tenant out* to its own database or its own stack. PayDesk then runs a mix: a pool for most tenants, silos for a few.
+
+The [Sharding](/learn/backend/04-data/sharding/) lesson already gave you the tool. A **shard** is one slice of the data, held on its own database. If `tenant_id` is the shard key (the column that decides which slice a row goes to), a tenant's rows all live together. A small lookup table, the **tenant directory**, says which database holds each tenant. Every request reads it first.
+
+Moving a tenant then goes in four steps.
+
+1. Create the new database and copy the tenant's data into it.
+2. While the copy runs, keep it in sync with new writes. The [Change Data Capture](/learn/backend/06-async/cdc/) lesson shows how to stream changes.
+3. At a quiet moment, switch the tenant's entry in the directory to the new database.
+4. Delete the old rows after you check the new copy.
+
+The price: a router in front of every request, and harder reports. A question such as "total payroll across all tenants" now has to ask many databases.
+
+## Tenant context must travel
+
+All the defences above need one thing: the system must know the tenant at every step. This is the **tenant context**.
+
+Set it once, at the edge, from something the server has verified. A login token that names the company, or the company's own subdomain (an address such as `acme.paydesk.example`), works. Never take it from a field that the client controls, such as a `tenant_id` in the request body. If the client can say who the tenant is, an attacker can say it too.
+
+Then carry it everywhere that work flows.
+
+- **Database session.** Set it for RLS, as shown above.
+- **Queue messages.** Put the tenant id in every message. A worker that reads the message sets the tenant context *before* it does anything else.
+- **Cache keys.** A key like `invoice:77` is shared by all tenants. Use `tenant:42:invoice:77`. A cache key without the tenant is a leak that RLS cannot see.
+- **File paths.** In object storage (a service that stores files), put each tenant under its own folder prefix.
+- **Log lines and metrics.** Tag every line with the tenant. Then you can find the noisy tenant in minutes, and you can show an auditor who touched what.
+
+The most dangerous gap is the **background job**. A web request carries its context from the login. A scheduled job starts from a clock, with no login, so it has no tenant context unless you build it in. A job that reads "the current tenant" and finds nothing may add no filter at all. The Diagnose below is this exact case.
+
+The rule that closes this gap: make the data layer refuse to run when the tenant context is empty. An empty context should raise an error, not select all rows. Then a forgotten context shows up in the first test, not in a customer's inbox.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose when |
+|---|---|---|---|
+| Pool with a tenant filter | Lowest cost, one system | Every query must be right | Many small tenants, with RLS under it |
+| Pool plus RLS | The database blocks a missed filter | Per-request setup. Owners and superusers bypass it. | Any pool that holds sensitive data |
+| Schema per tenant | Stronger walls than a shared table | Changes repeat per tenant. Many schemas. | Hundreds of tenants, not hundreds of thousands |
+| Silo per tenant | Strongest walls, no noisy neighbour, clean blast radius | Highest cost and heaviest operations | Regulated or very large tenants |
+| Per-tenant limits and queues | Fair service. A loud tenant slows only itself. | More queues and counters to run | Any shared workers, queues or databases |
+| Move a tenant to its own shard | Relieves the pool. Gives a big tenant its own capacity. | Tenant directory, routing, harder cross-tenant reports | A tenant outgrows the pool |
+
+## Interview lens
+
+<Callout type="tip">
+Start with a question: "How strict must isolation be, and how big is the biggest tenant?" Then answer in layers. "Default to a pool with a tenant id on every row, enforced in one data layer and backed by row-level security. Regulated or giant tenants go to silos, found through a tenant directory. Fairness comes from per-tenant limits and per-tenant queues. The tenant id travels in the request, in job messages, in cache keys and in logs."
+</Callout>
+
+<Callout type="mistake">
+"Every query has `WHERE tenant_id = ?`, so we are safe." That depends on every developer, every time, forever. Add a layer that does not rely on memory. A second common mistake is "a silo for every tenant". With thousands of tenants the cost and the operations work do not scale.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Every query in a pooled app already filters by tenant_id. Why add row-level security as well?',
+      options: [
+        'The database holds the wall even if a query forgets it',
+        'Row-level security makes every query run faster than a plain filter does',
+        'It lets the app skip login checks for users who are inside one tenant',
+        'It lets one tenant read the rows of the other tenants whenever it needs',
+      ],
+      answer: 0,
+      explain: 'Application code can miss a filter in one query. RLS is applied by the database to every query on the table, so the wall holds anyway. It does not speed anything up, and it does not replace login checks.',
+    },
+    {
+      q: 'A team connects to PostgreSQL as the owner of the invoices table. RLS is enabled, but `FORCE` is not set on the table. What happens to its queries?',
+      options: [
+        'Every query returns zero rows, because no policy is active yet',
+        'Every query fails with a permission error from the database',
+        'The tenant policy still applies, because RLS is enabled on the table',
+        'The policy is skipped and all rows are visible',
+      ],
+      answer: 3,
+      explain: 'A table owner normally bypasses row-level security unless the table uses `FORCE`. Superusers and roles with BYPASSRLS bypass it too. The app should connect as an ordinary role, and the table should use FORCE.',
+    },
+    {
+      q: 'One tenant’s bulk import fills the shared job queue. Other tenants’ jobs wait for minutes. Which change helps most, without adding servers?',
+      options: [
+        'Raise the global rate limit so that every tenant can send more work',
+        'Give each tenant its own queue and let workers take turns',
+        'Move every tenant to a separate database to avoid all sharing',
+        'Remove the retry logic, so failed jobs leave the queue sooner',
+      ],
+      answer: 1,
+      explain: 'Per-tenant queues with fair share mean the big import only fills its own queue. A higher global limit lets the loud tenant send even more. Separate databases do not touch the shared worker pool.',
+    },
+    {
+      q: 'Where should the tenant of a request come from?',
+      options: [
+        'The verified login token or company subdomain, checked by the server',
+        'A tenant_id field in the request body, which the client fills in',
+        'The IP address of the client, since each company has its own address',
+        'The most recent tenant that the server handled, kept in a global variable',
+      ],
+      answer: 0,
+      explain: 'The tenant must come from something the server has verified. A field the client controls lets an attacker name any tenant. An IP address is not a safe identifier. A shared global variable mixes requests together.',
+    },
+    {
+      q: 'PayDesk has 5,000 small tenants and 3 regulated banks. Which design fits best?',
+      options: [
+        'A silo for all 5,003 tenants, for the simplest rule',
+        'One pool for all, because banks can accept shared tables',
+        'A pool for small tenants and silos for the banks',
+        'One schema per tenant for the small ones and shared tables for the banks',
+      ],
+      answer: 2,
+      explain: 'A mix gives most tenants the low cost of a pool and gives regulated tenants the strongest walls. A silo for everyone is too costly to run. Shared tables for banks, or the reverse arrangement, give the strictest tenants the weakest walls.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="multi-tenancy-job-leak"
+  title="The reminder email with a stranger’s invoices"
+  scenario="A nightly job emails each company its list of overdue invoices. One morning, a clinic receives a list that includes invoices of other companies."
+  facts={[
+    'web requests: tenant read from the login, stored in the request context',
+    'data layer: adds WHERE tenant_id = <context>, and adds nothing when the context is empty',
+    'nightly job: started by a scheduler at 02:00, no login, no request',
+    'job code: loads overdue invoices, then loops over the tenants to send mail',
+  ]}
+  steps={[
+    {
+      prompt: 'Why did the clinic see other companies’ invoices?',
+      options: [
+        'The email server mixed up the messages of different tenants',
+        'The clinic’s login had too many permissions in the web app',
+        'The job ran with an empty tenant context, so the data layer added no filter',
+        'The database ran out of memory and returned rows of other tables',
+      ],
+      answer: 2,
+      explain: 'The data layer builds the tenant filter from the request context. A scheduled job has no request, so the context was empty, and the data layer added no filter. Every tenant’s rows came back. The web app is fine because it always has a login.',
+    },
+    {
+      prompt: 'Which change fixes the cause and guards against the next one?',
+      options: [
+        'Run the job once per tenant, set the context from the tenant id first, and make an empty context an error',
+        'Ask developers to review job code more carefully before each release',
+        'Run the job as a database superuser so that it can read every table',
+        'Send the emails later in the day, when fewer tenants are active',
+      ],
+      answer: 0,
+      explain: 'The job must set the tenant context itself before it reads any data. A data layer that fails closed turns the next forgotten context into an error. Row-level security adds a second wall. A superuser bypasses it. More review and a later schedule do not remove the gap.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the sources behind the facts above.
+
+- [AWS: Tenant isolation](https://docs.aws.amazon.com/whitepapers/latest/saas-architecture-fundamentals/tenant-isolation.html) (isolation versus authentication and authorization)
+- [AWS SaaS Lens: Silo isolation](https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/silo-isolation.html) and [Pool isolation](https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/pool-isolation.html) (costs, noisy neighbour, scope of impact)
+- [PostgreSQL manual: Row Security Policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) (default deny, owner bypass, the force option, bypass roles)
+- [OWASP API Security Top 10 (2023): Unrestricted Resource Consumption](https://api-security.owasp.org/editions/2023/en/0xa4-unrestricted-resource-consumption/) (limits per client and spending limits)

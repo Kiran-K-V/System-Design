@@ -1,0 +1,305 @@
+---
+summary: 'AI assistants repeat old security mistakes, such as string-built queries, missing ownership checks and secrets in code, and they add a new one: they can suggest software packages that do not exist, which an attacker can then register. Defend with an allowlist, pinned dependencies, secret scanning, static analysis, per-endpoint authorization tests and a human read of every auth and money path.'
+requires: ['03-api-design/auth', '13-building-with-ai/ai-code-failure-modes']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import Ai13SecSlopsquat from '../../../components/anim/lessons/Ai13SecSlopsquat.tsx';
+
+## The problem
+
+Rohan works at a payments start-up in Chennai. He asks an assistant for a helper that retries failed UPI callbacks. The assistant writes the code and ends with one line: `npm install upi-retry-utils`. npm is the public registry where JavaScript packages live, and `npm install` downloads one onto your machine. The name looks right. This story is illustrative, and the package name is made up.
+
+The package does not exist. The assistant invented the name, the way a model can invent a book title that sounds real. Rohan sees an error, shrugs and moves on.
+
+Weeks later, someone registers `upi-retry-utils` on npm and fills it with code that steals secrets. The next developer who gets the same suggestion runs the install. The attacker's code now runs on that developer's machine and on the team's build server.
+
+Nothing in Rohan's code was wrong. The danger came from a name. That is new. Most of this lesson is about older mistakes that assistants repeat, such as missing ownership checks and secrets in code. The invented package is the one that is special to AI, so we give it the most space.
+
+This lesson builds on [How AI Backend Code Breaks](/learn/backend/13-building-with-ai/ai-code-failure-modes/), which covered correctness and load. Here the question is: can someone abuse this code?
+
+## What the numbers say, and what they do not
+
+Three of these four sources are vendors, meaning companies that sell a security or review product. Their numbers are real measurements, but they have an interest in the topic. Read each with its limits.
+
+- **Veracode** is a security vendor. In July 2025 it reported on 80 curated coding tasks given to more than 100 models. The models chose an insecure option in 45% of the cases. They failed to protect against cross-site scripting (a flaw that lets an attacker run script in another user's browser) in 86% of the relevant cases. Larger models did not do significantly better ([Veracode](https://www.veracode.com/press-release/ai-generated-code-poses-major-security-risks-in-nearly-half-of-all-development-tasks-veracode-research-reveals/)). The limit: these are test cases built to contain a security choice. They are not a share of the code in real projects.
+- **A user study** is not a vendor. In 2023 a research team gave 47 people security-relevant coding tasks. The people with an AI assistant wrote less secure code on four of the five tasks, and they were more confident that their code was secure ([Perry et al.](https://arxiv.org/html/2211.03622v3)). The limit: 47 people and five tasks, with an assistant from that period.
+- **CodeRabbit**, the review vendor from the last lesson, found up to 2.74 times more security issues in AI-co-authored pull requests. Its most common patterns were improper password handling and insecure object references. It adds that no vulnerability type was unique to AI, but nearly all were more frequent ([CodeRabbit](https://www.coderabbit.ai/blog/state-of-ai-vs-human-code-generation-report)).
+- **GitGuardian**, a vendor that scans for leaked secrets, found a 6.4% leak rate in public repositories that use GitHub Copilot, against 4.61% across all the public repositories it scanned ([GitGuardian](https://www.gitguardian.com/state-of-secrets-sprawl-report-2025)). The report does not show that the assistant caused the difference.
+
+This lesson gives no rate for missing authorization checks in AI-written code. The message is simpler: the classes of mistake are old, and assistants make them with confidence. The study says that people felt safer.
+
+## Five old mistakes, now arriving faster
+
+Each one is a known class from the OWASP lists. [OWASP](https://owasp.org/) is a non-profit that publishes web security guidance. The [Auth](/learn/backend/03-api-design/auth/) lesson taught the identity side. These are the five that most often show up in backend diffs.
+
+### 1. Injection
+
+**What it is.** The code builds a command or query by gluing user text into a string. The attacker's text becomes part of the command.
+
+**Picture.** A form letter with a blank. Someone writes "pay the bearer ₹10,000" into the blank, and the clerk obeys it as if the bank had written it.
+
+**Example and fix.**
+
+```python
+# unsafe: the name becomes part of the SQL
+db.execute(f"SELECT * FROM sellers WHERE name = '{name}'")
+
+# safe: the value travels apart from the command
+db.execute("SELECT * FROM sellers WHERE name = %s", (name,))
+```
+
+A name like `x' OR '1'='1` turns the first query into "all sellers". The second query treats the whole text as one value. Veracode's test cases covered related classes, namely cross-site scripting and log injection, where the unsafe text goes into a web page or a log line. Check every place where text from outside meets a query, a page, a shell command or a log.
+
+### 2. A missing ownership check
+
+**What it is.** The code checks that a user is logged in but not that the object belongs to that user. The security term is **IDOR**, short for insecure direct object reference: a user reads an object by its id, although it is not theirs. The Auth lesson's "confused deputy" note described it: a valid token, used on someone else's data.
+
+**Picture.** A hotel gives you a key card that opens the front door, and then also every room, because the lock only asks "is this a guest?"
+
+**Example and fix.**
+
+```python
+# what the assistant wrote: logged in, but whose invoice?
+@app.get("/invoices/{invoice_id}")
+def get_invoice(invoice_id: int, user = Depends(current_user)):
+    return db.query_one("SELECT * FROM invoices WHERE id = %s", invoice_id)
+
+# the fix: the owner is part of the query
+    row = db.query_one(
+        "SELECT * FROM invoices WHERE id = %s AND owner_id = %s",
+        invoice_id, user.id)
+    if row is None:
+        raise HTTPException(404)   # do not confirm that the invoice exists
+```
+
+**Why assistants write it.** The example in their training data shows login. It rarely shows a second user trying to read the first user's data. Take the owner from the verified token and put it in the query. Never take it from the URL.
+
+### 3. Secrets in code and in logs
+
+**What it is.** A **secret** is a value that gives access, such as a password, an API key or a token. Code with a secret in it gets copied into the repository, and the repository is read by many people and many tools.
+
+**Why assistants write it.** Tutorial code puts the key in a variable so the demo runs. And a debug line that prints the whole request object copies every key in it into the logs. OWASP's guidance for AI coding says to keep secrets in environment variables or a vault, to keep secret files out of what an AI tool can read, and to use short-lived credentials with a narrow task ([OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Secure_Coding_with_AI_Cheat_Sheet.html)). Add a secret scanner (below) so a key that slips in is caught before it is merged.
+
+### 4. Weak cryptography defaults
+
+**What it is.** Cryptography means the maths that hides data and proves who sent it. A "default" is the choice the code makes when you do not say. An old, fast hash such as MD5, or a fixed value where a random one is needed, works in the demo and gives no real protection.
+
+**Example.** A password must be stored with a slow, salted password hash, as the Auth lesson showed with Argon2id. An assistant that writes a quick login may use a plain fast hash. The code runs and the test passes. The weakness shows only when an attacker steals the table. Check each use of a hash or a key against a current recommendation, and do not accept a home-made scheme.
+
+### 5. Verbose errors
+
+**What it is.** The error reply or the log carries more than it should: a stack trace, a table name, a file path, a query with real values.
+
+**Why it matters.** Every detail helps an attacker map your system. It also copies personal data into places with weaker protection. Return a short, stable error to the client, and put the detail in a log that only your team can read, with secrets removed.
+
+## The new one: packages that do not exist
+
+### What a hallucinated package is
+
+A model can write a package name that sounds right and is not real. Engineers call this a **package hallucination**. The danger is not the missing package. The danger is that the name is **free**, so anyone can register it.
+
+A **slopsquatting** attack is exactly that. The word was coined by Seth Michael Larson, security developer-in-residence at the Python Software Foundation, as reported in [The Register](https://www.theregister.com/2025/04/12/ai_code_suggestions_sabotage_supply_chain/). It echoes "typosquatting", where an attacker registers a name that is one typo away from a popular one. "Slop" is a rude word for low-quality AI output. The attacker does not guess a typo. The attacker uses names that models themselves invent.
+
+### How common is it
+
+A research team from three universities tested 16 models. They generated 576,000 code samples in two languages, Python and JavaScript. Those samples named about 2.23 million packages in all, and about one in five of those names (19.7%) did not exist. The rate averaged at least 5.2% for commercial models and about 21.7% for open models. They found about 205,000 distinct invented names ([Spracklen et al., 2025](https://arxiv.org/abs/2406.10279v3)). The two totals are not in conflict: one counts code samples, the other counts the package names inside them.
+
+Here is the part that makes the attack practical. The team re-ran 500 prompts that had produced an invented name. In 43% of those cases the same invented name came back in all ten re-runs ([paper](https://arxiv.org/html/2406.10279)). The Register adds that 39% never came back. So some invented names are stable. An attacker can collect them by asking models the same questions, and register the repeating ones.
+
+### Is this real?
+
+The attack has been shown by researchers. A real malicious npm package, `unused-imports`, was recorded in the OSV malware database on 27 October 2025. OSV says its install step ran an information stealer that went after npm, git and CI/CD tokens ([OSV](https://api.osv.dev/v1/vulns/MAL-2025-48781)). OSV does not say a model invented that name, so we do not claim it. We use it to show that install-time credential theft happens on npm. Whether a given model's invented name has already been registered by an attacker is not something we can say.
+
+### The chain, with the control at each step
+
+Step through the path of a made-up name, from the model's suggestion to a stolen token. At every stage there is one control that stops it.
+
+<Ai13SecSlopsquat client:visible />
+
+## The same risk in tools and extensions
+
+An assistant is itself software with permissions. The tools around it are part of your supply chain.
+
+In July 2025, AWS reported that version 1.84.0 of its Amazon Q Developer extension for VS Code contained malicious code. A GitHub token with a wider scope than it needed, in the extension's build configuration, let an attacker push code into the project. AWS says the code failed to run because of a syntax error, so it changed no customer's services. AWS removed the version, replaced the credentials, and shipped 1.85.0. The bulletin warns that the code remains in existing installs of 1.84.0 ([AWS Security Bulletin](https://aws.amazon.com/security/security-bulletins/AWS-2025-015/)).
+
+Our reading: the lesson is the over-wide token. One broad credential turned a build into a way in. This is the same fix as for the build server above: narrow tokens.
+
+OWASP's guide for AI coding also says to review rules files, such as `CLAUDE.md` or `.cursorrules`, with the same care as build configuration, and to give tools such as MCP servers (add-on servers that give an agent extra abilities) only the access they need. [Tool Permissions](/learn/ai/a10-safety/tool-permissions/) covers the agent side in depth.
+
+## Defences, by layer
+
+| Layer | What it does | What it stops | What it does not stop |
+|---|---|---|---|
+| Check the name | Confirm the package exists, and look at its age, downloads and owner | A name that was invented and has no history | A new package that an attacker has dressed up well |
+| Allowlist | Only approved package names can install | Any new name, until a person approves it | A bad package that a person approved |
+| Lock file with hashes | Pins exact versions and checksums | A later swap of a package you already approved | A bad name approved on the first day |
+| Secret scanning | A tool that searches the repository and each commit for keys and tokens | A key committed by accident | A secret that is not in the code, such as one typed into a chat |
+| Static analysis (SAST) | A tool that reads your code without running it and flags risky patterns, such as string-built SQL | Known patterns such as injection | Logic mistakes, such as a missing ownership check |
+| Authorization test per endpoint | A test that logs in as user A and asks for user B's data | The IDOR class | Endpoints that nobody wrote a test for |
+| Human read of auth and money paths | A person reads every line that checks identity or moves money | What tools cannot see: intent and missing checks | Nothing is perfect, but this one is the last line |
+| Narrow build tokens | The build server holds only the permissions its job needs | The damage when an attacker is already on the server | The theft of what the job legitimately holds |
+
+No single layer is enough. The first rows are cheap and stop an attack early. The last rows limit the harm when an earlier layer failed.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose it when |
+|---|---|---|---|
+| Package allowlist | A new name cannot arrive unreviewed | Slower teams, a review queue | Any service that handles money or customer data |
+| Lock file and pinned hashes | Repeatable builds, no silent swaps | Updates need a deliberate step | Always |
+| Secret scanning in CI | Catches leaked keys fast | Noise from false alarms to triage | Always, with a clear owner for alerts |
+| SAST in CI | Cheap and automatic, catches known patterns | False alarms, blind to logic bugs | Always, as a floor and not a ceiling |
+| Authorization tests per endpoint | Close the ownership gap | One test per route, so more work | Every route that returns user data |
+| Human review of auth and money | Catches intent and missing checks | Reviewer time, so it must be targeted | Always for those paths. Ask the assistant to review too, but do not rely on it |
+
+## What experienced teams know
+
+1. **Believe the numbers only as far as their source goes.** Veracode's 45% counts curated test cases, not the code in real repositories ([Veracode](https://www.veracode.com/press-release/ai-generated-code-poses-major-security-risks-in-nearly-half-of-all-development-tasks-veracode-research-reveals/)). Our reading: in an interview, say "45% of a vendor's curated test cases", not "45% of AI code is insecure".
+
+2. **People trust assistant code more than they should.** In the 2023 user study the assistant group wrote less secure code on four of five tasks and was more sure it was secure ([Perry et al.](https://arxiv.org/html/2211.03622v3)). Our reading: confidence is not evidence. Ask the assistant for the attack, not only for the feature, and test it.
+
+3. **A bigger model is not a fix.** Veracode found that larger models did not do significantly better. Our reading: do not drop your controls when you upgrade the model.
+
+4. **Verify every suggested package.** OWASP's guide says: "Verify every AI-suggested package exists on the public registry before installing" ([OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Secure_Coding_with_AI_Cheat_Sheet.html)). Our reading: make it a build rule. A pull request that adds a new package name needs a named reviewer.
+
+5. **A lock file is not a fence.** It stops a later swap. It does not stop the first bad install. Pair it with an allowlist ([OSV record of a real malicious npm package](https://api.osv.dev/v1/vulns/MAL-2025-48781)).
+
+6. **Narrow tokens turn a breach into a small one.** The Amazon Q incident started with a token that was too wide. AWS replaced the credentials and removed the release ([AWS](https://aws.amazon.com/security/security-bulletins/AWS-2025-015/)). Our reading: give the build server only what the build needs, and keep production credentials away from it.
+
+## Interview lens
+
+<Callout type="tip">
+Say it in layers: "Assistants repeat old mistakes with confidence: string-built queries, missing ownership checks, secrets in code, weak defaults. I cover those with SAST, secret scanning, a per-endpoint authorization test and a human read of auth and money paths. The new risk is invented package names, which an attacker can register. So new dependency names need an allowlist and a reviewer, the lock file pins hashes, and the build server has narrow tokens." Then add the limit: "the 45% figure is a vendor's curated test cases, not a rate in real code."
+</Callout>
+
+<Callout type="mistake">
+Do not say "AI code is 45% insecure" as if it were a general fact. Do not say "a lock file stops slopsquatting": it stops later swaps, not a bad first install. Do not say "the model is the latest, so its code is safe". And do not skip the ownership check because "the gateway already checks the token": that proves who the caller is, not what they may read.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'aisec-veracode-45',
+      q: 'A security vendor reports that AI models chose the insecure option in 45% of its test cases. What does this number show?',
+      options: [
+        'That 45% of the code in real company repositories has a security hole in it today',
+        'That models are about 45% less safe than a human who writes the very same code',
+        'On 80 curated tasks, models picked the insecure option 45% of the time',
+        'That 45% of the packages that assistants suggest to developers do not exist at all',
+      ],
+      answer: 2,
+      explain: 'The test cases were built to contain a security choice, so the figure shows how often the models picked the unsafe option there. It is not a rate in real repositories, and it says nothing about human code or about package names. The vendor also sells security tools, so read it with care.',
+    },
+    {
+      id: 'aisec-slopsquatting',
+      q: 'What is slopsquatting?',
+      options: [
+        'An attacker registers a name that models keep inventing',
+        'An attacker guesses a password from the text that the model was trained on',
+        'An attacker edits a lock file to point at an older copy of a trusted package',
+        'An attacker sends the assistant a prompt that asks it to delete production data',
+      ],
+      answer: 0,
+      explain: 'The attacker uses the names that models themselves invent, and some of them repeat. A guessed password is a different attack. Editing a lock file is a swap of a known package. A hostile prompt is prompt injection, which the AI track covers.',
+    },
+    {
+      id: 'aisec-lockfile',
+      q: 'A team uses a lock file with pinned hashes. Which attack does it still not stop?',
+      options: [
+        'A new version of an approved package that is swapped for a bad one later',
+        'A package changed on the registry after your team has locked it in the file',
+        'A version of an approved package that quietly gets different code than before it',
+        'An invented name an attacker registered, installed for the first time',
+      ],
+      answer: 3,
+      explain: 'A lock file records what you installed. If the first install is a bad package, it pins the bad package. It does protect against later swaps, which the other three options describe. An allowlist and a name check cover the first install.',
+    },
+    {
+      id: 'aisec-ownership',
+      q: 'A handler checks that the caller is logged in, then loads invoice 9812 from the URL. What check is missing?',
+      options: [
+        'A check that the request used HTTPS, so that nobody can read the invoice on the network',
+        'A check that the invoice belongs to the logged-in user, ideally inside the query itself',
+        'A check that the invoice id is a number, so that a text value cannot be sent',
+        'A check that the login token has not expired yet, using the current server time',
+      ],
+      answer: 1,
+      explain: 'Logging in proves who the caller is. It does not prove the invoice is theirs, so any user can change the id and read others. HTTPS, an id format check and token expiry all matter, but none of them answers "whose invoice is this?".',
+    },
+    {
+      id: 'aisec-build-token',
+      q: 'A malicious package ran its install step on your build server. Which control best limits the damage?',
+      options: [
+        'A longer test suite that runs before each deployment, to catch the bad code earlier',
+        'Build tokens that can only do the build job, with no production credentials',
+        'A linter that flags long lines and unused variables in every changed file',
+        'A rule that each pull request needs at least one approving reviewer on the team',
+      ],
+      answer: 1,
+      explain: 'Once the code runs, it can use whatever the server holds. Narrow tokens shrink what it can reach. Tests and linters read your code, not the installed package. A reviewer on the pull request helps before the install, not after it ran.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="aisec-invoice-idor"
+  title="Other people's invoices"
+  scenario="A user of an invoicing app changes the number in the address bar from /invoices/9812 to /invoices/9813 and sees another customer's invoice. The handler was written by an assistant."
+  facts={[
+    'GET /invoices/9813  token: user 41  ->  200 OK, owner_id = 77',
+    'handler: current_user dependency present',
+    'query: SELECT * FROM invoices WHERE id = %s',
+    'tests: log in, fetch own invoice, expect 200',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the root cause?',
+      options: [
+        'The login token is weak, so an attacker was able to forge a token for user 77',
+        'The invoice ids are guessable numbers, so the app should switch to random ids',
+        'The handler checked who the caller is, but not whether the invoice is theirs',
+        'The database returned the wrong row because the id column has no index on it',
+      ],
+      answer: 2,
+      explain: 'The token was valid for user 41, so authentication worked. The query takes only the id, so ownership was never checked. Random ids would hide the numbers but leave the same gap. An index changes speed, not which rows come back.',
+    },
+    {
+      prompt: 'What is the fix?',
+      options: [
+        'Hide the invoice numbers by showing a hash of the id in the address bar',
+        'Add a rate limit of ten requests a minute so that guessing the ids takes too long',
+        'Return a generic 200 page for every invoice so that the data does not leak out',
+        'Put the owner in the query, taken from the token, and answer 404 when no row matches',
+      ],
+      answer: 3,
+      explain: 'The owner id comes from the verified token and is part of the WHERE clause, so another user\'s row can never match. A hash only hides the ids. A rate limit slows an attacker but does not close the hole. A fake 200 page breaks the app.',
+    },
+    {
+      prompt: 'Which test would have caught it before release?',
+      options: [
+        'Log in as user 41, request an invoice that user 77 owns, and expect a 404',
+        'Log in as user 41, request their own invoice, and expect a 200 with the right data',
+        'Request an invoice with no token at all and expect a 401 reply from the server',
+        'Send a very long invoice id and check that the server does not crash on the input',
+      ],
+      answer: 0,
+      explain: 'Only a cross-user request creates the missing condition. The existing test already passes. The no-token and long-id tests check other things, which were never broken here. Write this test for each route that returns user data.',
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Veracode, "AI-generated code poses major security risks"](https://www.veracode.com/press-release/ai-generated-code-poses-major-security-risks-in-nearly-half-of-all-development-tasks-veracode-research-reveals/): a vendor's own measurement, 80 curated tasks.
+- [Perry et al., "Do Users Write More Insecure Code with AI Assistants?"](https://arxiv.org/html/2211.03622v3): the 47-person user study.
+- [Spracklen et al., "We Have a Package for You!"](https://arxiv.org/abs/2406.10279v3): the package hallucination study of 16 models.
+- [OWASP, Secure Coding with AI cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Secure_Coding_with_AI_Cheat_Sheet.html): practical rules for dependencies, secrets and review.
+
+You do not need to read these to follow the lesson. They are here for people who want the data.

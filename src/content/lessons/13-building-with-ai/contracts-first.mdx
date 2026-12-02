@@ -1,0 +1,349 @@
+---
+summary: 'An agent fills every gap you leave with a guess. Write the parts that must stay true as three contracts (the API, the database schema, and a list of failure cases), review those with care, and let the agent write the code inside them.'
+requires: ['03-api-design/rest', '04-data/data-modeling', '04-data/transactions']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import CrossTrackLink from '../../../components/CrossTrackLink.astro';
+import Ai13ContractWalls from '../../../components/anim/lessons/Ai13ContractWalls.tsx';
+
+## The problem
+
+Rohit builds the backend for a food delivery startup in Hyderabad. This story is illustrative. He asks a coding agent: "Build an orders service with create order, get order and cancel order." One line. Twenty minutes later the demo works. He creates an order with `curl`, reads it back, and cancels it.
+
+He ships it. In the second week the finance team sends three screenshots.
+
+- A customer on a weak mobile network tapped "Place order" once. The phone retried. Two orders exist with the same idempotency key, and the customer paid ₹489 twice. (An idempotency key is an ID that the client makes for one action, so that the server can tell a retry from a new order.)
+- One order has a quantity of -2. Its total is negative, and the restaurant payout is wrong.
+- One order belongs to a user who deleted their account a month ago.
+
+The agent was not careless. The prompt never said what a correct order is. So the agent guessed, and each guess was a product decision that nobody made.
+
+The code review would not have helped much either. A review reads the code that is there. A missing rule leaves no lines to read. You cannot point at the place where a check is absent.
+
+Here is the idea of this lesson. You write down what must stay true. You write it in forms that a machine can check. The agent fills in everything else. The part you write is small and stable. The part the agent writes is large and changes all the time.
+
+<CrossTrackLink id="ai/a15-craft/driving-coding-agents">
+That lesson shows how to write a short spec file, plan first, and ask an agent for evidence. This lesson goes into what the contract itself must hold for a backend service, and how the database and the API refuse bad input on their own.
+</CrossTrackLink>
+
+## Naive: one line and a demo
+
+The naive way is the one Rohit used. A short prompt, a quick demo, a merge. It works for a script. It fails for a service, for three reasons.
+
+- **Gaps become guesses.** A prompt covers the happy path. The agent must pick something for retries, duplicates, deleted users and timeouts. It picks what its training data shows most often, which is tutorial code for one user on one machine.
+- **A demo shows the happy path.** It cannot show the second request that arrives at the same moment.
+- **Rules live nowhere.** If a rule is in nobody's head and in no file, no tool can check it, and the next agent will guess again.
+
+## The mechanism: three contracts
+
+A **contract** is a written promise about how a part of the system behaves, in a form that a tool can check. Think of the walls of a house plan. You do not lay every brick. You decide where the walls stand and what they must hold up. Anyone can then build the rooms, and the walls tell them when a room is wrong.
+
+A service needs three kinds of wall.
+
+### Contract 1: the API contract
+
+**What it is.** The API contract says what callers may send and what they get back: the URLs, the fields, the types, and the error codes. The common format for HTTP services is OpenAPI. The OpenAPI site calls it "a specification language for HTTP APIs that defines structure and syntax", one that is "not wedded to the programming language the API is created in".
+
+**Everyday picture.** A restaurant menu. It lists what you can ask for and what you will get. The kitchen can change cooks and recipes, but the dish must match the menu.
+
+**Why it exists.** The caller and the server are often built by different people, or by different agents. They need one shared document to agree on. The OpenAPI site describes the habit of "API-first": design the interface "without writing a stitch of implementation code".
+
+**A small example.** This is the create-order call, written as OpenAPI. A schema is the shape of the data. Notice what it already forbids.
+
+```yaml
+paths:
+  /orders:
+    post:
+      summary: Create an order
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 16, maxLength: 64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, sku, quantity]
+              properties:
+                user_id:  { type: integer }
+                sku:      { type: string }
+                quantity: { type: integer, minimum: 1, maximum: 20 }
+      responses:
+        '201': { description: Order created }
+        '200': { description: Key seen before. Returns the saved order }
+        '409': { description: Same key, different body }
+        '422': { description: The body breaks a rule }
+```
+
+The `Idempotency-Key` header is required. The quantity must be from 1 to 20. A request with a quantity of -2 is not a valid request, so a validation layer can reject it before any of the agent's code runs. A status code of 422 means "I understood the request, but its content breaks a rule". The [REST Resources](/learn/backend/03-api-design/rest/) lesson covers status codes.
+
+**The payoff.** Tools read this file. The OpenAPI site says tools can generate documentation, client libraries "in multiple languages", server-side code, and contract tests "to check that design and implementation match". Stripe is a public example. It has used OpenAPI since 2016, and its June 2026 engineering post says its OpenAPI spec "directly powers the methods available on an SDK object and the subcommands available in the Stripe CLI". A change in the spec reaches every client. Stripe's newer APIs are described in protobuf, a compact format where you list messages and services in one file and tools generate code from it. Its OpenAPI generator takes both kinds of description as input.
+
+**Where it stops.** The API contract sees the shape of a request. It cannot see that user 7 was deleted last month, or that the key was used a moment ago by another request. Those rules need the next two contracts.
+
+### Contract 2: the data contract
+
+**What it is.** The data contract is the set of rules you put in the database schema, so that the database refuses what the code forgets. The [Data Modeling](/learn/backend/04-data/data-modeling/) lesson drew the tables. This lesson adds the guards:
+
+- **NOT NULL**: the column must have a value.
+- **UNIQUE**: no two rows may hold the same value in this column (or group of columns).
+- **FOREIGN KEY**: a value must point at a row that exists in another table.
+- **CHECK**: a condition that must hold for every row, such as "quantity is above zero".
+
+**Everyday picture.** The lock on a vault. It does not care how the guard behaves. It opens only for the right key.
+
+**Why it exists.** Application code has bugs and gets rewritten. A schema constraint holds no matter which code, which agent or which script writes to the table. It is the last guard before the data is stored.
+
+**A small example.**
+
+```sql
+CREATE TABLE orders (
+  id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id          bigint NOT NULL REFERENCES users(id),
+  idempotency_key  text   NOT NULL,
+  sku              text   NOT NULL,
+  quantity         int    NOT NULL CHECK (quantity > 0),
+  total_paise      bigint NOT NULL CHECK (total_paise >= 0),
+  status           text   NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled')),
+  UNIQUE (user_id, idempotency_key)
+);
+```
+
+The money is in paise, whole numbers, so there is no rounding. Each line closes one of Rohit's three bugs. `quantity > 0` refuses -2. `REFERENCES users(id)` refuses an order for a user that has no row. The `UNIQUE` line refuses a second order with the same key from the same user.
+
+**Why the UNIQUE line matters even if the code checks first.** Suppose the handler runs "look for this key; if none, insert". Two requests with the same key arrive 4 ms apart. Both run the look-up before either insert has happened. Both see "none". Both insert. Our reading: only the database can break that tie, because it sees both inserts. With `UNIQUE`, the second insert fails, and the handler can catch the error and return the saved order. The [Idempotency](/learn/backend/03-api-design/idempotency/) lesson explains the key flow, and the [Transactions](/learn/backend/04-data/transactions/) lesson explains why the write and the key must go together.
+
+**Three traps in the PostgreSQL rules.** They come from the PostgreSQL documentation, and other databases may differ.
+
+1. A CHECK passes when the result is null. The docs say "a check constraint is satisfied if the check expression evaluates to true or the null value". So `CHECK (quantity > 0)` lets a null quantity in. Add `NOT NULL` next to it.
+2. By default two nulls are not equal for a unique constraint. The docs say it is possible "to store duplicate rows that contain a null value". So a nullable key column defeats `UNIQUE`. Make the key `NOT NULL`.
+3. A foreign key need not hold "if any of its referencing columns are null". Make the column `NOT NULL`.
+
+An agent that writes `CHECK (quantity > 0)` and stops has done a decent job and left a hole. Reading the constraints for these traps is a fast review that pays off.
+
+**Where it stops.** A rule that spans rows or time cannot be a column check. "The total equals the sum of the lines", and "no order for a user who is deactivated" are examples. A foreign key also passes if you only mark users as deleted and keep the row. That kind of rule goes in the third contract.
+
+### Contract 3: the behaviour contract
+
+**What it is.** The behaviour contract lists the rules that must hold, and what the system does when things go wrong. An **invariant** is a rule that must be true at every moment, such as "an order total is never negative". A **failure-case list** names each bad event and the correct result.
+
+**Everyday picture.** The checklist a pilot runs for engine failure. It is written on the ground, calmly, before it is needed.
+
+**Why it exists.** Retries, timeouts and duplicates are normal on a network, not rare. The [Timeouts and Retries](/learn/backend/07-reliability/timeouts-retries/) lesson explains why. If the list is not written, the agent invents an answer for each, and it will not tell you which ones it left out.
+
+**A small example.** One line per failure, with the place that enforces it.
+
+| Case | What must happen | Where it is enforced |
+|---|---|---|
+| Phone times out and retries | One order. The retry gets the saved result | Unique key, saved response, a test |
+| Two identical requests at the same moment | One order, one replay | The unique key in the database |
+| Same key, different body | A 409 error, no new order | A code check, a test |
+| Payment call times out after the order is saved | Order stays pending. A retry finishes it | A state rule, a test |
+| Payment succeeds, the reply is lost | No second charge | The payment partner's own key, a test |
+| User is deleted | No new orders for that user | Foreign key if rows are removed, else a check in the same transaction, a test |
+
+Write each line so that a test can check it. Kiro, a spec tool for AI coding, uses a sentence template for this called EARS (Easy Approach to Requirements Syntax). Its documentation shows the form "WHEN a user submits valid registration data THE SYSTEM SHALL create a new user account". For Rohit's service:
+
+```text
+WHEN a create-order request repeats a key already seen with the same body,
+THE SYSTEM SHALL return the saved order and create nothing.
+
+WHEN the payment call times out after the order is saved,
+THE SYSTEM SHALL keep the order pending and let a retry finish it.
+```
+
+You do not need the EARS form. You need a sentence with a trigger and a result that a test can turn into a pass or fail.
+
+## The walls, step by step
+
+Now put the three contracts around an agent's code. Step through. Each wall stops the inputs that it can see.
+
+<Ai13ContractWalls client:visible />
+
+Notice what each wall cannot see. The API wall missed three inputs that looked valid. The data wall missed the half-finished payment, because the database cannot know that a call to a partner timed out. Each wall catches what the others miss. That is why a service needs all three.
+
+## Spec tools, in one paragraph
+
+A group of tools turns this idea into a pipeline. The practice is called spec-driven development. Birgitta Böckeler of Thoughtworks defines it as "writing a 'spec' before writing code with AI", and she separates three levels. In spec-first, a spec is written first and used for the task. In spec-anchored, the spec is kept after the task. In spec-as-source, "the spec is the main source file over time", and people edit only the spec. Kiro runs three files in order: `requirements.md`, `design.md` and `tasks.md`. GitHub's Spec Kit is an MIT-licensed toolkit that lists these steps: constitution, specify, plan, tasks, implement and converge. The AI track covers [spec files](/learn/ai/a15-craft/driving-coding-agents/) and how to use them with a coding agent, so this lesson does not repeat it.
+
+Take the same writer's warnings seriously. Kiro turned "a small bug" into four user stories with "a total of 16 acceptance criteria", and she wrote that it was "like using a sledgehammer to crack a nut". Of Spec Kit's pile of markdown files she wrote: "I'd rather review code than all these markdown files." Our reading: a contract is worth its review cost only if it is smaller and stabler than the code, or if a tool checks it. Prefer contracts a machine can run (a schema, a constraint, a test) over prose that only a person can read.
+
+## Contract tests keep both sides honest
+
+A **contract test** checks that a service really does what its contract says. A tool reads the API spec, sends requests to the running service, and compares the replies to the promised shapes. The OpenAPI site lists this use: tools run contract tests "to check that design and implementation match". When the agent changes the code, the contract test fails if the reply no longer matches the spec. It is the guard against drift between the paper and the program.
+
+Generated clients work the same way from the other side. If callers use a client that is generated from the spec, a change to the spec shows up in their code as a build error, not as a surprise in production. The [Making Verification Real](/learn/backend/13-building-with-ai/verifying-ai-code/) lesson later in this module covers the test side in more depth.
+
+## Trade-offs
+
+| Contract | You gain | You pay | Choose it when |
+|---|---|---|---|
+| API spec (OpenAPI) | One shared source for clients, docs and tests. Bad shapes bounce early | Keeping the spec in step with the code | More than one caller, or an agent writes the server |
+| Database constraints | A last guard that holds whatever code writes | Care with null traps. Cannot express rules across rows | Any rule about one row or a key. Always |
+| Failure-case list and tests | Retries and timeouts get a decision, not a guess | Thought and time before any code | The path touches money, stock or user data |
+| A full spec tool pipeline | A trail from need to task to code | Many files to review. Can bury the point | A large feature with several people. Not a small fix |
+| Generated clients and stubs | Callers cannot drift from the contract | A build step. Generated code is noisy | Many languages or many teams |
+
+## What experienced teams know
+
+1. **One spec can drive everything.** Stripe has used OpenAPI since 2016. The spec "directly powers the methods available on an SDK object and the subcommands available in the Stripe CLI", and the SDKs ship in seven languages ([source](https://stripe.dev/blog/how-api-changes-flow-into-stripes-developer-products), June 2026). Our reading: for an agent, a spec is a small file to read before it writes, and the things made from it cannot drift from it.
+
+2. **A spec says what "correct" means.** In Stripe's post on building SDK tooling with AI, each rule has a spec that "defines exactly what 'correct' means", under the heading "Rule Contract" ([source](https://stripe.dev/blog/ai-didnt-write-our-sdk-it-changed-how-we-built-it), August 2026). Our reading: the agent is easy to steer when "correct" is written down, and hard to steer when it is a mood.
+
+3. **A heavy spec can cost more than it saves.** Böckeler found that spec tools produced a lot of text to review, and that agents "ultimately not follow all the instructions". In one case the agent "ignored the notes that these were descriptions of existing classes", treated them as new specs, and wrote the classes again as duplicates ([source](https://martinfowler.com/articles/exploring-gen-ai/sdd-3-tools.html), October 2025). Our reading: keep the contract short, and put the rules that matter most where a tool enforces them.
+
+4. **Read the null rules once.** The PostgreSQL documentation says a check "is satisfied if the check expression evaluates to true or the null value" ([source](https://www.postgresql.org/docs/current/ddl-constraints.html)). Our reading: when an agent writes a constraint, ask "what happens if this column is null?" before you merge.
+
+5. **A key in the spec is a promise the database must keep.** Stripe's post on idempotency describes a client that "generates a unique ID to identify just that operation", and a server that "simply replies with a cached result". It also advises waits that grow with each failure, plus random jitter, so clients do not retry in step ([source](https://stripe.com/blog/idempotency), February 2017). Our reading: the header in the spec only becomes true when a unique constraint and a saved response back it up.
+
+## Interview lens
+
+<Callout type="tip">
+Say it as a layered answer: "I write three contracts before an agent writes code. An API spec so bad shapes bounce at the edge. Schema constraints so the database refuses what the code forgets: NOT NULL, UNIQUE on the idempotency key, a foreign key, and a check. And a failure-case list for retries, duplicates, timeouts and partial failure, with a test for each line. The agent fills in the code inside those walls." That shows you know what a machine can enforce and what a person must write.
+</Callout>
+
+<Callout type="mistake">
+Saying "the app checks for duplicates first, so a unique constraint is not needed". Two requests can pass the check at the same moment. Another mistake is to write `CHECK (amount > 0)` and think null is blocked. A check passes a null, so add `NOT NULL` as well.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'ai13-contracts-check-null',
+      q: 'A table column has CHECK (balance >= 0) and no NOT NULL. A row arrives with balance set to null. What happens in PostgreSQL?',
+      options: [
+        'The row is refused because null cannot be compared with zero in a check',
+        'The row is refused because every check needs a value to look at first',
+        'The row is accepted, because a check passes when its result is null',
+        'The row is accepted and the database changes the null to the value zero',
+      ],
+      answer: 2,
+      explain: 'The docs say a check is satisfied if the expression is true or null, and a comparison with null gives null. Add NOT NULL to close the gap. The database does not turn a null into zero by itself.',
+    },
+    {
+      id: 'ai13-contracts-unique-needed',
+      q: 'The handler looks up the idempotency key and inserts only if none exists. Why add a UNIQUE constraint as well?',
+      options: [
+        'The look-up is slow, and the constraint makes the whole request run much faster',
+        'Handlers cannot read a key from a header, so the database has to read the key',
+        'The constraint lets the code skip writing any tests for the retry cases at all',
+        'Two requests can both pass the look-up, and only the database can refuse one',
+      ],
+      answer: 3,
+      explain: 'Check then insert has a gap, and two parallel requests can both fall into it. The database sees both inserts and refuses the second. The constraint is not about speed. Handlers can read headers fine. A constraint does not replace the retry tests.',
+    },
+    {
+      id: 'ai13-contracts-api-blind-spot',
+      q: 'Which problem can an API spec alone not catch?',
+      options: [
+        'An order for a deactivated user, in a request of valid shape',
+        'A required field that is missing from the body of the request when it arrives',
+        'A quantity sent as a word instead of a number in the body of the request',
+        'A reply with a status code that is not listed for the endpoint in the spec',
+      ],
+      answer: 0,
+      explain: 'A spec sees shape, types, ranges and listed codes. Whether a user is active depends on other data, so it needs the database or a behaviour rule and a test. The other three are shape problems that a validator can find.',
+    },
+    {
+      id: 'ai13-contracts-failure-list-first',
+      q: 'Why write the failure-case list before the agent writes the code?',
+      options: [
+        'A list written after the code is never accepted by the review tools in use',
+        'The agent fills a missing case with a guess that hides well in a diff',
+        'The agent cannot read any list that was written after its work had started',
+        'Failure cases belong in code comments, and people do not read separate lists',
+      ],
+      answer: 1,
+      explain: 'Any case you leave out becomes a silent guess in code, and a missing rule leaves nothing to point at in a diff. A list written later can still help, but you then hunt for what the agent decided. The tools and the agent can read a later list.',
+    },
+    {
+      id: 'ai13-contracts-heavy-spec',
+      q: 'A spec tool turns a small bug fix into pages of requirements. What is the sensible response?',
+      options: [
+        'Accept all the pages, because a longer spec is always the safer kind of spec',
+        'Drop contracts for every task, since the tools make far too much extra text',
+        'Use a contract sized to the task, since every page costs review time',
+        'Ask the tool for even more pages so that no edge case can be missed at all',
+      ],
+      answer: 2,
+      explain: 'Review time is the cost of a contract. A short contract with checks a machine can run fits a small fix. A longer spec is not always safer, because nobody reads it all. Dropping contracts entirely loses the walls. More pages add more to review.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="ai13-duplicate-orders-retry"
+  title="Two orders after one tap"
+  scenario="A customer taps Place order once on a weak mobile network. The app retries. Two orders exist with the same key, and the card was charged twice. Numbers below come from the logs (illustrative)."
+  facts={[
+    'API spec:            Idempotency-Key header is required',
+    'Handler:             SELECT order WHERE key = ?  ->  none  ->  INSERT',
+    'Unique index on key: none',
+    'Request 1:           insert at 12:00:00.101',
+    'Request 2:           insert at 12:00:00.105 (same key)',
+    'Tests:               1 retry test, run one request after the other',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the root cause?',
+      options: [
+        'The spec lacked a header, so the client could not send the idempotency key',
+        'The phone sent the retry too soon, so the client app must wait longer first',
+        'Two requests both passed the look-up, and nothing in the database refused the second',
+        'The handler skipped the look-up, and so it never tried to find the first order',
+      ],
+      answer: 2,
+      explain: 'The look-up ran, but both requests ran it before either insert finished, so both saw "none". With no unique index, the database accepted both rows. The header was in the spec, and the handler did look up the key. A longer wait would only hide the race.',
+    },
+    {
+      prompt: 'Which contract would have stopped it, whatever the handler code did?',
+      options: [
+        'A unique constraint on the user and the key in the data contract',
+        'A longer description of the header in the API contract text',
+        'A rule in the AGENTS.md file that tells agents to be careful',
+        'A comment above the handler that says duplicates must not occur',
+      ],
+      answer: 0,
+      explain: 'A unique constraint is enforced by the database for every writer, at the instant of the insert. A longer description, a note in an instruction file and a comment are all requests, and none of them stops a parallel insert.',
+    },
+    {
+      prompt: 'After the constraint is added, what should the handler do when the second insert fails?',
+      options: [
+        'Return a 500 error so that the client app tries again with a new key',
+        'Read the saved order for that key and return it, creating nothing new',
+        'Delete the first order and insert a new one so that the data is fresh',
+        'Wait a second and insert the row again until the insert goes through',
+      ],
+      answer: 1,
+      explain: 'A failed insert on the key means the first request won, so the retry should get that saved result. A 500 with a new key makes a second order. Deleting the first order destroys the real one, and a loop of inserts can never succeed against the constraint.',
+    },
+    {
+      prompt: 'Which test would have caught the bug before the release?',
+      options: [
+        'A test that runs the retry once, after the first request has finished fully',
+        'A test that checks that the header is present in the OpenAPI file',
+        'A test that sends the same key from two parallel requests and counts the rows',
+        'A test that reads the handler code and looks for the word "key" inside it',
+      ],
+      answer: 2,
+      explain: 'The bug lives in the gap between the look-up and the insert, so the test must send both requests at the same moment and then count rows. A sequential retry never enters the gap. A header check and a text search prove nothing about behaviour.',
+    },
+  ]}
+/>
+
+## Further reading
+
+- [OpenAPI Initiative: what is OpenAPI](https://www.openapis.org/what-is-openapi) (the spec format, API-first, and the tools made from a spec)
+- [PostgreSQL docs: constraints](https://www.postgresql.org/docs/current/ddl-constraints.html) (check, not-null, unique and foreign key, with the null rules)
+- [Stripe: idempotency in APIs](https://stripe.com/blog/idempotency) (the key, the cached reply, retries with backoff and jitter)
+- [Birgitta Böckeler: understanding spec-driven development with Kiro, Spec Kit and Tessl](https://martinfowler.com/articles/exploring-gen-ai/sdd-3-tools.html) (three levels of spec-driven work, and its limits)

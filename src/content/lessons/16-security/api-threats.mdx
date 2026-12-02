@@ -1,0 +1,366 @@
+---
+summary: 'Five common ways attackers abuse an API, each with one story and one habit that stops it: signed webhooks, field allow-lists, parameterised queries, a guarded URL fetcher, and hard limits on size and cost.'
+requires: ['03-api-design/rest', '07-reliability/rate-limiting', '16-security/authorization']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import SecApiWebhook from '../../../components/anim/lessons/SecApiWebhook.tsx';
+import SecApiSsrf from '../../../components/anim/lessons/SecApiSsrf.tsx';
+
+## The problem
+
+Imagine a food-delivery app, in the style of Swiggy. A customer pays by UPI, India's instant payment system. The **payment gateway**, which is the company that moves the money, then needs to tell the app: "Order 1042 is paid." It does this with a **webhook**. A webhook is a web address on your server that another company calls when something happens. Picture a doorbell that the gateway rings.
+
+The app's webhook handler looks like this. (`req.body` is the data of the request, as your web framework parsed it.)
+
+```js
+app.post('/webhooks/payment', (req, res) => {
+  const { orderId, status } = req.body;
+  if (status === 'paid') markOrderPaid(orderId);
+  res.sendStatus(200);
+});
+```
+
+It is short, and it works in the demo. It has one flaw. The URL is public, and nothing checks who is ringing the bell. An attacker orders food, does not pay, and sends this request by hand:
+
+```
+POST /webhooks/payment
+{ "orderId": 1042, "status": "paid" }
+```
+
+The handler marks the order paid. The kitchen starts cooking. The app has given away food, and the attacker never paid a rupee.
+
+The handler trusts the request because the request says so. That is the root of most API attacks. **A request is only a claim.** Attackers write the claims. Every defence in this lesson is a way to check a claim, or to limit what a false claim can do.
+
+Five stories follow. Each has one habit.
+
+1. A webhook that anyone can fake.
+2. A profile update that lets users make themselves admin.
+3. A search box that runs the user's text as database commands.
+4. A "fetch this link" feature that fetches your private network.
+5. A request that is valid but so big that it takes the service down, or empties the budget.
+
+The [Authorization Models](/learn/backend/16-security/authorization/) lesson covered who may touch which object. These five are different. The caller may be a stranger, a machine, or a real user who asks for too much.
+
+## 1. Webhook spoofing
+
+**Spoofing** means pretending to be someone else. Here the attacker pretends to be the payment gateway.
+
+### Weak fixes
+
+**Trust the body.** This is the handler above. Anyone who can write JSON can fake it.
+
+**Allow only the gateway's IP addresses.** An IP address is the numeric address of a machine. The idea is to accept only requests from the gateway's published list. It helps, and Stripe, a large payment company, recommends it. But on its own it is thin. The list must be kept up to date. It also proves only where a request came from, not that the message is the one the gateway sent. Stripe's guide says to use it together with a signature check.
+
+### The fix: a signature
+
+A **hash** is a one-way scramble. You put any text in, and you get a short fixed-size code out. The same text always gives the same code. You cannot rebuild the text from the code. Picture a meat grinder: the same beef always gives the same mince, and you cannot rebuild the steak.
+
+An **HMAC** is a hash that also takes a secret key. (The letters stand for hash-based message authentication code.) Only someone who knows the secret can make the right code for a given message. Picture a wax seal pressed with a ring that only two people own. You cannot copy the seal without the ring.
+
+The gateway and your server share one secret. The gateway sets it up once, in the gateway's dashboard, and you store it in a safe place (the [Encryption and Secrets](/learn/backend/16-security/encryption-and-secrets/) lesson). For each webhook:
+
+1. The gateway builds a message from the time and the body of the request. Stripe uses the time, a dot, then the body.
+2. The gateway computes the HMAC of that message with the shared secret. It sends the result in a header, which is a labelled line of extra data at the top of an HTTP request.
+3. Your server builds the same message from what it received, computes the HMAC with its own copy of the secret, and compares the two codes.
+4. If the codes differ, your server rejects the request.
+
+Razorpay, the Indian payment gateway, works the same way. It sends the signature in a header called `X-Razorpay-Signature`. The code is an HMAC with the SHA-256 hash function (a common hash), made over the request body with your webhook secret as the key.
+
+The two helper names below stand for functions that your language or library already has.
+
+```js
+app.post('/webhooks/payment', express.raw({ type: 'application/json' }), (req, res) => {
+  const sent = req.get('X-Signature');            // the gateway's signature header
+  const expected = hmacSha256(SECRET, req.body);  // req.body is the raw bytes here
+  if (!constantTimeEqual(sent, expected)) return res.sendStatus(400);
+  const { orderId, status } = JSON.parse(req.body);
+  if (status === 'paid') markOrderPaid(orderId);
+  res.sendStatus(200);
+});
+```
+
+Three details are easy to get wrong.
+
+- **Use the raw bytes.** The signature covers the exact bytes the gateway sent. If your web framework parses the JSON and then writes it out again, a space or a key order may change, and the codes no longer match. Both Stripe and Razorpay warn about this. Razorpay's docs say not to parse or cast the body before you verify it. Verify first, parse after.
+- **Compare in constant time.** A normal string comparison stops at the first different character, so it finishes sooner when the guess is wrong early. An attacker can measure that. A **constant-time** comparison always takes the same time. Your language has one built in.
+- **Do not let a missing signature pass.** The code above rejects a request with no header, because the empty value does not equal the expected code. Test that case.
+
+### Replay
+
+An attacker may not be able to forge a message, but may be able to **replay** one. A replay is sending a real, signed message again. Suppose the attacker watches one genuine "order 1042 is paid" message, and sends it again later to a different system, or after a refund. The signature is genuine, because the message is genuine.
+
+Two guards stop this.
+
+1. **A time limit.** The time is part of the signed message, so the attacker cannot change it. Your server rejects any message older than a short limit. Stripe's libraries use 5 minutes by default. Never set the limit to zero, because Stripe's docs say that turns the check off. Your server clock must be accurate for this to work.
+2. **Remember the ids.** Inside the time limit, a replay still passes. So keep the id of each event you have handled, and ignore an id you have seen before. Stripe also says its webhooks can be delivered more than once, so this guard protects you from honest repeats too. A signature over the body alone (as with Razorpay) cannot tell a fresh message from a recorded one, so the id list matters even more there.
+
+Step through three requests.
+
+<SecApiWebhook client:visible />
+
+## 2. Mass assignment
+
+A profile page lets users change their name and city. The handler is short:
+
+```js
+app.patch('/me', (req, res) => {
+  db.users.update(req.user.id, req.body);   // copies every field
+  res.sendStatus(204);
+});
+```
+
+`PATCH` is the HTTP method for changing part of a stored thing (the [REST Resources](/learn/backend/03-api-design/rest/) lesson). The page only sends `{ "name": "Asha", "city": "Pune" }`. But the attacker does not use the page. They send this:
+
+```
+PATCH /me
+{ "name": "Asha", "is_admin": true, "wallet_balance": 50000 }
+```
+
+The handler copies every field into the database. The attacker is now an admin, with a larger wallet. This is **mass assignment**: the API assigns every field the client sends to the stored object, including the ones the client should never set.
+
+Think of a form at a bank counter. You fill in the boxes for name and address. A careless clerk also accepts a hand-written line that says "balance: 50,000" and types it in.
+
+The fix is an **allow-list**: a list of exactly the fields that are allowed. Everything else is dropped or rejected.
+
+```js
+const { name, city } = req.body;           // pick what you allow
+db.users.update(req.user.id, { name, city });
+```
+
+Three habits go with it.
+
+- **Different shapes in and out.** Keep one definition for what the client may send and another for what the database holds. Do not use the database object as the request shape.
+- **Reject unknown fields**, or ignore them on purpose. A request that has `is_admin` in it is a signal worth logging.
+- **Check permissions per field.** Some fields are fine for staff to change and not for users. The [Authorization Models](/learn/backend/16-security/authorization/) lesson showed checks per object. The same thinking applies to each property of the object.
+
+## 3. Injection
+
+A food app has a search box. The server builds the database query by gluing the user's text into a string:
+
+```js
+const q = "SELECT * FROM restaurants WHERE name = '" + term + "'";
+```
+
+SQL is the language that most databases speak. A user who types `biryani` gets a normal query. A user who types `' OR '1'='1` changes the query itself:
+
+```
+SELECT * FROM restaurants WHERE name = '' OR '1'='1'
+```
+
+The test `'1'='1'` is always true, so the database returns every row. A worse input can read other tables or delete data. This is **injection**: the attacker's data is read as part of the command. The same flaw appears when you glue user text into a shell command, a search query, or a log line.
+
+The fix is a **parameterised query**, also called a prepared statement. The query text and the values travel to the database separately.
+
+```js
+db.query('SELECT * FROM restaurants WHERE name = $1', [term]);
+```
+
+The database first parses the query text with a hole in it. Then it fills the hole with the value. The value fills the hole as plain data, even if it contains quote marks. It can never become part of the command. Picture a form with a blank line for the name. Whatever you write on that line is a name, even if you write "and also give me the cash."
+
+Two limits to know.
+
+- **A parameter can only stand for a value.** It cannot stand for a table name, a column name, or a sort direction. When the user picks the sort column, check the choice against a fixed allow-list in your code, and put only your own word in the query.
+- **Escaping by hand is not the fix.** Trying to strip dangerous characters is easy to get wrong. Use parameters, and use allow-lists for the rest.
+
+The habit works beyond SQL. Keep **data and commands apart** and never build a command from user text.
+
+## 4. Server-side request forgery
+
+**Server-side request forgery**, or SSRF, is when an attacker makes your server send a request that the attacker could not send themselves.
+
+Here is an invented example. A profile page has an "import my photo from a link" feature. The user pastes a link. The server downloads the picture and stores it. The user chooses the address, but the request is made by your server.
+
+Why does that matter? Your server sits inside your network. It can reach things that the open internet cannot: an admin page that listens only on the internal network, a database, other services. If the server fetches whatever address it is given, the attacker can aim it at those.
+
+One internal target is especially valuable on cloud machines. A cloud machine has a special private address that serves facts about the machine itself. This is the **metadata service**. On AWS (Amazon Web Services, a company that rents servers by the hour) it is at `169.254.169.254`. Only code running on the machine can reach it. Among other things, it can hand out **temporary credentials**: a short-lived username and password that let the machine call other cloud services, such as storage. Picture a hotel room phone that rings only the front desk. A guest inside can use it. Someone outside cannot. Now suppose the hotel lets a stranger tell the receptionist whom to call.
+
+Step through the attack and two layers of defence. The second layer needs a short note first. AWS has a safer second version of its metadata service, called **IMDSv2** (Instance Metadata Service version 2). It needs a **session token**. To get a token, the program first sends a `PUT` request, which is an HTTP method used to send data. It then adds that token to each `GET` request, which is the method used to read data. When the machine is set to require tokens, a `GET` without one gets the HTTP status `401`, which means "not authorised". A simple fetcher that only does `GET` cannot get a token.
+
+<SecApiSsrf client:visible />
+
+### Defences, in order
+
+1. **Isolate the fetcher.** Run URL fetching in a small service with no cloud credentials, few network routes, and no access to your databases. If the fetcher is abused, there is little to steal.
+2. **Allow-list where you can.** The usual guidance is to list the remote origins users may fetch from, the URL schemes (such as `https`), the ports, and the media types that are accepted.
+3. **Check the real address.** A name such as `photos.in` is turned into a number by a **DNS lookup**, a search in the internet's phone book. An attacker can register a name that points at an internal number. So resolve the name yourself, then check the resulting address against rules that refuse private and internal ranges. Do not match on text like "169.254." alone, because addresses can be written in many ways.
+4. **Turn off redirects.** A public page can answer "go to this other address", and an internal address can be the other address. Do not follow redirects, or check every hop the same way.
+5. **Do not return raw responses.** Return the picture, or an error. Never echo the full body that came back.
+6. **Use the safer metadata service.** Requiring IMDSv2 makes a plain `GET` bug useless against it. The AWS docs describe it as a session-oriented method. Treat it as a second layer. It is not a replacement for the first five.
+
+## 5. Unbounded resource use
+
+The last attack needs no trick. The request is valid. It is just too big.
+
+During a sale, a Flipkart-style app gets requests like these.
+
+- `GET /orders?limit=1000000` asks for a huge page. The database reads everything and the server runs out of memory. (The [Pagination](/learn/backend/03-api-design/pagination/) lesson covers why pages need a cap.)
+- An upload endpoint accepts a file of any size. One client sends a file the size of the disk.
+- A search with a wildcard at the start and many filters forces the database to scan the whole table.
+- A "send me an OTP" endpoint (OTP means one-time passcode, a short code sent by SMS) has no limit. A script asks for codes for thousands of phone numbers. Every message costs the company money, so the bill grows.
+
+No single request breaks a rule. The harm comes from missing limits. So set them.
+
+- **Cap sizes on the server.** Set a maximum page size, body size, and upload size. A client that asks for more gets an error or the maximum.
+- **Set time and cost limits.** Give each query a timeout, and cap how deep or wide a search may go.
+- **Limit rates per caller.** The [Rate Limiting Algorithms](/learn/backend/07-reliability/rate-limiting/) lesson shows how. Tune it per endpoint. An OTP endpoint needs a far lower limit than a read endpoint, and a limit that is too tight blocks real users.
+- **Cap spending on paid vendors.** Set a budget alert and a hard daily cap on SMS, email, and any pay-per-call service. Without a cap, an attacker turns your own bill into the weapon.
+
+The habit is to **decide the largest normal request first**, and refuse anything above it.
+
+## A checklist from the field
+
+You do not need to invent your own list of API mistakes. A security non-profit publishes a ranked list of the most common ones, and the Further reading section links it. Use it when you review a design. Many of its entries are variations on the five here: a claim that nobody checked, an object or field that nobody guarded, and a limit that nobody set.
+
+## Trade-offs
+
+| Threat | Defence | You pay | Do not rely on |
+|---|---|---|---|
+| Webhook spoofing | Signature over the raw body, time limit, event ids | A stored secret, an accurate clock, an id store | IP list alone |
+| Mass assignment | Allow-list of writable fields | A little code per endpoint, separate request shapes | Hiding fields in the user interface |
+| Injection | Parameterised queries, allow-lists for names and sort order | Less freedom to build dynamic queries | Stripping bad characters by hand |
+| SSRF | Isolated fetcher, allow-list, address checks, no redirects, IMDSv2 | A stricter feature and a separate service | Blocking one address by text |
+| Unbounded use | Size caps, timeouts, per-caller limits, spend caps | Some real users hit a limit | Trusting clients to behave |
+
+## Interview lens
+
+<Callout type="tip">
+Name the check for each claim. For example: "The webhook is verified with an HMAC over the raw body and a timestamp limit, and we store processed event ids. Writable fields are allow-listed. Queries are parameterised. The URL fetcher runs in an isolated service that resolves the name and refuses private ranges. Every list endpoint has a maximum page size and a per-user limit." One sentence per threat shows that you treat every input as hostile.
+</Callout>
+
+<Callout type="mistake">
+Do not say "we use HTTPS, so the API is secure." HTTPS means the road is locked with TLS (the [HTTP and TLS](/learn/backend/02-networking/http-tls/) lesson). It does not check who is sending a webhook, which fields may be set, or how large a request may be. Also do not fix SSRF by blocking a single address such as the metadata address. Resolve the name, check the real address, and isolate the fetcher.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'api-threats-replay-old-webhook',
+      q: 'An attacker records a real signed webhook and sends it again ten minutes later, unchanged. Which check rejects it?',
+      options: [
+        'The signature check, because the code no longer matches the body',
+        'The IP list, because replays always come from a new address',
+        'The body-size limit, because a copy is always larger than the original',
+        'The age check, because the time is signed and is now too old',
+      ],
+      answer: 3,
+      explain: 'The signature is still valid, because the message is a true copy. The time was part of what was signed, so the attacker cannot change it. A server that rejects old messages stops the replay. Event ids cover replays inside the time limit.',
+    },
+    {
+      id: 'api-threats-profile-update-is-admin',
+      q: 'A profile update endpoint copies every JSON field into the user record. A user adds "is_admin": true. What is the right fix?',
+      options: [
+        'Hide the admin flag from the page so that real users never see it there',
+        'Copy only a list of fields the client may change',
+        'Check that the user is logged in and has a valid session before updating',
+        'Encrypt the request body so that no one on the network can read it',
+      ],
+      answer: 1,
+      explain: 'The user is logged in and the request is real. The fault is that the server accepts fields it should not. An allow-list of writable fields drops the rest. Hiding a field in the page does not stop a hand-made request.',
+    },
+    {
+      id: 'api-threats-parameterised-query-why',
+      q: 'Why does a parameterised query stop SQL injection?',
+      options: [
+        'The query and the values travel apart, so a value is never read as code',
+        'The database strips quote marks and other risky characters from every value it gets',
+        'The values are encrypted first, so the database cannot understand them as commands',
+        'The query runs more slowly, which gives the server time to spot a bad value',
+      ],
+      answer: 0,
+      explain: 'The database parses the command first, with a hole in it, and then fills the hole with data. Data in the hole cannot change the command. Removing characters by hand is the weak approach that parameters replace.',
+    },
+    {
+      id: 'api-threats-url-fetcher-best-defence',
+      q: 'A feature downloads an image from any URL a user gives. Which design best stops it from reaching internal addresses?',
+      options: [
+        'Reject any URL whose text contains the metadata address',
+        'Hide the downloaded content from the user and show only a success message',
+        'Check the resolved address, refuse redirects, and isolate the fetcher',
+        'Allow only URLs shorter than a set length, since attacks tend to use long ones',
+      ],
+      answer: 2,
+      explain: 'A text match is easy to dodge: a name can point at an internal address, and a public page can redirect inward. You must check the address that the name really resolves to, and keep the fetcher away from your secrets.',
+    },
+    {
+      id: 'api-threats-million-rows-limit-fix',
+      q: 'During a sale, one client asks for a million orders in one call and the server slows down. Which pair of fixes fits best?',
+      options: [
+        'Buy a bigger server and cache the answer for every client',
+        'Cap page size on the server and rate limit each caller',
+        'Sign every request and check the signature before the query runs',
+        'Move the data to a bigger database and remove the page parameter',
+      ],
+      answer: 1,
+      explain: 'The request is valid and signed, so signatures do not help. The fault is a missing limit. A server-side page cap and a per-caller rate limit keep any one client from using up the service. A bigger machine only moves the limit.',
+    },
+  ]}
+/>
+
+## Prove it
+
+No lesson text covers this case directly. Use what you learned.
+
+<Diagnose
+  client:visible
+  id="api-threats-link-preview-leak"
+  title="A link preview that leaks"
+  scenario="A chat app has a feature that fetches a preview of any link a user posts. It runs on one cloud machine. Weeks later, the team finds that an attacker has been using the cloud account's storage."
+  facts={[
+    'preview-service  GET http://169.254.169.254/latest/meta-data/...  200',
+    'preview-service  response body returned to the chat client',
+    'storage-audit    calls from the machine\'s role, from an outside address',
+  ]}
+  steps={[
+    {
+      context: 'The logs show the preview service fetching the metadata address after a user posted it as a link. The reply went back to that user.',
+      prompt: 'What is the most likely cause?',
+      options: [
+        'A weak user password let the attacker log in to the cloud console',
+        'The storage bucket was public, so no credentials were needed',
+        'A webhook was spoofed, so the preview service trusted a fake sender',
+        'SSRF: the service fetched an internal address for the attacker and returned the reply',
+      ],
+      answer: 3,
+      explain: 'The attacker never reached the metadata service directly. They gave your server the address and your server fetched it. The reply held temporary credentials for the machine\'s role, and the audit log shows them being used from outside.',
+    },
+    {
+      context: 'The team wants to close the hole and limit the damage of any miss.',
+      prompt: 'Which set of changes is best?',
+      options: [
+        'Resolve and check addresses, refuse redirects, isolate the fetcher with no cloud role, and require IMDSv2',
+        'Add a rate limit to the chat endpoint and send an alert when a user posts a link',
+        'Encrypt the preview responses before they go back to the chat client',
+        'Block only the one metadata address in a text filter and keep everything else',
+      ],
+      answer: 0,
+      explain: 'Address checks and no redirects stop the fetch. An isolated fetcher with no role leaves nothing to steal. Required tokens add a second layer. A text filter for one address is easy to dodge, and encrypting the reply does not stop the fetch.',
+    },
+    {
+      context: 'The leaked credentials were temporary, but they were used for weeks.',
+      prompt: 'What should the team do about the credentials already taken?',
+      options: [
+        'Nothing, because temporary credentials always expire by themselves',
+        'Revoke the role\'s sessions, change its permissions, and use the audit log to see what was touched',
+        'Delete the audit logs, so the attacker cannot read what was recorded',
+        'Reboot the machine, since a restart cancels every credential in use',
+      ],
+      answer: 1,
+      explain: 'The attacker can keep asking for new credentials as long as the hole is open, so expiry alone is not safe. Revoke the sessions, narrow the role, and read the audit log to learn what was accessed. Deleting logs destroys the evidence.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the primary pages behind the facts above. The first one is the checklist mentioned earlier.
+
+- [OWASP API Security Top 10 (2023)](https://api-security.owasp.org/editions/2023/en/0x11-t10) (the ranked checklist of common API risks)
+- [Stripe: Receive webhook events](https://docs.stripe.com/webhooks) (signature header, raw body, timestamp limit, replay)
+- [OWASP: SQL Injection Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html) (parameterised queries and allow-lists)
+- [AWS EC2: Instance metadata service and IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html) (session tokens and the 401 response)

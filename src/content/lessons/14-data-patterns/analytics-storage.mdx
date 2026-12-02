@@ -1,0 +1,283 @@
+---
+summary: 'Analytics questions read a few columns from millions of rows, and a column store is built for that. Learn why the layout matters, what a star schema is, and how to move data off the production database.'
+requires: ['04-data/storage-engines', '04-data/indexing', '10-advanced/time-series']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import DataColumnScan from '../../../components/anim/lessons/DataColumnScan.tsx';
+import DataAnalyticsFlow from '../../../components/anim/lessons/DataAnalyticsFlow.tsx';
+
+## The problem
+
+It is 11 a.m. on the first day of a big sale. A marketing analyst opens a dashboard called "Daily orders by city". Behind it sits one query on the production database, the same PostgreSQL primary that takes every checkout. (PostgreSQL, or Postgres, is a popular database that stores data in tables of rows.)
+
+```sql
+SELECT city, COUNT(*) AS orders, SUM(amount) AS revenue
+FROM orders
+WHERE created_at >= '2026-12-01'
+GROUP BY city;
+```
+
+A **query** is a request written in the database's language, which is called **SQL**. This one says: take every order since midnight, group the orders by city, and for each city count them and add up the amounts.
+
+Postgres starts reading millions of rows. Checkout requests arrive at the same time. They wait for disk and CPU that the dashboard is using. Buyers see slow pages and failed payments. The analyst only wanted a chart.
+
+Nothing is wrong with Postgres. It is doing two very different jobs with one set of machines. The fix starts with seeing that they are different jobs.
+
+## Two kinds of work: OLTP and OLAP
+
+**OLTP** means online transaction processing. It is the work of the live product: place an order, show my last five orders, change an address. Each request touches a few rows. There are many such requests at once. Each must finish in milliseconds.
+
+**OLAP** means online analytical processing. It is the work of people who ask questions: revenue by city, orders by hour, which products are returned most. Each question reads a very large number of rows. It usually needs only a few columns. The answer is small: a handful of lines for a chart. It may take seconds, and that is fine.
+
+| | OLTP | OLAP |
+|---|---|---|
+| Who asks | Your app, for every user | Analysts and dashboards |
+| Request shape | Read or write a few rows | Scan millions of rows |
+| Columns used | Most of the row | A few columns |
+| Answer | One order, one user | A summary |
+| Speed goal | Milliseconds, thousands at once | Seconds, a few at once |
+
+When the two share one database, they fight. A big scan reads many pages (the fixed-size chunks of disk that the [How a Database Stores Data](/learn/backend/04-data/storage-engines/) lesson described) and can push the pages checkout needs out of memory. The scan also uses the same disk and CPU. Both workloads get worse.
+
+## Two fixes that help only a little
+
+**Add an index.** The [Indexing](/learn/backend/04-data/indexing/) lesson showed that an index finds a few rows fast, like the index at the back of a book. This query does not want a few rows. It wants every order of the day. An index cannot skip rows that the query needs. An index built to hold exactly this query's columns can save some reading. But each index makes every write slower, and every new dashboard question needs another one. Index design is the wrong tool for scans.
+
+**Add a read replica.** A replica is a copy of the database that serves reads (the [Replication](/learn/backend/04-data/replication/) lesson). Send the dashboard to the replica and checkout is safe again. This is a good first step, and for a small table it may be enough. But the replica stores rows the same way as the primary. Every scan still reads whole rows to use two of their fields. When the table grows, the dashboard slows down again.
+
+Both fixes keep the **row layout**. The next section shows why that is the real problem.
+
+## Rows and columns
+
+A database must put a table on disk. A disk reads and writes in **blocks**, fixed chunks of space. The block is the smallest piece you can read. So how the table is laid out in blocks decides how much you read.
+
+**Row layout** stores each row's fields next to each other. A block holds a few complete rows. This is how the databases in the earlier lessons work. It is ideal when the request is "give me everything about order 981". One block read finds the whole order.
+
+**Column layout** stores each column on its own. All the cities sit together. All the amounts sit together. The values keep the same row order, so the third city and the third amount belong to the same order. Google's BigQuery documentation says it plainly: "BigQuery stores table data in columnar format, meaning it stores each column separately." A database built this way is a **column store**.
+
+The reason is in one sentence from the same page: "Often, an analytic query only needs to read a few columns from a table."
+
+Picture a school register. The paper register has one line per student, with name, class, phone, address and fees. To find the total fees you must read every line. Now imagine the register cut into strips, one per column. You pick up the fees strip and add it up. You never touch the phone strip.
+
+Step through the same six-row table in both layouts.
+
+<DataColumnScan client:visible />
+
+The numbers grow with the table. ClickHouse, a column database, gives an example in its guide. Take a table with 50 columns. A query that reads 3 of them does roughly 6% of the reading a row store needs. This is the vendor's own illustration, and it assumes the columns are about the same size. The shape of the result is what matters. The query pays for the columns it uses, not for the width of the table.
+
+### What a column store is bad at
+
+The same layout that helps scans hurts other work.
+
+- **Reading one whole row.** The row is spread across every strip, so the store must visit each one. The ClickHouse guide puts the best use of a row store as "OLTP, single-row updates, point lookups", and of a column store as "OLAP, aggregations, bulk scans".
+- **Writing one row at a time.** Each insert touches every strip. Column stores want rows to arrive in big batches.
+- **Frequent edits to old rows.** Changing one value means rewriting part of a strip.
+
+So a column store does not replace the primary database. It sits beside it. The primary serves the product. The column store answers the questions.
+
+### Compression
+
+A strip holds one kind of value. A column of cities has a few distinct words repeated again and again. Repeated values **compress** well, which means they can be stored in less space. The BigQuery page says data within a column "typically has more redundancy than data across a row".
+
+Two simple tricks:
+
+- **Dictionary encoding.** Keep a small list, such as 0 is Mumbai, 1 is Delhi. Write one small number per row instead of the full word. You saw this in the last step of the animation.
+- **Run-length encoding.** If the same value repeats many times in a row, store the value once and a count: "Mumbai, 3 times".
+
+ClickHouse says columnar databases reach compression of about 5 to 10 times, and up to 30 times for columns with few distinct values. Treat that as a vendor claim. It still explains why column stores cost less to store and read.
+
+India has a real example. Zerodha, a stock broker, moved its application logs from Elasticsearch (a search engine that builds extra indexes) to ClickHouse. It said Elasticsearch was slow for aggregate queries over a long period. It also said that Elasticsearch inflates each log line by at least 3 to 4 times. In its test of 65 million log rows, Elasticsearch used 22.1 GB and ClickHouse used 1.13 GB. Part of that gap is Elasticsearch's own indexes and not only column compression. Zerodha also notes that logs share OLAP traits: they are read-heavy, arrive in large batches, and rarely change.
+
+### Skipping data
+
+A column store can also avoid reading whole strips. If the data is kept in date order, a query for one day can jump to that part and skip the rest. The [Time Series Databases](/learn/backend/10-advanced/time-series/) lesson used the same idea: cut data into time blocks and drop or skip whole blocks. A time series database is a store tuned for one shape of data, timestamped samples. A warehouse (below) answers general questions on any column.
+
+## Star schema: how to shape the tables
+
+A column store runs fast over a table, but the tables must still be designed for the questions. The common shape for analytics is the **star schema**.
+
+- A **fact table** has one row per event or measurement: one row per order, per payment, per click. Its columns are mostly numbers (amount, quantity) and ids that point to other tables. It is the huge table.
+- A **dimension table** describes the things the facts refer to: a city table, a product table, a customer table. They are small and change rarely.
+
+Draw the fact table in the middle and the dimension tables around it. It looks like a star. Wikipedia's definition: a star schema has "one or more fact tables referencing any number of dimension tables".
+
+| Table | Kind | Example columns |
+|---|---|---|
+| `orders` | Fact | order_id, city_id, product_id, amount, created_at |
+| `cities` | Dimension | city_id, city name, state, region |
+| `products` | Dimension | product_id, product name, category, brand |
+
+A question such as "revenue by product category in each region" joins the fact table to two small dimensions. The join count stays low and every query follows the same pattern. The cost: some descriptive data is repeated, and updating a dimension needs care. That is a fair price for simple, fast queries. The [Data Modeling](/learn/backend/04-data/data-modeling/) lesson covers the opposite, normalised style that suits live products.
+
+## Warehouse, lake, lakehouse
+
+Three words come up in every analytics discussion.
+
+**Data warehouse.** A database built for OLAP: column storage, big scans, SQL. You load data in and ask questions. BigQuery is Google's. Snowflake is another cloud one. ClickHouse is open source.
+
+**Data lake.** Raw files kept on cheap blob storage (the [Blob Storage and CDN](/learn/backend/08-technologies/blob-storage/) lesson). It is cheap and takes any format. The files are often in a column-based file format such as Parquet, which keeps a strip per column inside each file. The weakness: a lake is only a pile of files. It has no table rules. If a job is half-way through writing, a reader may see half the data.
+
+**Lakehouse.** A table layer placed over the lake files, so you get table behaviour on cheap storage. **Apache Iceberg** is one such layer. It is an open **table format**, which is a written rulebook for how a table is stored as files. It is not a database. Think of a library: the books (data files) stay on the shelves. A catalogue card (a metadata file) lists exactly which books make up "the orders table" today.
+
+The Iceberg specification states how it tracks state: "The table metadata file tracks the table schema, partitioning config, custom properties, and snapshots of the table contents." A **snapshot** is the state of the table at one moment: the full list of data files that belong to it.
+
+A change works like this. The writer adds new data files. Then it creates a new metadata file that lists the new set of files. Finally it replaces the old metadata file in one step. The specification says all changes "create a new metadata file and replace the old metadata with an atomic swap". **Atomic** means all or nothing. So a reader sees the old snapshot or the new snapshot. It never sees a half-finished write. Old files stay until no kept snapshot lists them, so cleanup is a job someone must run.
+
+Lakehouses also have a small-file problem. [Razorpay](https://razorpay.com/blog/?p=2488), an Indian payments company, wrote that pushing events to S3 in small micro-batches added cost and hit "hadoop's small file problem": many tiny files make queries slow and storage calls costly. Cleaning up means merging small files into big ones.
+
+## Getting the data there
+
+The data must reach the warehouse. There are three ways, from worst to best.
+
+**Dual write.** The app writes to the primary and also to the warehouse. The [Change Data Capture](/learn/backend/06-async/cdc/) lesson showed why: a crash between the two writes leaves them different.
+
+**Nightly query on the primary.** A job runs a big `SELECT` against the production database every night and copies the result. It works, but it puts the same scan load back on the primary. Razorpay described this as its first design: a batch job that "queries our application database (MYSQL) on a batch interval", with delays in slicing data in real time.
+
+**Change data capture.** A reader follows the database's own log of changes and sends each committed change on. It costs the primary almost nothing, because the log is written anyway. Razorpay's later design reads the MySQL log with a tool called Maxwell, publishes the changes to Kafka (a system that keeps ordered logs of messages), and uses Spark (an engine that processes data in parallel on many machines) to write them to storage in small batches every few seconds. It said it was generating close to half a billion events a day.
+
+Watch the dashboard move off the primary.
+
+<DataAnalyticsFlow client:visible />
+
+Two more terms. **ETL** is Extract, Transform, Load: pull data out, clean and reshape it on a separate machine, then load the result. **ELT** swaps the last two: load the raw data first, then transform it inside the warehouse with SQL. ELT keeps the raw copy, so you can redo a transform when you find a mistake. Warehouses are fast enough that this often works well.
+
+## When to choose what
+
+| Choice | You gain | You pay | Choose when |
+|---|---|---|---|
+| Run analytics on the primary | Nothing new to build | Slows checkout, grows worse with data | A tiny table and a rare report |
+| Index for the query | One fast report | Slower writes, one index per question | A single known query |
+| Read replica | Protects the primary quickly | Same row layout, slow scans on big tables | A first step, or moderate data |
+| Column store (warehouse) | Fast scans and aggregates, smaller storage | A pipeline to run, data lags, weak at point lookups | Dashboards and reports on large data |
+| Lakehouse (Iceberg tables) | Cheap storage, atomic table commits, one format for many tools | Cleanup of old snapshots and small files | A large lake with many readers and writers |
+| Star schema | Few joins, one query pattern | Repeated descriptive data | The shape of tables inside a warehouse |
+
+## Interview lens
+
+<Callout type="tip">
+Name the two workloads first: "Checkout is OLTP, a few rows per request. The dashboard is OLAP, millions of rows and two columns." Then separate them: "I would copy changes from the primary with change data capture into a column store, and point dashboards there. The cost is that dashboards lag by one load cycle." Add "the fact table is orders, with dimension tables for city and product". Say what you keep on the primary: point lookups and writes.
+</Callout>
+
+<Callout type="mistake">
+Do not say "add an index" for a query that scans millions of rows. Do not say "add a replica" as if it changes the layout, because it only moves the load. Do not say "a column store is always faster": it is slow at single-row lookups and writes. And do not call Iceberg a database. It is a table format over files.
+</Callout>
+
+<Callout type="deep" title="Why the replica is still a good first move">
+A replica costs little, and it protects checkout today. For a small team with a table of a few gigabytes, it may be the right answer for years. The warehouse becomes worth its cost when scans take too long, when many analysts run queries at once, or when you need data from several systems in one place. Name the first step you would take and the signal that tells you to take the next one.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'analytics-storage-most-olap-request',
+      q: 'Which request is the clearest example of analytical (OLAP) work?',
+      options: [
+        'Show the five latest orders for the user who is logged in',
+        'Mark order 981 as shipped when the courier scans it',
+        'Look up one product page by its id for a shopper',
+        'Total revenue for every city across the last 12 months',
+      ],
+      answer: 3,
+      explain: 'The other three touch one user, one order or one product. The revenue question reads a huge number of rows, uses two columns, and returns a short summary. That is the OLAP shape.',
+    },
+    {
+      id: 'analytics-storage-forty-columns-two-read',
+      q: 'A table has 40 columns. A report needs 2 of them for every row. Why does a column store read less than a row store?',
+      options: [
+        'It keeps a second copy of the table in memory just for reports',
+        'It stores columns apart, so it opens only the two it needs',
+        'It builds an index on every column before each report runs',
+        'It reads each row as before but compresses the answer after',
+      ],
+      answer: 1,
+      explain: 'A row store packs whole rows into blocks, so reading two fields still reads the other 38. A column store keeps each column in its own strip. The report touches 2 strips and skips the rest.',
+    },
+    {
+      id: 'analytics-storage-order-status-page-lookup',
+      q: 'Your "track my order" page fetches one order by its id, thousands of times a second. Should it read from a column store?',
+      options: [
+        'No. One row is spread over every strip, so a row store fits better',
+        'Yes. Column stores are faster at everything because they compress data',
+        'Yes. A column store can answer one row by scanning only its own strip',
+        'No. A column store cannot be queried with SQL, so the page needs a cache',
+      ],
+      answer: 0,
+      explain: 'One order is spread across every strip in a column store, and each lookup visits them all. Row stores are built for this. Compression helps scans, not point lookups. Column stores do use SQL.',
+    },
+    {
+      id: 'analytics-storage-iceberg-no-half-write',
+      q: 'A writer is updating an Iceberg table while analysts query it. Why can the analysts never see a half-finished write?',
+      options: [
+        'The writer locks every data file until it has finished its update',
+        'The table is read only, and changes go to a separate private copy',
+        'An atomic metadata swap, so readers see the old or new state',
+        'Readers wait until the object store has copied every file over',
+      ],
+      answer: 2,
+      explain: 'The new data files are written first and are invisible. The commit replaces the metadata file in one atomic step, and readers follow whichever metadata file they opened. No lock on the data files is needed.',
+    },
+  ]}
+/>
+
+## Prove it
+
+No lesson text covers this case directly. Use what you learned.
+
+<Diagnose
+  client:visible
+  id="analytics-storage-dashboard-kills-primary"
+  title="The dashboard that slows checkout"
+  scenario="A daily-orders-by-city dashboard runs on the production Postgres primary. The orders table has hundreds of millions of rows and 30 columns. Checkout latency climbs whenever the dashboard refreshes."
+  steps={[
+    {
+      context: 'A teammate adds an index on the city column. The dashboard query stays just as slow.',
+      prompt: 'Why does the index not help?',
+      options: [
+        'The query wants millions of rows, so an index has little to skip',
+        'Indexes only work on the primary key, and city is not the key of the table',
+        'Postgres ignores any index that it did not build at table creation time',
+        'The index makes writes slower, so the dashboard waits for checkout to finish',
+      ],
+      answer: 0,
+      explain: 'An index helps when a query wants a few rows. A group-by over every order of the day wants a huge share of the table, so the index has little to skip. The other options are false: Postgres can index any column.',
+    },
+    {
+      context: 'Next the team sends the dashboard to a read replica. Checkout recovers. The dashboard still takes minutes as the table grows.',
+      prompt: 'Why is the dashboard still slow on the replica?',
+      options: [
+        'A replica only holds part of the table, so queries must fetch the rest',
+        'It stores rows like the primary, so a scan reads 30 columns to use 2',
+        'The replica lags behind the primary, and the lag makes every query slower',
+        'Replicas cannot run GROUP BY, so the work is repeated by the app',
+      ],
+      answer: 1,
+      explain: 'A replica is a copy with the same row layout. It protects checkout by moving the load, but each scan still reads 30 columns to use two. Replica lag affects freshness, not the cost of scanning.',
+    },
+    {
+      prompt: 'Which design fixes both the checkout slowdown and the slow dashboard?',
+      options: [
+        'Add a bigger primary so both workloads fit on one machine',
+        'Cache the dashboard result in the app for a whole day',
+        'Use change data capture to fill a column store for the dashboard',
+        'Run the dashboard only at night and block it during the day',
+      ],
+      answer: 2,
+      explain: 'Change data capture copies changes without scanning the primary. A column store reads only city and amount. The price is a small lag. A bigger primary only delays the problem. A day-long cache gives stale numbers.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the sources for the claims above.
+
+- [BigQuery: storage overview](https://docs.cloud.google.com/bigquery/docs/storage_overview) (row and column storage, compression)
+- [ClickHouse: what is a columnar database](https://clickhouse.com/resources/engineering/what-is-columnar-database) (the 50-column example, row versus column workloads)
+- [Zerodha: logging at Zerodha](https://zerodha.tech/blog/logging-at-zerodha/) (moving logs to ClickHouse)
+- [Apache Iceberg table specification](https://iceberg.apache.org/spec/) (metadata file, snapshots, atomic swap)

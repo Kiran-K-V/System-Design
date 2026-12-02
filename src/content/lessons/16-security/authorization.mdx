@@ -1,0 +1,306 @@
+---
+summary: 'Logging in proves who you are, not what you may touch. Learn to check access on every object, to choose between roles, attributes and relationships, and to keep permission caches from letting a removed user back in.'
+requires: ['03-api-design/auth', '04-data/consistency-models']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import SecAuthzModels from '../../../components/anim/lessons/SecAuthzModels.tsx';
+import SecAuthzRace from '../../../components/anim/lessons/SecAuthzRace.tsx';
+
+## The problem
+
+Meera orders biryani on a Swiggy-style food app. After checkout, the app shows her order page. The address bar reads `https://app.example.com/orders/1041`.
+
+Out of curiosity, she changes the last number to `1042` and presses Enter. The page loads. It shows another customer's name, phone number, home address and what he ordered.
+
+Nobody hacked the app. Meera typed a number.
+
+Her session was valid, so the server knew who she was. The server never asked a second question: *is order 1042 hers?*
+
+Two questions hide in every request. People mix them up.
+
+- **Authentication** asks: who are you? The [Auth Basics](/learn/backend/03-api-design/auth/) lesson covered it: passwords, sessions, tokens.
+- **Authorization** asks: what may you do with this thing? That is the topic of this lesson.
+
+An office has a front desk and many locked rooms. The desk checks your ID once. That is authentication. Each room still decides, door by door, whether you may enter. That is authorization.
+
+The bug in Meera's story has a name. An **object** is one record that your system stores, such as one order, one invoice or one file. **Broken object level authorization**, short form **BOLA**, means the server hands over an object without checking that this user may have it. OWASP is a non-profit group that publishes security guides. It lists BOLA first in its 2023 list of top API risks.
+
+This lesson teaches how to prevent BOLA, and how to decide *who may do what* once the rules get richer than "your own orders only".
+
+## Fixes that do not work
+
+**"Only check at login."** Login proves who Meera is. It says nothing about order 1042. A check that runs once cannot know about records that she asks for later.
+
+**"Check at the API gateway."** The [API Gateway](/learn/backend/08-technologies/api-gateway/) is the front door that every outside request passes first. It can check that the token (the small proof of login that the client sends with each request) is valid and that the user may call `GET /orders/{id}` at all. It does not know who owns order 1042. Only the service that holds the data knows that.
+
+**"Hide the button."** The app only shows Meera a link to her own orders. But the API still answers any request. An attacker does not use your app. He sends requests by hand or by script.
+
+**"Use random IDs."** An ID like `7f3a9c...` is much harder to guess than `1042`. OWASP advises random IDs. They help, but they are not the fix. IDs leak. They appear in emails, in shared links, in logs, and in the output of other endpoints. In one OWASP example, the attacker first collects every shop name from one endpoint, then tries each name in the URL of another. A secret ID is not a lock. It is a door that nobody has noticed yet.
+
+## The fix: check every object
+
+Every function that takes an ID from the request must also answer one question before it returns data: *may this user do this action on this object?*
+
+The simplest version is a rule inside the query.
+
+```sql
+-- Wrong: trusts the ID in the URL
+SELECT * FROM orders WHERE id = 1042;
+
+-- Right: the order must also belong to the logged-in user
+SELECT * FROM orders WHERE id = 1042 AND customer_id = :user_id_from_session;
+```
+
+The user id comes from the verified session, never from the request body or the URL. Meera cannot change it.
+
+Three habits keep this fix in place.
+
+1. **One door for the rule.** Put the check in one shared function, for example `can(user, action, object)`. Call it from every handler. Rules scattered over 40 handlers drift apart. One handler is always missed.
+2. **Write the attack as a test.** Log in as user A. Ask for user B's object. Expect a refusal. OWASP says to treat a failing test of this kind as a reason to stop the deploy.
+3. **Answer "not found", not "forbidden".** This is a common choice for objects the user may not see. A "forbidden" answer tells an attacker that the object exists.
+
+A plain owner check works while the rule is "you may see your own orders". Real rules grow. Who may read order 1042?
+
+- Meera, who placed it.
+- The restaurant that cooks it.
+- The rider who carries it, until delivery.
+- A support agent, while a ticket is open.
+- Nobody else.
+
+Now you need a *model*: a method for storing rules and deciding.
+
+## Three ways to decide
+
+To compare models, switch to a simpler setting. A bank keeps internal documents. Asha works at the Pune branch. She wants to read document 1042, a quarterly branch report that sits in a folder called Q3.
+
+### Role-based access control (RBAC)
+
+A **role** is a named bundle of permissions for a job. Picture a staff badge. A "cashier" badge opens the till. An "auditor" badge opens the records room. You do not give permissions to each person. You give each person a badge, and the badge carries the permissions.
+
+This is **role-based access control**, or **RBAC**. Asha has the role *accountant*. The role may read a list of documents. Document 1042 is on the list, so she may read it.
+
+Why it exists: roles match how companies already think. "Add Ravi to the support team" is one step. An auditor can read the role list and understand it.
+
+Where it hurts. A role says *what kind* of person you are. It cannot say *which* documents. The Pune accountant and the Delhi accountant have the same role. If each branch may read only its own reports, you need a role per branch: "accountant-pune", "accountant-delhi", and so on. The number of roles grows fast. Also, if a role's list names documents one by one, every new document needs a policy edit. AWS (Amazon's cloud) says the same about its own role-based policies: when new resources appear, you must update the policies.
+
+### Attribute-based access control (ABAC)
+
+An **attribute** is a fact about the user, the object, or the situation. Examples: the user's branch, the document's branch, the time of day, the device in use. **Attribute-based access control**, or **ABAC**, writes rules that compare attributes. The rule here: *the user's branch equals the document's branch, and the time is within work hours.*
+
+Picture a club bouncer. He does not carry a list of names. He carries a rule card: "members of this area, before 10 pm".
+
+Asha's branch is Pune. The document's branch is Pune. It is 11 am. The rule passes.
+
+Why it exists: new objects need no policy edit. A new Pune document just gets the attribute `branch: Pune`. AWS puts it this way: ABAC permissions "scale with innovation". AWS calls its attributes tags.
+
+Where it hurts. The rule is only as good as the attributes. A document tagged with the wrong branch is open to the wrong people. And when a rule says no, it is harder to answer *why*: you must replay the rule with the facts at that moment.
+
+### Relationship-based access control (ReBAC)
+
+Some sharing rules do not fit roles or attributes. In a shared drive, a person shares a folder with a team. Everything inside the folder becomes visible to the team. Then someone moves a file. Access follows.
+
+**Relationship-based access control**, or **ReBAC**, stores *relationships* between things and finds permissions by following them. Picture a family tree. You may enter the house because you belong to the family that owns it. Nobody wrote your name on the door.
+
+Each relationship is stored as one small fact: *this object, this relation, this user or group*. For example:
+
+- `folder:Q3 # editor @ group:Finance` means the Finance group are editors of folder Q3.
+- `group:Finance # member @ Asha` means Asha is a member of Finance.
+- `doc:1042 # parent @ folder:Q3` means document 1042 sits in folder Q3.
+
+Two small rules turn these facts into permissions. Editors are also viewers. And anyone who may view a folder may view the documents in it. To check Asha, the system searches for a path: Asha, Finance, folder Q3, document 1042. A path means yes.
+
+Google built its internal permission service this way. It is called **Zanzibar**. Its paper says it serves Calendar, Cloud, Drive, Maps, Photos and YouTube, among others.
+
+Why it exists: sharing and nesting. Add a file to a folder and it inherits access with one new fact. Remove a person from a group and they lose everything that came through that group.
+
+Where it hurts. A check is a graph search. A group can sit inside a group inside another group. The paper says that such nesting can make a check fan out across many machines. You need good caching, and caching brings a problem of its own. We meet it in a moment.
+
+### The three lanes, side by side
+
+Watch Asha's request go through all three. At the end, a new document appears. See which model has to change.
+
+<SecAuthzModels client:visible />
+
+Real systems mix the models. A bank might use roles for job types, attributes for branch and time, and relationships for shared folders. The models are tools. You may pick one per kind of rule.
+
+## Rules outside the code
+
+Suppose the rules live in `if` statements inside 30 services. "Work hours" changes from 9 to 6 pm, and now you edit and ship 30 services. An auditor asks "who may read loan files?", and the only answer is a code search.
+
+A **policy engine** pulls the rules out. It is a separate component that answers one question: *may this user do this action on this object?* Your service sends it the facts: the user, the action, the object, and anything else relevant. It sends back allow or deny. The rules sit in one place, written in a small rule language. You can version them, test them and review them like code.
+
+Two roles must stay separate. The **decision** is the engine's job. The **enforcement** is the service's job: it blocks the request when the answer is deny. The Open Policy Agent project (OPA) states this split directly: OPA "decouples policy decision-making from policy enforcement". Cedar, another policy engine, has the same shape: its policies are "completely separate" from your application's code. Cedar also checks your policies against a schema when you write or change them. A rule that names a field that does not exist is caught before it ships.
+
+A policy in plain words reads like this. This is pseudo-code, not a real policy language.
+
+```text
+allow read on Document
+  when user.branch == document.branch
+   and time is between 09:00 and 18:00
+
+allow read on Document
+  when user is a member of a group that edits the document's folder
+```
+
+Cost: one more system to run, keep fast and keep available. If the engine is down, every request waits. And the engine only knows the facts you give it. Stale facts give stale decisions. That leads to the last problem.
+
+Do not confuse the two named tools. A Zanzibar-style system *stores* relationships and answers "is there a path?". A policy engine *evaluates* rules over facts you pass in. They solve different parts of the problem, and some systems use both.
+
+## Caching checks and the new-enemy problem
+
+Every request needs a permission check. A page with 50 documents needs 50 checks. Asking one central store 50 times per page is slow, and if that store fails, everything fails. So services keep a **cache**: a nearby copy of recent answers or permission data. (A **replica**, an up-to-date copy of a database kept on another machine, plays the same role.)
+
+A copy can fall behind its source. The copy is then **stale**. The [Consistency Models](/learn/backend/04-data/consistency-models/) lesson covered the same idea for data. Most of the time stale permissions are harmless. One sequence makes them dangerous.
+
+1. Alice removes Bob from a folder.
+2. Alice, or a colleague, adds a new document to that folder.
+3. Bob opens the new document. The service asks a cache that has not yet seen step 1. The cache says Bob is still an editor.
+
+Bob has just been removed. He is now someone you do not want to see new content, and he sees it. The Zanzibar paper calls this the **new enemy problem**. It has two forms. In one, the system forgets the order of two permission changes. In the other, it checks *new* content against an *old* permission list. The story above is the second form.
+
+Some fixes seem obvious.
+
+- **Never cache.** Always ask the source of truth. This is correct, but slow. A global store must contact other regions, and its availability drops. Zanzibar's authors rejected it for that reason.
+- **Short expiry.** Let the cache entry live 5 seconds. This shrinks the window. It does not close it.
+- **Consistency token.** The paper's answer. Zanzibar calls it a *zookie*. It works like this.
+
+Picture a building that issues a dated pass for each new room. The guard may check a pass against a list of banned visitors. But the list must be printed on or after the date on the pass. Passes for old rooms carry old dates, so an old list is good enough for them.
+
+1. When content is saved, the permission system returns an **opaque token**: a small value that the client does not read, only passes along. It encodes "now".
+2. The client stores the token with the content.
+3. Every later permission check for that content sends the token.
+4. The cache may answer only if its copy is at least as fresh as the token. If it is older, it must get fresher data from the store.
+
+The key gain: only content written *after* a permission change pays for a fresh check. Everything older uses the cache. The reader gets the same promise as the *read-your-writes* guarantee from the Consistency Models lesson: "what I just changed, I must see". Here the change is a permission change.
+
+<SecAuthzRace client:visible />
+
+Another approach is a **freshness bound**: the cache may answer only if its copy is no more than N seconds old. It is simpler and does not need a token. It also does not guarantee that a particular removal is visible. Pick it when a short, known delay is acceptable.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose when |
+|---|---|---|---|
+| Owner check in the query | One line stops BOLA | Handles only "your own" | Single-owner data such as personal orders |
+| RBAC | Easy to explain, audit and assign | Role explosion; list edits for new objects | Job-based rules with few variants |
+| ABAC | New objects covered by rules; fine detail | Needs correct attributes; hard to answer "why" | Rules depend on context: branch, time, device |
+| ReBAC | Sharing and nesting with one fact per link | Graph search; caches needed | Folders, teams, user-driven sharing |
+| Policy engine | One place for rules; testable | One more system to run and keep fast | Many services share the same rules |
+| Cache with expiry | Fast, and the store can fail | Stale window after a removal | Low-risk data |
+| Consistency token | New content always sees recent removals | Clients must store and pass tokens | Sharing systems where a removed user must not see new content |
+
+## Interview lens
+
+<Callout type="tip">
+Say where each check lives. "The gateway checks the token. Each service checks the object, because only the owner of the data knows who may see it. The check is one shared function, with a test that tries another user's ID." Then name the model for the rule: roles for job types, attributes for context, relationships for sharing. Finish with the cache: "removal followed by new content is the risky case, so content carries a freshness token."
+</Callout>
+
+<Callout type="mistake">
+"The user is logged in, so the request is safe." It is not. Login proves identity. It does not prove right of access. A second wrong answer: "we use random IDs, so we are covered". Random IDs slow guessing. They do not stop a user who has the ID from reading the object.
+</Callout>
+
+<Callout type="deep" title="Why a removed user is worse than a new one">
+A new user who cannot yet see a file is a nuisance. A removed user who can still see *new* files is a breach, and nobody gets an alert. The system did what it was told, using old information. That is why Zanzibar spends effort on ordering: the order of "remove Bob" and "add file" must be the same order that every check sees.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'Meera is logged in. She changes /orders/1041 to /orders/1042 and sees a stranger’s order. What was missing?',
+      options: [
+        'A longer session timeout, so the login stays valid for the whole visit',
+        'A check, on the server, that order 1042 belongs to this user',
+        'A stronger password rule, so her login cannot be guessed by others',
+        'A hidden link in the app, so users never see other order numbers',
+      ],
+      answer: 1,
+      explain: 'The login worked. The missing step was an object check: is this record allowed for this user? Timeouts and passwords protect identity, not individual records. A hidden link only hides the number. Anyone can still type it.',
+    },
+    {
+      q: 'A bank wants clerks to read only documents of their own branch, and only during work hours. Which model compares facts about the user, the document and the time?',
+      options: [
+        'Roles, with one role for every clerk in the bank',
+        'Relationships, with one link from each clerk to each document',
+        'Attributes, with a rule that matches branch and time',
+        'A cache, with a short expiry on every permission answer',
+      ],
+      answer: 2,
+      explain: 'ABAC compares attributes: user branch, document branch and time. Plain roles would need one role per branch. Relationship links would need an entry for every clerk and document. A cache speeds up answers but decides nothing.',
+    },
+    {
+      q: 'Alice removes Bob from a folder, then adds a new file. For a few seconds Bob can open the new file. What is the most likely cause?',
+      options: [
+        'The permission cache has not yet seen the removal',
+        'The new file was saved without any permission rules at all',
+        'Bob’s login token has not expired yet, so all of his access stays',
+        'The folder owner may not remove users who already have access',
+      ],
+      answer: 0,
+      explain: 'This is the new enemy problem. The check used a stale copy of the permissions. Bob’s login is not the cause: the login only proves who he is. The new file inherited the folder’s rules, which still listed Bob in the stale copy.',
+    },
+    {
+      q: 'A system stores a consistency token with each new document. Why does that keep most permission checks fast?',
+      options: [
+        'The token lets every check skip the permission store for good, so lookups cost nothing',
+        'The token is kept for new documents only and does not have to expire at all',
+        'Only newer content needs fresh data, so old content keeps using the cache',
+        'The token replaces the cache, so no copy of permissions is kept anywhere at all',
+      ],
+      answer: 2,
+      explain: 'A check with a token needs data at least as fresh as the token. Documents that existed long before the removal carry old tokens, and any cache copy satisfies those. Only newer content forces a fresh read. The cache stays in use. The token does not replace it.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="authorization-ex-employee"
+  title="The ex-employee who still reads"
+  scenario="A company removes a departing employee from the Finance group. Thirty seconds later a new contract is uploaded to the Finance folder. The ex-employee opens it."
+  facts={[
+    '10:00:00  admin removes the user from group Finance (permission store)',
+    '10:00:12  contract-77 saved in folder Finance',
+    '10:00:20  user opens contract-77: 200 OK',
+    'permission cache entry lifetime (TTL, time to live): 30 s',
+    'the login token of the user is valid until 10:15',
+  ]}
+  steps={[
+    {
+      prompt: 'Why did the read succeed?',
+      options: [
+        'The cache still held the user as a Finance member when the check ran',
+        'The login token was valid until 10:15, so every call kept working',
+        'The new contract had no folder, so no permission rule applied to it',
+        'The permission store had not saved the removal at 10:00:00 at all',
+      ],
+      answer: 0,
+      explain: 'The cache entry is up to 30 seconds old. It was written before 10:00:00 and still says "member". The token only proves identity. The removal was saved. The cache did not see it.',
+    },
+    {
+      prompt: 'Which fix closes the gap for new content without sending every check to the store?',
+      options: [
+        'Shorten the login token to 1 minute, so it expires almost at once',
+        'Turn off the cache for the Finance folder and read the store every time',
+        'Save a freshness token with each new file, and refuse cache copies older than it',
+        'Ask the user to sign out before an administrator removes any group',
+      ],
+      answer: 2,
+      explain: 'The token ties each new file to the permission state at the time it was saved. A stale cache is refused for that file only. Turning off the cache works, but slows every check. A shorter login token does not touch the permission cache. Asking users to sign out is not a control.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the sources behind the facts above.
+
+- [OWASP API Security Top 10 (2023): Broken Object Level Authorization](https://api-security.owasp.org/editions/2023/en/0xa1-broken-object-level-authorization/) (the attack, an example, and the prevention advice)
+- [Zanzibar: Google’s Consistent, Global Authorization System](https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/) (relation tuples, the new enemy problem, and the zookie; also on the [conference page](https://www.usenix.org/conference/atc19/presentation/pang))
+- [AWS: Define permissions based on attributes with ABAC](https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction_attribute-based-access-control.html) (ABAC compared with RBAC)
+- [Open Policy Agent documentation](https://www.openpolicyagent.org/docs/latest/) and [Cedar documentation](https://docs.cedarpolicy.com/) (two policy engines)

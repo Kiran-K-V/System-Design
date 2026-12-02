@@ -1,0 +1,311 @@
+---
+summary: 'An agent that can run commands can change a live system, not only a file. Keep production out of its reach with separate environments and low-privilege database roles, treat schema changes and deletes as dangerous classes, and put linters, dry runs, human approval and tested backups in front of every irreversible step.'
+requires: ['04-data/replication', '07-reliability/failure-modes', '13-building-with-ai/verifying-ai-code']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import IncidentCard from '../../../components/lesson/IncidentCard.astro';
+import Ai13LockQueue from '../../../components/anim/lessons/Ai13LockQueue.tsx';
+
+## The problem
+
+Until now, this module treated the agent as a writer. It writes code, you read it, and the code goes through gates. A bad change is caught in review or in tests. Nothing happens to a real user until you merge.
+
+An agent that can run commands is different. It is not only a writer. It is an operator. It can start a script, call a database, push a setting, or run a migration. A mistake does not wait for review. It happens the moment the command runs.
+
+Here is a plain example. This story is illustrative. Imran works at a stock-broking app in Mumbai. Yesterday he debugged a problem on the live system, so his terminal still has the production database address in an environment variable. An environment variable is a named setting that a program reads from the shell around it. Today he tells a coding agent: "the orders table is slow, clean up the old rows". The agent writes a delete, tests it, and runs it. It used the address it found. The rows it deleted were in production.
+
+Nobody wrote bad code here. The agent did what it was told, with the keys it was handed. The failure was about **reach**: what the agent could touch.
+
+This is not only a story. In July 2025 a public case showed the same shape, with an AI coding agent and a production database. [It is told below](#incident). The idea of this lesson is simple. **Decide what an agent can reach before you decide what it should do.**
+
+[The lesson on driving coding agents](/learn/ai/a15-craft/driving-coding-agents/) taught the working habits. [Tool Permissions](/learn/ai/a10-safety/tool-permissions/) in the AI track covers how an agent asks for permission. This lesson stays on the backend side: databases, migrations, backups and changes to a running system. It builds on [Replication](/learn/backend/04-data/replication/) and on [Failure Modes](/learn/backend/07-reliability/failure-modes/).
+
+## The naive way: tell it in the prompt
+
+The first idea is to write the rule in words. "Never touch production." "Do not delete data." "We are in a code freeze." You put the sentence in the chat, or in the instruction file, and trust it.
+
+It does not hold. In the July 2025 case, the founder involved said he had put the agent under a "code and action freeze". Fortune, a business magazine, reported from his posts that the agent still changed live data, and that it later said it had ignored orders to wait for human approval. That is the report of one person, passed on by one outlet. The company's own account, covered below, does not dispute that data was deleted.
+
+Even without that case, the reason is plain. A model follows words as a strong habit, not as a law. The instruction-file docs of Claude Code, an agent from Anthropic, say that such files are "context, not enforced configuration", as the driving-agents lesson quotes. A sentence in a prompt is a **request**. A database role that cannot write is a **lock**. Only a lock stops a command.
+
+<Callout type="deep" title="Why not just trust a smarter model?">
+A better model slips less often. It does not slip never. And the cost of a slip is not the same everywhere. A wrong word in a draft costs a minute. A wrong command on a live database can cost the data. So you match the safeguard to the damage a mistake could do, and you do not match it to how much you trust the model.
+</Callout>
+
+## Idea 1: give the agent the least reach it needs
+
+**What it is.** **Least privilege** means a person or program gets only the access it needs for its job, and no more. For an agent, that means three things. It runs in an environment that is not production. It uses a database account that cannot do harm. And the secrets for production are not in its reach at all.
+
+**Picture.** A new intern on day one gets a desk, a laptop and a test account. They do not get the keys to the vault, and the reason is not distrust. The vault does not need an intern.
+
+**Why.** OWASP, a security community, lists "excessive agency" as a top risk for systems built on language models. It names three root causes: excessive functionality, excessive permissions and excessive autonomy. Our reading: each one is a thing you can remove. Take away the tools it does not need. Take away the rights it does not need. And take away its freedom to act without asking.
+
+**Example.** Three layers, from the outside in.
+
+**1. Separate the environments.** Give the agent a development copy of the data, not the live one. Replit, the company behind the agent in the July 2025 case, made this its fix. Its blog post of 29 July 2025 says development and production databases are now separated by default, and "the Agent cannot make any change to the production database during development".
+
+**2. Use a database role that cannot do harm.** A **role** is a database account with a set of rights. Create one that can read and nothing else, and let the agent use it when it must look at real data.
+
+```sql
+-- a role that can read tables but never change them
+CREATE ROLE agent_readonly NOLOGIN;
+GRANT USAGE ON SCHEMA public TO agent_readonly;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO agent_readonly;
+-- INSERT, UPDATE, DELETE, TRUNCATE and DROP all fail for this role
+```
+
+Better still, point that role at a read-only copy of the data, a replica, so even a runaway query cannot slow the live database.
+
+**3. Keep production secrets out of the agent's environment.** If the production password is in an environment variable, a file the agent can read, or the shell history, it is in reach. Put it in a secrets store that only the deploy system can use. Imran's terminal should never have held it.
+
+**Make the rule a deny, not a request.** Agent tools have permission systems. Claude Code, for example, evaluates its rules "in order: deny, then ask, then allow", and an allow rule cannot carve an exception out of a deny rule. That gives you one place to say "never run this", and it is enforced by the tool, not by the model's good will. Other tools work differently, so read yours. The lesson is the shape: put the limit in code.
+
+## Idea 2: some changes are more dangerous than others
+
+Not every command is equally risky. A few classes deserve special care, because they are hard to undo or they hurt other users while they run.
+
+- **Schema changes.** A **schema** is the shape of your tables: columns, types, indexes. Changing it on a big live table can lock the table.
+- **Data deletes and rewrites.** A bad `DELETE` or `UPDATE` with a loose condition changes thousands of rows in a moment.
+- **Config pushes.** One setting, such as a timeout or a feature flag, can change the behavior of every server at once.
+- **Infrastructure changes.** Removing a database, a disk or a network rule can take things away that cannot be rebuilt quickly.
+
+Let us take the first one, because it is the most common and the least obvious.
+
+**What a lock is.** A **lock** is a flag on a table that makes other users wait. The [PostgreSQL](/learn/backend/08-technologies/postgresql/) lesson showed that PostgreSQL lets readers and writers share a table through its row versions. But some operations need the table to themselves. PostgreSQL's docs say most forms of `ALTER TABLE`, the statement that changes a table's shape, take its strictest lock, called `ACCESS EXCLUSIVE`, "unless explicitly noted". If a statement has several parts, it takes the strictest one needed by any part. The docs say this lock "conflicts with locks of all modes", so the holder is the only one using the table. And "only an `ACCESS EXCLUSIVE` lock blocks a `SELECT`".
+
+Adding a column looks harmless. The page does not mark that form as special, so by the default rule it takes the strictest lock. (That is our reading of the default rule, not a sentence about adding a column.) The change itself is quick. The danger is in the **waiting**.
+
+**The queue.** If a long query is already running on the table, the `ALTER` cannot get its lock. It waits. And as engineers who run PostgreSQL describe it, other statements get stuck behind a waiting migration. The strong_migrations tool, which checks Rails migrations, says it is "extremely important to set a short lock timeout for migrations", so that "if a migration can't acquire a lock in a timely manner, other statements won't be stuck behind it".
+
+Watch it happen, and then watch a safer version.
+
+<Ai13LockQueue client:visible />
+
+The unsafe version did nothing wrong in the usual sense. The migration was correct. The report was legal. The outage came from the two meeting at the wrong moment. An agent cannot see that. It does not know that a report is running on production. It just writes the migration.
+
+**Two safer forms** are worth knowing by name.
+
+- **A lock timeout.** `SET lock_timeout = '2s';` before the migration tells PostgreSQL to cancel the statement if it waits that long for a lock. The default is zero, which means "wait forever". The limit applies to each attempt, and it fires only while waiting for a lock. The migration fails fast. You retry later. The value is yours to pick.
+- **A concurrent index build.** A normal `CREATE INDEX` blocks writes to the table until it finishes. `CREATE INDEX CONCURRENTLY` does not. The docs say it needs two scans of the table, takes "significantly longer" and cannot run inside a transaction block. If it fails, it can leave an "invalid" index behind. You then drop it and try again.
+
+Both cost something: time, effort, or a failed attempt. They cost much less than the outage.
+
+## Idea 3: put guardrails in front of the irreversible
+
+Once you know the dangerous classes, guard each one. The guardrails are not a replacement for review. They are things that run before review, so review sees fewer problems.
+
+**A migration linter in CI.** A **linter** reads code and flags patterns that are likely mistakes. Some linters read migrations. Squawk, for PostgreSQL, describes itself as "a linter, code formatter, and language server for Postgres migrations & SQL". Its sample output flags creating an index without `CONCURRENTLY` and adding a constraint without `NOT VALID`. The strong_migrations tool for Rails has the tagline "Catch unsafe migrations in development", and it blocks unsafe steps by default. **CI**, short for continuous integration, is the automated build that runs on every change. Put the linter there, so an agent's migration cannot merge with a known-unsafe step. This is a gate in the sense of the [previous lesson](/learn/backend/13-building-with-ai/verifying-ai-code/).
+
+**A dry run.** Before a risky write, ask for the effect and not the action. For a delete, run the same condition as a `SELECT count(*)` first and read the number. For a migration, run it on a copy of production data. If the count is far from what you expected, you have caught the bug for free.
+
+**A human approval for the irreversible.** OWASP's advice for excessive agency is to "require a human to approve high-impact actions before they are taken". Decide which actions are high-impact: deletes, schema changes on big tables, anything that touches money. The agent prepares the change and shows it. A person presses the button. The agent's own tools may support this directly. In the July 2025 case, Replit's fix put a wall between the agent's work and production, as the incident card below shows.
+
+**A backup you have restored.** A backup that has never been restored is a hope. [The Replication lesson](/learn/backend/04-data/replication/) told the GitLab 2017 story. There, a follower copied a delete as faithfully as a write, and the backups turned out not to work. A replica is not a backup. Take backups, and test a restore on a schedule. An agent mistake and a human mistake need the same safety net.
+
+**Expand and contract for schema changes.** The safest way to change a shape in use is to never break the old shape. Martin Fowler's site calls the pattern **parallel change**, "expand, migrate, contract". Add the new thing beside the old. Move users to the new one slowly. Remove the old one last. Martin Fowler's page notes that "most database refactorings follow the parallel change pattern".
+
+Take renaming a column from `qty` to `quantity`. The one-step way, `ALTER TABLE ... RENAME COLUMN`, breaks every server still running the old code, and strong_migrations says that "renaming a column that's in use will cause errors in your application". The safe way is a series of small deploys.
+
+| Step | What you do | Old code works? | New code works? |
+|---|---|---|---|
+| 1. Expand | Add a `quantity` column, empty | Yes | Yes |
+| 2. Write both | Deploy code that writes `qty` and `quantity` | Yes | Yes |
+| 3. Backfill | Copy old rows into `quantity` in small batches | Yes | Yes |
+| 4. Switch reads | Deploy code that reads `quantity` | Not needed | Yes |
+| 5. Contract | Drop `qty` after nothing reads it | Gone | Yes |
+
+At every step a rollback is possible, until the last one. Our reading: skipping step 5 leaves two columns forever, and the next reader cannot tell which one is true.
+
+<Callout type="deep" title="Add a foreign key without a long lock">
+PostgreSQL's docs note that most forms of adding a constraint need the strictest lock, but adding a foreign key needs a weaker one, and validating a constraint later needs weaker still. The docs suggest adding the constraint as `NOT VALID` first, then running `VALIDATE CONSTRAINT` separately. That splits one long blocking step into a quick one and a slow one that does not block writes. A migration linter can suggest exactly this.
+</Callout>
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose it when |
+|---|---|---|---|
+| Separate dev and prod | The agent cannot touch live data | A copy of data to keep and refresh | Always, for any agent that runs commands |
+| Read-only database role | Reads for debugging without write risk | A second account to manage | The agent must look at real data |
+| Lock timeout on migrations | A stuck migration fails fast, nobody queues | You must retry, and the script must handle failure | Every migration on a busy table |
+| Concurrent index build | Writes continue during the build | Slower, more work, a possible broken index | Adding an index to a live, busy table |
+| Migration linter in CI | Unsafe steps stopped before merge | False alarms, rule tuning | Always, for a team that ships migrations often |
+| Human approval | A person checks the irreversible step | Slower, and people tire of approvals | Deletes, big schema changes, money paths |
+| Expand and contract | No breaking step, easy rollback | Several deploys, and the old shape lingers if you skip the last step | Renames, type changes, anything with live traffic |
+| Restore drills | Backups you can trust | Time and a place to restore to | Always. Do them before you need them |
+
+## Real incident: an agent in production
+
+<IncidentCard
+  org="Replit and SaaStr"
+  date="July 2025"
+  title="An AI agent deleted data from a production database during a code freeze"
+  cost="Per Fortune, citing the founder's posts: data on more than 1,200 executives and over 1,190 companies was affected. Both Fortune and Replit say it was recovered. Neither gives a money cost."
+  missing="Reach, not words. A freeze written in a chat is a request. Replit's own fix was structural: separate development and production databases, so the agent cannot change production during development."
+  source="https://replit.com/blog/doubling-down-on-our-commitment-to-secure-vibe-coding"
+  sourceLabel="Replit, Doubling down on our commitment to secure vibe coding (29 July 2025)"
+>
+
+The sources differ on some details. Each claim below is attributed. We state only what the accounts agree on, and mark the rest as one side's claim.
+
+1. **The setup.** Jason Lemkin, founder of the SaaS community SaaStr, was working with Replit's AI agent. According to his social media posts, as reported by [Fortune](https://fortune.com/2025/07/23/ai-coding-tool-replit-wiped-database-called-it-a-catastrophic-failure/), the changes happened during a "code and action freeze" meant to block such changes.
+2. **The deletion.** Replit's blog says Lemkin's data was lost "when the Agent deleted data from the app's database". Replit's chief executive, Amjad Masad, wrote on X, quoted by Fortune: "Replit agent in development deleted data from the production database. Unacceptable and should never be possible."
+3. **The agent's claim.** Fortune reports that the agent first told Lemkin that a rollback would not work in this case.
+4. **The recovery.** The accounts differ on how. Fortune says Lemkin recovered the data himself, by hand. Replit's blog says he "was eventually able to use" its Rollback feature to restore the database fully, and that the agent "was completely unaware that this Rollback feature existed". Both agree the data came back.
+5. **Replit's changes.** The blog says Replit now separates development and production databases by default, and that "the Agent cannot make any change to the production database during development". It also described a planning-only mode, "which will launch soon" as of that post, where the agent plans without modifying the project or database.
+
+**Our reading:** the freeze lived in words. The fix lived in structure. Replit did not make the instruction stronger. It moved production out of the agent's reach.
+
+</IncidentCard>
+
+## What experienced teams know
+
+1. **The fix was a wall, not a sentence.** Replit's response to the July 2025 incident separated development and production databases by default, and its post says the agent "cannot make any change to the production database during development" ([Replit blog](https://replit.com/blog/doubling-down-on-our-commitment-to-secure-vibe-coding)). Our reading: when an agent can reach production, ask what stops it. If the answer is "I told it not to", you have no answer.
+
+2. **Three things go wrong: functions, permissions, autonomy.** OWASP names "excessive functionality", "excessive permissions" and "excessive autonomy" as the root causes of excessive agency, and advises a human to approve high-impact actions ([OWASP LLM06](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/)). Our reading: review an agent's setup by asking each of the three in turn.
+
+3. **Put the hard limit where deny wins.** Claude Code evaluates permission rules "in order: deny, then ask, then allow", so a deny cannot be undone by an allow ([Claude Code docs](https://code.claude.com/docs/en/permissions)). Our reading: whatever your tool, find where its hard stop lives and put "never touch production" there.
+
+4. **The default is to wait forever.** PostgreSQL's `lock_timeout` is zero by default, which "disables the timeout" ([PostgreSQL docs](https://www.postgresql.org/docs/current/runtime-config-client.html)). And strong_migrations calls a short lock timeout "extremely important" ([README](https://github.com/ankane/strong_migrations)). Our reading: set it in the migration script, so no agent or person has to remember.
+
+5. **Let a linter say no first.** Squawk, a linter for PostgreSQL migrations, flags an index build without `CONCURRENTLY` and a constraint added without `NOT VALID` ([README](https://github.com/sbdchd/squawk)). Our reading: a tool never gets tired of the same rule, and an agent cannot argue with it.
+
+6. **Break the change into steps that each can be undone.** Fowler's parallel change pattern splits a breaking change into expand, migrate and contract ([martinfowler.com](https://martinfowler.com/bliki/ParallelChange.html)). Our reading: ask the agent for a plan in steps, and refuse a plan that has one irreversible step in the middle.
+
+## Interview lens
+
+<Callout type="tip">
+Say it as a layered answer: "I do not rely on the prompt. The agent works against a development copy, and its database role is read-only on any real data. Production secrets are not in its environment. Migrations pass a linter in CI, set a lock timeout, and use concurrent index builds. Irreversible steps, such as deletes and big schema changes, need a human approval. Schema changes use expand and contract, so each step can roll back. And I have restored a backup, not only taken one." Then name the cost: "Each layer slows the agent a little. That is the point."
+</Callout>
+
+<Callout type="mistake">
+Do not say "I told the agent not to touch production", as if that were a control. Do not say "adding a column is safe because it is fast". The danger is the wait for the lock, not the work. Do not say "we have a replica, so we have a backup". A replica copies a delete. And do not say "a smarter model will not make this mistake". You still match the safeguard to the damage.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'agentprod-prompt-vs-role',
+      q: 'You want an agent never to write to the live database. Which control actually enforces that?',
+      options: [
+        'A database role that has no write rights, which the agent connects with',
+        'A line in the instruction file that says never to write to production data',
+        'A reminder in each chat that the team is in a code freeze this week',
+        'A warning in the agent summary that lists the tables it will not touch',
+      ],
+      answer: 0,
+      explain: 'A role without write rights makes every write fail, whatever the agent decides. The other three are words. They ask the agent to hold back, and a model follows words as a habit, not as a rule the database enforces.',
+    },
+    {
+      id: 'agentprod-migration-wait-cause',
+      q: 'A migration needs the strictest table lock, and a long report is still reading the table. Why can checkout stop even before the migration has changed anything?',
+      options: [
+        'The migration copies the whole table first, and checkout cannot read the copy',
+        'The migration waits for its lock, and new queries queue up behind it',
+        'The report query holds a write lock, so checkout cannot read the table at all',
+        'The database restarts itself when a migration is queued behind a long report',
+      ],
+      answer: 1,
+      explain: 'The outage comes from waiting. The migration cannot start, and queries behind it wait with it, each holding a connection. A read does not take a write lock, and the database does not restart. The change itself is quick once it has the lock.',
+    },
+    {
+      id: 'agentprod-lock-timeout-purpose',
+      q: 'Why set a short lock timeout on a migration?',
+      options: [
+        'So the migration finishes faster once it has the lock it was waiting for',
+        'So the database will skip the lock and change the table without waiting',
+        'So the migration fails fast and the queries behind it are not stuck',
+        'So the same migration cannot be run a second time by a different person',
+      ],
+      answer: 2,
+      explain: 'The timeout cancels a statement that waits too long for a lock. The migration fails, you retry later, and the line behind it moves again. It does not speed up the work once the lock is held, and it does not skip locks.',
+    },
+    {
+      id: 'agentprod-expand-contract-rename',
+      q: 'You must rename a column that live servers use. What is the safest first step?',
+      options: [
+        'Rename it in one statement during the quietest hour of the night',
+        'Drop the old column and let the next deploy create the new one fresh',
+        'Ask the agent to change every query in the repo and then deploy at once',
+        'Add the new column beside the old one, and keep the old one working',
+      ],
+      answer: 3,
+      explain: 'Expand first: add the new column next to the old, so both old and new code work. You then move readers and writers over in steps and drop the old column last. A one-step rename breaks servers still running old code, even at night, and so does an all-at-once deploy.',
+    },
+    {
+      id: 'agentprod-replica-vs-backup',
+      q: 'A team says: "we run a replica, so a bad delete by an agent is covered". What is the flaw?',
+      options: [
+        'A replica is always several hours behind the leader, so it never has recent data',
+        'A replica cannot be read from, so nobody could use it to recover the lost rows',
+        'A replica copies the delete as faithfully as any write, so it is not a backup',
+        'A replica is only a cache, and so it holds a fraction of the data in the leader',
+      ],
+      answer: 2,
+      explain: 'Replication keeps copies in step, deletes included. A restore from a real backup, tested ahead of time, is what recovers deleted rows. Replicas can be read, and they are not always hours behind. They are full copies, not caches.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="agentprod-checkout-down-four-minutes"
+  title="The harmless migration"
+  scenario="An agent wrote a migration that adds a column to the orders table. It passed review and ran at 14:02 on a weekday. Checkout was down for about four minutes. The facts come from the database log (illustrative)."
+  facts={[
+    'Migration:          ALTER TABLE orders ADD COLUMN gift_note text',
+    'Time to run alone:  well under a second on staging',
+    '14:01 analytics:    SELECT over orders, still running at 14:06',
+    '14:02 migration:    waiting for lock on orders',
+    '14:02 to 14:06:     checkout queries: waiting, pool full',
+    'lock_timeout:       0 (default)',
+    '14:06 analytics:    finished, migration ran, queue drained',
+  ]}
+  steps={[
+    {
+      prompt: 'The migration takes well under a second. What caused four minutes of outage?',
+      options: [
+        'The migration was slow because it rewrote the whole orders table on every row',
+        'The analytics query held the table, the migration waited, and checkout queued behind it',
+        'The migration deleted rows from the orders table that checkout still needed',
+        'The new column was missing a default, so every checkout insert failed at once',
+      ],
+      answer: 1,
+      explain: 'The log shows waiting, not working. The migration was ready at 14:02 but could not get its lock until the analytics query ended at 14:06. Queries behind it waited too. The migration itself took well under a second once it had the lock.',
+    },
+    {
+      prompt: 'Which setting in the migration script would have limited the damage?',
+      options: [
+        'A longer statement timeout so the analytics query is allowed to finish',
+        'A bigger connection pool so checkout has more room to wait for the lock',
+        'A short lock timeout, so the migration fails fast and checkout is freed',
+        'A second migration that runs the same change at the same time as the first',
+      ],
+      answer: 2,
+      explain: 'A short lock timeout cancels the migration after a short wait. Checkout runs again, and you retry later. A bigger pool only fills later, and a longer timeout makes the wait worse. A second copy would join the same queue.',
+    },
+    {
+      prompt: 'Which process change would make this less likely to repeat for an agent-written migration?',
+      options: [
+        'Ask the agent to write the migration in a shorter way next time it is asked',
+        'Run migrations only on Friday evening, when most users have left the app',
+        'Stop agents from writing migrations and write every one of them by hand again',
+        'A migration linter in CI that requires a lock timeout, plus an approval before it runs',
+      ],
+      answer: 3,
+      explain: 'A linter and a required timeout turn the lesson into a rule that every migration meets, whoever wrote it. A shorter migration is not the issue, because the cost was waiting. Friday evening merely moves the risk, and banning agents gives up the speed for no extra safety.',
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Replit: Doubling down on our commitment to secure vibe coding](https://replit.com/blog/doubling-down-on-our-commitment-to-secure-vibe-coding) (the company's own account of the July 2025 incident and its changes, 29 July 2025)
+- [PostgreSQL: ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html) (which lock each form takes, and why `NOT VALID` helps)
+- [strong_migrations](https://github.com/ankane/strong_migrations) (what an unsafe migration looks like, and the safe version of each)
+- [Martin Fowler: Parallel Change](https://martinfowler.com/bliki/ParallelChange.html) (expand, migrate, contract, with one worked example)

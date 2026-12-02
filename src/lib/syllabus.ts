@@ -152,6 +152,47 @@ export const syllabus: ModuleOutline[] = [
       { slug: 'ids-and-time', title: 'Distributed IDs and Time' },
     ],
   },
+  // Modules 14-17 come before the case studies in reading order. Their slugs keep
+  // the 14-17 prefix so ids stay stable; the displayed number is the array index.
+  {
+    slug: '14-data-patterns',
+    title: 'Data Patterns at Scale',
+    lessons: [
+      { slug: 'event-sourcing-cqrs', title: 'Event Sourcing and CQRS' },
+      { slug: 'analytics-storage', title: 'Analytics Storage: OLAP and Columnar Stores' },
+      { slug: 'batch-processing', title: 'Batch Processing' },
+    ],
+  },
+  {
+    slug: '15-services',
+    title: 'Service Boundaries',
+    lessons: [
+      { slug: 'monolith-to-services', title: 'Monolith, Modular Monolith, Microservices' },
+      { slug: 'data-ownership', title: 'Data Ownership Across Services' },
+      { slug: 'service-mesh', title: 'Service Discovery and Service Mesh' },
+    ],
+  },
+  {
+    slug: '16-security',
+    title: 'Security in Depth',
+    lessons: [
+      { slug: 'authorization', title: 'Authorization Models' },
+      { slug: 'multi-tenancy', title: 'Multi-Tenancy and Isolation' },
+      { slug: 'encryption-and-secrets', title: 'Encryption and Secrets' },
+      { slug: 'api-threats', title: 'Common API Attacks and Defences' },
+    ],
+  },
+  {
+    slug: '17-shipping',
+    title: 'Shipping Changes Safely',
+    lessons: [
+      { slug: 'deploy-strategies', title: 'Deploy Strategies' },
+      { slug: 'feature-flags', title: 'Feature Flags' },
+      { slug: 'schema-migrations', title: 'Zero-Downtime Schema Migrations' },
+      { slug: 'config-changes', title: 'Configuration as a Deploy' },
+      { slug: 'containers-orchestration', title: 'Containers and Orchestration' },
+    ],
+  },
   {
     slug: '11-breakdowns',
     title: 'Case Studies',
@@ -194,6 +235,19 @@ export const syllabus: ModuleOutline[] = [
       { slug: 'figma-multiplayer', title: 'Figma Multiplayer' },
       { slug: 'shopify-inventory', title: 'Shopify Inventory' },
       { slug: 'slack-job-queue', title: 'Slack Job Queue' },
+    ],
+  },
+  {
+    slug: '13-building-with-ai',
+    title: 'Building Systems with AI',
+    lessons: [
+      { slug: 'ai-in-the-design-loop', title: 'AI in the Design Loop', crossRequires: ['ai/a15-craft/driving-coding-agents'] },
+      { slug: 'contracts-first', title: 'Contracts Before Code' },
+      { slug: 'ai-code-failure-modes', title: 'How AI Backend Code Breaks' },
+      { slug: 'ai-code-security', title: 'Security of AI-Written Code' },
+      { slug: 'verifying-ai-code', title: 'Making Verification Real' },
+      { slug: 'agents-near-production', title: 'Agents Near Production' },
+      { slug: 'large-changes-with-ai', title: 'Large Changes with AI' },
     ],
   },
 ];

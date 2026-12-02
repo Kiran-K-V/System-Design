@@ -1,0 +1,286 @@
+---
+summary: 'Event sourcing stores every change as an event, and the current state is whatever the events add up to. CQRS adds separate read models, built from those events, so each question gets its own fast shape.'
+requires: ['06-async/pubsub-logs', '06-async/cdc', '04-data/transactions']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import DataEventLog from '../../../components/anim/lessons/DataEventLog.tsx';
+import DataReadLag from '../../../components/anim/lessons/DataReadLag.tsx';
+
+## The problem
+
+A customer writes to support: "My wallet shows ₹0. I had ₹500 on Monday. Where did it go?"
+
+The support agent opens the database. The wallet has one row:
+
+| wallet_id | balance |
+|---|---|
+| 8841 | 0 |
+
+That is all the database knows. Every payment, top-up and refund did one thing to that row: it **overwrote** the number. Nothing says that ₹500 became ₹350, then ₹250, then ₹0. The history is gone. The agent cannot tell whether the customer paid for three orders, a refund failed, or a bug set the number to zero.
+
+An ordinary table keeps only the **current state**: what is true right now. For many tables that is enough. For money it is not. Someone must be able to answer "how did we get here?" with proof.
+
+This lesson teaches one way to keep the proof. You store the changes, not the result. The lesson then shows a second idea that goes with it: serve reads from separate shapes of the same data.
+
+## The naive fix: an audit table next to the balance
+
+The first idea most teams try is an **audit log**, a second table that records each change. Every payment runs two writes: update the balance row, then insert a line into the audit table.
+
+It helps, and it still fails in three ways.
+
+1. **Two writes can drift apart.** If both are in one [transaction](/learn/backend/04-data/transactions/) (a group of changes that all happen or none happen), they stay together. Teams often skip that for speed, or the audit table lives in another system. The [Change Data Capture](/learn/backend/06-async/cdc/) lesson showed what happens when two systems are written one after the other. A crash between them leaves a balance with no audit line.
+2. **The audit log is not the truth.** The code reads the balance row. Nobody reads the audit table until there is a fight. When the two disagree, which one is right? Nobody can say.
+3. **A bug leaves no way back.** If a bad deploy writes wrong balances for an hour, you cannot rebuild the right ones. The balance row was the only thing that counted.
+
+The fix is to make the history the **only** truth. The balance is then something you work out from it.
+
+## Event sourcing: store the changes
+
+**Event sourcing** means you store every change as an **event**, and you work out the current state from the events. Martin Fowler, who named many such patterns, states the idea in one line: "Capture all changes to an application state as a sequence of events."
+
+An **event** is a short record of something that already happened. Its name is in the past tense: `WalletOpened`, `MoneyAdded`, `PaymentSent`. It carries the facts, such as the amount and the time.
+
+Think of a paper cheque book with a **carbon copy** of every cheque. The bank statement is not the truth. The stack of carbons is. You can add up the carbons at any time and get the balance. You cannot change an old carbon.
+
+Three rules make this work.
+
+1. **The log only grows.** Events are added at the end. They are never edited and never deleted. A store that works this way is **append-only**.
+2. **State comes from replay.** To find the balance, you start from nothing and apply the events in order. This is called **replay**. Applying `MoneyAdded ₹500` adds 500. Applying `PaymentSent ₹150` takes 150 away.
+3. **A mistake gets a new event, not an edit.** If a payment was wrong, you append a **compensating event**. It is a new fact that cancels the effect of the old one, such as `PaymentReversed`. The wrong event stays in the log, and so does the proof that you fixed it.
+
+Why would anyone want this? Because the log answers questions that a single row cannot: what happened, in what order, and what the state was last Tuesday. Fowler calls this a temporal query: you can rebuild the state at any past point by replaying the events up to that point. It also lets you fix a bug later. Fix the code, replay the log, and the right answer comes out.
+
+Step through a wallet. Watch the two views on the right. Each is a **projection**: a program that reads the log in order and builds a result from it.
+
+<DataEventLog client:visible />
+
+A few details sit behind that animation.
+
+**One log per thing.** Each wallet has its own **stream** of events, ordered by event number. Streams for different wallets do not need to be in any shared order. That makes them easy to spread across machines, as the [Sharding](/learn/backend/04-data/sharding/) lesson showed.
+
+**Two writers at once.** Suppose two requests both read a wallet at event 6 and both try to spend its last ₹100. Both would add event 7. The event store prevents that with **optimistic concurrency**: an append says "I read the stream up to event 6, add this as event 7". If the stream has already moved, the store rejects the append. The caller reads again, checks the rules against the new state, and retries. No row lock is held while it thinks.
+
+**Replay must not repeat side effects.** If replaying an old `PaymentSent` event sent another SMS or called the bank again, replay would be dangerous. Fowler warns that updates to outside systems "cause a lot of complication with Event Sourcing". Keep replay inside your own code. Let only live events trigger outside actions.
+
+**A log is not always a broker.** The [Kafka](/learn/backend/08-technologies/kafka/) lesson showed Kafka, a system that keeps ordered logs of messages for many readers. It is built to move messages. An event store has a different job. It must answer "give me all events of wallet 8841" and reject a stale append. The Azure Architecture Center says a message broker such as Kafka typically lacks those two features, and works well as the way to spread events out to other consumers. A normal database table with one row per event can serve as the event store.
+
+## Snapshots: do not replay from event 1
+
+A wallet that is five years old has thousands of events. Replaying all of them on every request would be slow.
+
+A **snapshot** is a saved copy of the state at one event number. To rebuild the state, load the newest snapshot and replay only the events after it. In the animation, the snapshot after event 4 saved the work of replaying events 1 to 4.
+
+Picture a long book. A bookmark tells you where you stopped, so you do not start at page 1 each night.
+
+Azure's guidance adds one point that matters. A snapshot is an optimization, "not a replacement for the eventstream". You can delete every snapshot and rebuild it from the log. If you cannot, the snapshot has become the truth, and you are back to the problem at the top of this lesson.
+
+Azure gives no fixed rule for how often to snapshot. It says to take one every N events and to balance the storage cost against the time saved. Pick N by measuring your own replay time.
+
+## CQRS: separate the write model from the read models
+
+Event sourcing is great at recording changes. It is poor at answering questions such as "show every payment above ₹1,000 this month, sorted by date". The log is organised by wallet, so that question would scan every stream.
+
+This is where a second pattern helps. **CQRS** stands for Command Query Responsibility Segregation. The words are heavy. The idea is simple.
+
+- A **command** is a request to change something: "add ₹200 to wallet 8841". It can be refused.
+- A **query** is a request to read something: "what is the balance?" It changes nothing.
+
+CQRS says: use one model for commands and separate models for queries. Microsoft's definition is "Segregate the read and write operations for a data store into separate data models."
+
+Picture a restaurant. The kitchen is built for cooking: stoves, knives, a fixed workflow. The menu board is built for reading: short, sorted, easy to scan. Nobody reads the menu by walking through the kitchen. Two different things, made for two different jobs.
+
+In the wallet:
+
+- The **write model** is the event log. It checks the rules ("is there enough money?") and appends events.
+- Each **read model** is built for one kind of question: a balance table keyed by wallet, a monthly-spend table keyed by month, a search index for support. Each one is a **projection**, fed by the events. A read model kept as a ready-to-read table is also called a **materialized view**.
+
+A projection is just a consumer. It reads events in order, as a consumer group member reads a log in the [Pub/Sub and Logs](/learn/backend/06-async/pubsub-logs/) lesson. It remembers the number of the last event it applied. If the projection crashes, it restarts from that number. If it gets an event twice, it can compare the event number and skip it. Delivery is usually at least once, so a projection must be **idempotent**: handling the same event again must leave the same result.
+
+Two facts stop people from mixing these up.
+
+**CQRS does not need event sourcing.** Azure says so. Take a normal Postgres database for writes. Copy its changes with [Change Data Capture](/learn/backend/06-async/cdc/) into a search engine for reads. That is CQRS. No events were sourced.
+
+**Event sourcing does not need CQRS**, though the two fit well together. When the log is the truth, a read model is the only practical way to answer most queries. And a new question, such as "payments by city", needs only a new projection that reads the old log from event 1. The write side does not change.
+
+## The read side lags: read your own writes
+
+The write side and the read side are separate. An event reaches the read model a little later. How much later depends on load: sometimes milliseconds, sometimes minutes. During that gap, the two disagree.
+
+<DataReadLag client:visible />
+
+This gap is the price of CQRS. Azure says that detecting and handling users who act on stale data "requires careful consideration". Nothing breaks, but the experience can look broken. A user who just topped up the wallet expects to see the new balance.
+
+The [Consistency Models](/learn/backend/04-data/consistency-models/) lesson called that promise **read your writes**: after I write, my next read shows my write. You can give it only to the user who just wrote. Three common ways:
+
+1. **Position token.** The write returns the event number. The next read sends it back. The read side answers only if it has applied that event, otherwise it waits briefly.
+2. **Read from the write side for a short time** after a write, for example the user's next page load.
+3. **Update the screen from the command's reply.** The command returns the new balance, and the app shows it without querying the read model at all.
+
+Pick by the screen. A balance after a top-up needs it. A monthly chart does not.
+
+## Events change shape over time
+
+Old events never change. Your code does. A year from now, `MoneyAdded` may need a `source` field (UPI, card, bank transfer). Events saved today do not have it.
+
+You cannot go back and rewrite a year of facts. The Azure guide lists the options in order of safety.
+
+- **Tolerant readers.** Code ignores unknown fields and uses a default for missing ones. This handles an added optional field.
+- **Version fields.** Each event says which version it is, so code picks the right way to read it.
+- **Upcasting.** A small function converts an old event to the newest shape **when it is read**. The stored event stays as it was. For example, an upcaster turns a version 1 `MoneyAdded` into version 2 by setting `source` to `"unknown"`. Upcasters can be chained: 1 to 2, then 2 to 3.
+- **Rewriting stored events.** Azure calls this a last resort, because it breaks the promise that the log never changes.
+
+This is the hidden cost of the pattern. A normal table can run a schema migration once. An event log must understand every shape it ever stored.
+
+## When not to use it
+
+Fowler warns that "for most systems CQRS adds risky complexity", and Azure says event sourcing is costly to adopt or to leave. Both are warnings to read.
+
+Skip it for:
+
+- Plain create, read, update and delete screens with no audit or replay need.
+- Reference data and settings that change rarely, such as a restaurant's opening hours.
+- Prototypes and short-lived products.
+- Screens that need a read to be exactly current, always.
+- A team that has not yet run a queue or a log in production.
+
+Use it **where the history is the product**: a payment ledger, an order timeline, a booking record. Azure's own tip is to apply it to part of a system, such as a payment ledger, and keep the rest on normal tables. If only a few heavy reports hurt, Fowler suggests trying a separate reporting database first. The [Analytics Storage](/learn/backend/14-data-patterns/analytics-storage/) lesson covers that.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose when |
+|---|---|---|---|
+| Plain table with current state | Simple code, one place to read, easy SQL | No history, no replay, a bug cannot be undone | Most screens and most data |
+| Audit table next to the state | Some history, small change | Two writes can drift, state stays the truth | You need a trail and can tolerate gaps |
+| Event sourcing | Full audit trail, replay to fix bugs, any new view later, append-only writes | Event shape changes, replay cost, no easy SQL over events | Money, bookings, anything that must be explainable |
+| Snapshots on top | Fast rebuild of state | Extra storage and a snapshot job | Streams grow long |
+| CQRS with read models | One shape per question, reads scale on their own | Read lag, more moving parts, projections to repair | Reads and writes have very different needs |
+
+## Interview lens
+
+<Callout type="tip">
+Say what you store and why: "Wallet changes are events in an append-only log, one stream per wallet. Balance is a projection, kept in a table for fast reads. We snapshot every N events so rebuilds are quick." Then name the costs before the interviewer does: "The read side lags, so after a top-up I use a position token. Old events never change, so I upcast on read." Finish with where you would not use it: "Profile and settings stay on normal tables."
+</Callout>
+
+<Callout type="mistake">
+Do not say "events are faster, so use event sourcing". The gain is audit and replay. Do not treat CQRS and event sourcing as one thing. Do not say "the read model is always current". And do not promise to "just fix old events": the log is append-only, so you add a compensating event or convert on read.
+</Callout>
+
+<Callout type="deep" title="A broker topic as the source of truth">
+Some teams keep events only in a Kafka topic with long retention and call that event sourcing. It can work for a small stream. But the Azure guide warns that a broker typically lacks per-entity queries and the check that rejects a stale append. Two writers can then add conflicting events. If you need strict rules per wallet, keep a real event store and use the broker to spread the events out.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'event-sourcing-cqrs-bug-balance-view',
+      q: 'A bug in the balance projection showed wrong balances for a week. The system stores events. What is the cleanest repair?',
+      options: [
+        'Edit the stored events so they match the corrected balances',
+        'Add a compensating event for each affected user',
+        'Fix the code, then rebuild the view by replaying events',
+        'Keep the wrong view and tell users it was a one-time error',
+      ],
+      answer: 2,
+      explain: 'The events are the truth, and they are fine. Only the view was wrong. Fix the code and replay, and the right balances come out. Editing events breaks the append-only rule. Compensating events fix wrong facts, and here the facts were right.',
+    },
+    {
+      id: 'event-sourcing-cqrs-needs-event-sourcing',
+      q: 'A teammate says "we use CQRS, so we must be using event sourcing". What is the right reply?',
+      options: [
+        'No. CQRS can run on a normal database feeding a read store',
+        'Yes. The read side needs an event log to know when data changed',
+        'Yes. Separate read models cannot be built without stored events',
+        'No. CQRS only means adding a read replica of the same table',
+      ],
+      answer: 0,
+      explain: 'CQRS only asks for separate read and write models. A normal database plus change data capture into a search index is CQRS. A read replica has the same shape as the write table, so it does not give a separate model.',
+    },
+    {
+      id: 'event-sourcing-cqrs-top-up-old-balance',
+      q: 'A user tops up the wallet and opens the balance page at once. It shows the old balance. What is the most likely cause?',
+      options: [
+        'The write failed and the app hid the error from the user',
+        'The event log lost the event while it was replaying',
+        'The snapshot is too old, so the log must be deleted',
+        'The projection has not applied the new event yet',
+      ],
+      answer: 3,
+      explain: 'The write side and the read side are separate, so the read view can be a little behind. The data is safe in the log. A position token, or a read from the write side for a short time, fixes the page that just wrote.',
+    },
+    {
+      id: 'event-sourcing-cqrs-currency-field-old-events',
+      q: 'New code writes MoneyAdded events with a currency field. Old events have none. What should the code do with the old ones?',
+      options: [
+        'Rewrite every old event before each deploy so all match',
+        'Convert them on read to the new shape (upcasting)',
+        'Delete old events that have no currency field',
+        'Stop the system until every stored event has a currency',
+      ],
+      answer: 1,
+      explain: 'Upcasting leaves stored events as they are and converts them on read, for example by setting a default currency. Rewriting stored events is a last resort because it breaks the promise that the log never changes.',
+    },
+    {
+      id: 'event-sourcing-cqrs-weakest-fit-food-app',
+      q: 'Which part of a food-delivery app is the weakest fit for event sourcing?',
+      options: [
+        'The payment ledger, where every rupee must be explainable',
+        'The refund history that auditors review each quarter',
+        'A restaurant\'s opening hours, which rarely change',
+        'The order timeline that shows each stage of one order',
+      ],
+      answer: 2,
+      explain: 'Opening hours are reference data with no audit or replay need, so a plain table is enough. A ledger, refunds and an order timeline all gain from a full history of changes.',
+    },
+  ]}
+/>
+
+## Prove it
+
+No lesson text covers this case directly. Use what you learned.
+
+<Diagnose
+  client:visible
+  id="event-sourcing-cqrs-stale-after-deploy"
+  title="Old balances after a deploy"
+  scenario="A wallet service keeps events in an append-only log and serves balances from a read table built by a projection."
+  steps={[
+    {
+      context: 'The team ships a new version of the projection. For about 20 minutes after the deploy, the balance page shows old balances. Then it fixes itself. Writes work the whole time. The log holds years of events. The projection keeps no saved position and no snapshot.',
+      prompt: 'What is the most likely cause?',
+      options: [
+        'The projection restarts from event 1 and replays the whole log',
+        'The write side lost events during the deploy, so the table has to wait for new ones',
+        'The log was corrupted by the deploy and is repairing itself in the background',
+        'The read table needs more disk space, so the database blocks every query for a while',
+      ],
+      answer: 0,
+      explain: 'Writes work, so the log is fine. The read table is behind because the projection starts from the beginning of a long log. Until it catches up, it serves what it built last.',
+    },
+    {
+      prompt: 'Which fix removes the 20-minute gap on later deploys?',
+      options: [
+        'Make every write wait until the read table is updated before it returns',
+        'Save the projection position often and resume from it after a deploy',
+        'Delete old events so the log is short enough to replay quickly',
+        'Add more app servers in front of the read table to answer faster',
+      ],
+      answer: 1,
+      explain: 'A saved snapshot or position lets the projection resume near the end of the log. Making writes wait removes the lag but slows every write and couples the two sides. Deleting events destroys the audit trail. More app servers do not help a view that is behind.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are the sources for the claims above.
+
+- [Martin Fowler: Event Sourcing](https://martinfowler.com/eaaDev/EventSourcing.html) (the original description, replay, and external effects)
+- [Microsoft Azure Architecture Center: Event Sourcing pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing) (snapshots, compensating events, versioning, when to use it)
+- [Microsoft Azure Architecture Center: CQRS pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/cqrs) (read and write models, eventual consistency)
+- [Martin Fowler: CQRS](https://martinfowler.com/bliki/CQRS.html) (why to be careful)

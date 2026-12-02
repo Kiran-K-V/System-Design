@@ -10,6 +10,7 @@ Site: **Uptime** (brand constant `SITE` in `src/layouts/Layout.astro`). Subject:
 |---|---|
 | All modules 0 to 12 | Done. 97 lessons. |
 | Module 11 India additions (2026-10-24) | Done. `upi-payments`, `irctc-tatkal`, `hotstar-live-streaming`, `food-delivery-dispatch`. Existing case studies got Indian examples and rupee amounts. New direction: **Indian reader first**; prefer Indian examples (UPI, IRCTC, IPL, Swiggy-style) and rupees in new text. Never state a company claim without a fetched source. |
+| `13-building-with-ai` (2026-12-02) | Done. 7 lessons, shown as Module 17 (array position). Plan `design/M13_BUILDING_WITH_AI.md`, fact sheets and writer brief in `design/research/m13-ai/`. |
 
 Module 6 to 8 reusable components: `AsyncQueueViz`, `AsyncPartitionViz` (queue and consumer-group visuals), `Rel*` (retry, breaker, token bucket, trace waterfall), `TechParts`. Prefix new components per module to avoid collisions between parallel writers. Lessons in Modules 6 to 8 link back with `/learn/<id>/` markdown links; never link forward to an unwritten lesson (write "lesson 9.5" as plain text).
 
@@ -69,6 +70,7 @@ Length: set by the number of ideas, not a word limit. A lesson with about 10 ide
 - **Numbers policy (2026-10-20).** Teach concepts, not arithmetic. Numbers bore readers and do not stick. Only these number lessons may have calculation drills (`Ballpark`), arithmetic quiz questions, or worked math: `01-one-machine/estimation`, `01-one-machine/throughput-vs-latency`, `ai/a2-inference-cost/gpu-memory-math`, `ai/a2-inference-cost/kv-cache`, `ai/a2-inference-cost/self-host-vs-api`, `ai/a3-llm-apis/cost-metering`, `ai/a4-context/context-budgeting`, `ai/a9-llmops/cost-engineering`. Everywhere else: no step-by-step arithmetic in prose, no `Ballpark`, no quiz that asks the reader to compute. A single order-of-magnitude anchor is fine when it explains a design choice ("a disk read is about 1,000 times slower than RAM, so we cache"). Mark it with `~` and source it.
 - Original text. Hello Interview and other sites are for checking topic coverage only. Never copy their sentences, structure, or diagrams.
 - Cite only what you read. If a claim has no source, say it without a number or leave it out. Never invent numbers.
+- **The reader never sees your research process (2026-12-02).** Lesson text states facts, labelled readings, or advice. It never says what the author did or failed to do: no "I could not load", "we did not check", "the page did not load for me", "we fetched", "we looked for", "I did not confirm", "this is our rule, not a quoted fact". A learner reads that as the site not knowing its subject. If a source did not load or a claim is not verified, either (a) check it another way, (b) drop the claim silently, or (c) give the reader an action ("Check your provider's docs for the current limit"). Put "could not verify" notes in your report to the orchestrator, never in the lesson. Before you hedge, try to verify: most hedges cover a fact that one more fetch would settle.
 
 ### Quiz rules (a script reads them)
 - `scripts/quiz-audit.py` reads every `questions={[...]}` from the raw MDX as text. So each quiz must be a **plain literal**: no imports, variables, template-literal expressions, or function calls inside it.
@@ -121,6 +123,7 @@ Parallel writers must touch **only their own lesson files and their own new comp
 - Drive each interactive widget with a script and check the numbers against a hand calculation.
 - Sweep every lesson page at widths 1280 and 390. Pass means: no console or page errors, `scrollWidth` equals the viewport width, rendered SVG text at least 12px. Rendered size is `fontSize * (svgRenderedWidth / viewBoxWidth)`.
 - Check every Further reading URL returns 200 (a 403 from a site that blocks scripts is acceptable if the page exists).
+- Grep your lessons for research-process text and fix every hit: `grep -rniE "could not (load|open|read|find|confirm|verify)|did not (load|check|confirm|verify|read|test)|for (me|us)\b|we fetched|we looked for|not a quoted fact" <files>`. Zero hits is the bar (see Writing style).
 - Keep helper scripts outside the repo (the session scratchpad). Install `playwright-core` there and launch `/usr/bin/google-chrome`. The old `pw/` helper folder no longer works.
 
 ## 7. Gotchas that cost time before

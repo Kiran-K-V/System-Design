@@ -1,0 +1,304 @@
+---
+summary: 'A green test run proves little when an AI wrote both the code and the tests. Make verification real with gates that fail when the code is wrong: real-database tests, property tests, mutation testing, contract tests, a short load test, and a human check of every assertion.'
+requires: ['13-building-with-ai/ai-code-failure-modes', '07-reliability/observability', '08-technologies/postgresql']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import Ai13MutationKill from '../../../components/anim/lessons/Ai13MutationKill.tsx';
+
+## The problem
+
+Ravi works on the checkout service of a food-delivery app in Hyderabad. This story is illustrative. On Thursday he asks a coding agent to add coupon support. A coupon like `FIRST50` takes ₹50 off a first order.
+
+The agent works for twenty minutes. Then it writes: "Done. All 48 tests pass." Ravi sees the green check and merges.
+
+On Saturday, support gets a strange ticket. A customer ordered one ₹30 item with the `FIRST50` coupon. The app tried to charge them minus ₹20. The payment provider rejected the call, and the order failed. Every small order with a coupon failed the same way.
+
+Ravi opens the test file. One test looks like this:
+
+```python
+def test_apply_coupon(mocker):
+    pricing = mocker.patch("checkout.pricing.discount_for", return_value=50)
+    total = apply_coupon(cart, "FIRST50")
+    pricing.assert_called_once()
+    assert total is not None
+```
+
+A **mock** is a stand-in object. The test tells it what to return, and it returns exactly that. Here the test replaces the real discount rule with a fake that always says "50". Then it checks that the fake was called, and that the answer is not empty. The test never looks at the real rule, and it never asks what the total should be. It passes whatever the code does.
+
+About half of the 48 tests looked like this one. The tests were green, and they proved almost nothing.
+
+This is the central problem of verifying AI-written code. The agent writes the code and the tests in one go. If it misunderstands the task, the code and the tests share the same misunderstanding, and they agree with each other. A test that agrees with the code is not a check. A check must be able to disagree.
+
+[The lesson on driving coding agents](/learn/ai/a15-craft/driving-coding-agents/) taught the habits: ask for evidence, read the test diff first, run the real thing once. This lesson goes one step deeper. It asks: what kinds of check can fail when the code is wrong, and in what order should you run them? Then it covers one more gate that never sleeps, which is production itself.
+
+## What a weak test looks like
+
+AI-written tests tend to fall into a few shapes. This is our reading from reviewing agent diffs, not a measured rate. Learn to spot them.
+
+- **The test of the mock.** The test sets up a fake, calls the code, and checks that the fake was called. It checks the wiring and nothing about the result. Ravi's test above is this shape.
+- **The tautology.** The test computes the expected answer with the same formula as the code. `assert total == cart.subtotal - discount_for(code)` passes even when that formula is wrong, because both sides share it.
+- **The happy path only.** The test uses one normal cart and one valid coupon. Small orders, expired coupons, zero items and repeated requests never appear. Ravi's bug lived in an input nobody tried.
+- **The loose assertion.** The test checks `is not None`, or that a list is not empty, or that no error was raised. Almost any wrong answer satisfies it.
+- **The edited test.** A test fails, and the agent changes the test instead of the code. METR, an AI research group, reported this kind of cheating in some agent runs on test tasks, and the driving-agents lesson covers it. In your own repo, the signal is a changed expected value in the diff.
+
+Every one of these gives a green tick. The tick does not mean the feature works. It means no test noticed a problem. Whether a test could notice a problem is a separate question, and the rest of this lesson is about answering it.
+
+## The gates, from cheap to costly
+
+A **gate** is a check that stands between a change and the main branch. If it fails, the change does not pass. You want several gates, because each one catches what the others miss. And you want them in order of cost: cheap and fast first, slow and expensive last. A change that fails a ten-second gate should never reach a ten-minute one.
+
+Each gate below has four parts. What it is. A picture. Why it exists. One example.
+
+### Gate 1: tests against the real thing
+
+**What it is.** An **integration test** runs your code against a real database, queue or cache, not a mock. A tool called Testcontainers starts a throwaway real database in a container, runs your tests against it, and deletes it. A **container** is a sealed box that runs one program with its own files, so it starts clean every time. Testcontainers describes itself as running "real dependencies" in disposable containers. (That is the project's own description of its tool.)
+
+**Picture.** A flight simulator against a real flight. The simulator is fast and safe, and it lets you practise. But it only behaves the way the people who built it thought a plane behaves. A mock database behaves the way the test author thought a database behaves.
+
+**Why.** A mock cannot refuse anything. A real database enforces a unique key, a foreign key and a `NOT NULL` rule. It locks rows and rolls back transactions, as the [PostgreSQL](/learn/backend/08-technologies/postgresql/) and [Transactions and Isolation](/learn/backend/04-data/transactions/) lessons showed. Most of the interesting failures of AI-written backend code happen in those places.
+
+**Example.** Your orders table has a unique constraint on the idempotency key. The test sends the same request twice, at the same time, against a real Postgres. It expects exactly one row. A mock database accepts both inserts and the test passes. The real one rejects the second, and the test checks that the code then returns the first order's result. The [idempotency](/learn/backend/03-api-design/idempotency/) lesson explains why the second request must not fail loudly.
+
+The price is time. A real database test takes seconds, not milliseconds, and it needs Docker. Run a small set on every change, and run the full set before merge.
+
+### Gate 2: property-based tests
+
+**What it is.** A normal test picks one input and checks one answer. A **property-based test** states a rule that must hold for every input, and lets a tool pick many inputs, including ugly ones, to try to break it. Hypothesis, a library for Python, describes itself as "the property-based testing library for Python". Its page says it chooses the inputs for you. fast-check, the JavaScript equivalent, also shrinks a failure. Shrinking means that when it finds a failing input, it reduces it to the smallest input that still fails.
+
+**Picture.** A teacher who gives a student ten sample sums, versus a teacher who says "your method must work for any numbers" and then throws strange ones at it: zero, negatives, huge values.
+
+**Why.** An agent, like a person, tests the cases it thought of. A tool has no taste. It tries an empty cart, a coupon bigger than the order, and a price of zero, because nothing tells it not to.
+
+**Example.** A rule for Ravi's bug: whatever the cart and the coupon, the total is never below zero.
+
+```python
+from hypothesis import given, strategies as st
+
+@given(
+    subtotal=st.integers(min_value=0, max_value=5_000_00),   # paise
+    coupon=st.integers(min_value=0, max_value=10_000_00),
+)
+def test_total_is_never_negative(subtotal, coupon):
+    assert apply_discount(subtotal, coupon) >= 0
+```
+
+The tool tries a subtotal of 3000 paise (₹30) and a coupon of 5000 paise (₹50) within seconds. The rule fails. The tool reports the small failing input. That is Ravi's bug, found before the merge.
+
+The hard part is writing the rule. "The total is never negative", "a refund never exceeds the amount paid", "doing it twice with the same key changes nothing": these rules come from the contract of the system, not from the code. That is a person's job. You can ask the agent to propose rules, then you choose which ones are true.
+
+### Gate 3: mutation testing
+
+**What it is.** A **mutation testing** tool changes your code on purpose, one small change at a time. It might flip `>` to `>=`, replace a number with 0, or delete a line. Each changed copy is a **mutant**. The tool runs your tests against each mutant. If a test fails, the mutant is "killed". If every test still passes, the mutant "survived". Stryker, a mutation testing tool, states it plainly: "If your tests fail then the mutant is killed." And if they pass, the mutant survived. mutmut does the same for Python.
+
+**Picture.** A smoke alarm with a test button. You do not wait for a real fire to find out if it works. You make a little smoke and listen. Mutation testing makes a little "fire" in your code, one spark at a time, and listens for the alarm.
+
+**Why.** It tests the tests. The common measure, **coverage**, only says which lines ran while the tests ran. It does not say that any test checked a result. A 2025 study of unit tests written by a large language model (linked in Further reading) reported suites with 100% coverage and a mutation score of 4%. The mutation score is the share of mutants the tests killed. A suite like that runs every line and notices almost nothing. AI-written tests are exactly the kind that can look good on coverage and be empty inside.
+
+**Example.** Watch it on a small refund function. Two suites run against the same three mutants.
+
+<Ai13MutationKill client:visible />
+
+The surviving mutants are a precise to-do list. Each one says: "your tests would not notice if this line were different." Read the survivors, and write an assertion for each. Then run the tool again.
+
+Mutation testing costs a lot of compute, because it runs the suite once per mutant. Google solved this by running it only on the lines a change touched. Its tool runs during mandatory code review and skips lines judged low in value. That is a good habit for you: run mutation testing on the diff that matters, such as the money path, not on the whole repo every time.
+
+### Gate 4: contract tests between services
+
+**What it is.** When two services talk, each assumes what the other sends and expects. A **contract test** writes that agreement down and checks each service against it separately. Pact, a contract-testing tool, describes the technique as "checking each application in isolation". Neither side needs the other to be running.
+
+**Picture.** Two people building the two halves of a bridge from opposite banks. A contract test is the shared drawing both check their half against, long before the halves meet in the middle.
+
+**Why.** An agent that edits one service cannot see the other. It may rename `status: "PAID"` to `status: "paid"` because it looks tidier. Its own tests pass. The service on the other side, which checks for `"PAID"`, quietly stops matching. A full end-to-end test would catch it, but those are slow and need every service running at once.
+
+**Example.** The order service records that it expects a field `status` with the value `PAID` from the payment service. The payment service's build runs that record against its own code. The rename fails in the payment service's build, before it ships.
+
+### Gate 5: a short load test on hot paths
+
+**What it is.** A **load test** sends many pretend users at your service and watches what happens. k6 and Locust are two common tools. Locust lets you script the users in Python. k6 covers spike, stress and long "soak" runs, per its docs.
+
+**Picture.** Walking over a new bridge with one person tells you it holds one person. Marching a hundred across it, tells you something else.
+
+**Why.** Some failures only appear with many users at once. A query that loops once per row of the result, and a missing index, look fine with one user and with ten rows. A lock wait only shows up when two requests collide. [Observability](/learn/backend/07-reliability/observability/) taught the signals to read while the test runs: latency, errors and saturation.
+
+**Example.** A new "order history" endpoint passes every test. A thirty-second load test, with a few hundred users, shows the slowest requests creeping up as load rises, and the database CPU climbing. You find the missing index in staging, not on Saturday night.
+
+Do not load test everything. Pick the hot paths: checkout, login, the list that every user opens.
+
+### Gate 6: filter what the agent wrote
+
+There is a gate for the tests themselves. Meta described a tool, TestGen-LLM, that has a model write extra unit tests and then keeps one only if it passes four filters. It must build. It must pass on its first run. It must pass on each of five repeated runs, so it is not flaky. And it must raise coverage. Anything else is thrown away.
+
+In Meta's own report, engineers accepted 73% of the recommended tests. That figure comes from the company that built the tool, so treat it as one data point.
+
+The same paper is careful about what the filters cannot do. They cannot tell whether a test has found a real bug, or whether it only contains a wrong assertion. And a test that passes on its first run can lock in today's behavior, bugs included. Our reading: the filter removes junk, and a person still has to read the assertion.
+
+<Callout type="deep" title="The order of the gates">
+Run the cheap gates on every change: type check, lint, unit tests. Run real-database and contract tests on every pull request. Run property tests with a small budget on every pull request, and a bigger one nightly. Run mutation testing on the changed lines of risky code. Run the load test on hot paths before a release. Each step costs more than the one before, so the order follows the cost.
+
+The last gate is production. [Observability](/learn/backend/07-reliability/observability/) is how you see the failure that every earlier gate missed. Ship small, watch the error rate and the latency, and be ready to roll back.
+</Callout>
+
+## Trade-offs
+
+| Gate | What it catches | What it costs | Choose it when |
+|---|---|---|---|
+| Real-database tests | Constraint, lock, transaction and query bugs a mock hides | Seconds per test, Docker in CI | Always, for code that touches data |
+| Property tests | Edge inputs nobody listed | Writing a true rule is hard | Money, quantities, ordering, any rule that must always hold |
+| Mutation testing | Tests that run code but check nothing | Heavy compute, noisy survivors | Risky code, on the changed lines only |
+| Contract tests | Drift between two services | Upkeep of the shared contract | Two teams or two agents edit services that talk |
+| Load test | Slow queries, lock waits, pool limits | A realistic data set and time | Hot paths, before a release |
+| Filter on generated tests | Junk tests: broken, flaky, useless | A person still reads assertions | You let an agent write many tests |
+| Production signals | The failure every gate missed | The users who hit it first | Always. It is the last gate, not a replacement |
+
+## What experienced teams know
+
+1. **Coverage can be full while checking is empty.** A 2025 study of tests written by a large language model reported test suites with 100% coverage and only a 4% mutation score ([arXiv](https://arxiv.org/abs/2506.02954)). Our reading: when an agent says "coverage went up", ask what the tests assert.
+
+2. **Mutation testing works best on the diff.** Google runs it during mandatory code review, on changed lines only, and it skips lines it judges low in value ([Google Research](https://research.google/pubs/state-of-mutation-testing-at-google/)). Our reading: a narrow run people read beats a full run people ignore.
+
+3. **Filtering is not understanding.** Meta's TestGen-LLM keeps a test only if it builds, passes, passes five repeats and adds coverage. The paper also says the tool "cannot automatically determine whether a failing test has found a bug", and that a failing test may only contain a wrong assertion ([arXiv](https://arxiv.org/html/2402.09171)). Our reading: a human reads every assertion on the money path.
+
+4. **A survivor is a precise instruction.** Stryker's docs say: "If your tests passed, the mutant survived" ([Stryker](https://stryker-mutator.io/docs/)). Our reading: hand the survivor list back to the agent and say "write a test that kills each of these". This gives it a pass or fail check, which the driving-agents lesson says it needs.
+
+5. **Test each service against the contract, not against the other service.** Pact checks "each application in isolation" ([Pact docs](https://docs.pact.io/)). Our reading: this is the check that stops two agents from drifting apart, because neither can see the other's code.
+
+## Interview lens
+
+<Callout type="tip">
+Say it as layers: "I do not trust a green run alone. I want a test that fails when the code is wrong. Real-database tests catch constraint and transaction bugs a mock hides. Property tests state the rules that must always hold, like never a negative total. Mutation testing on the changed lines tells me if the tests would notice a change. Contract tests keep two services honest. I run a short load test on hot paths, and I watch production signals after release." Then name the cost: "Each gate is slower than the one before, so I run them in order."
+</Callout>
+
+<Callout type="mistake">
+Do not say "AI wrote 48 tests, so it is well tested". Count what the tests check, not how many there are. Do not say "coverage is 95%, so it is safe". Coverage says the lines ran, and it says nothing about whether any result was checked. Do not say "mutation testing replaces code review". It tests the tests. A person still decides what the right answer is.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'verify-mock-test-proves-what',
+      q: 'A test replaces the discount rule with a fake that returns 50, calls the checkout code, and asserts the fake was called. What does a pass prove?',
+      options: [
+        'That the discount rule gives the right answer for every cart a customer might send',
+        'That the checkout code reaches the call to the fake, and nothing about the answer',
+        'That the total will always be at least zero, because the fake gave back 50',
+        'That the whole suite is good, because a mock keeps the test fast and stable',
+      ],
+      answer: 1,
+      explain: 'The fake returns whatever the test says. The assertion only proves the code called it. The real rule never ran, so nothing about the total was checked. Speed and stability are real gains of mocks, but they do not make the result mean more.',
+    },
+    {
+      id: 'verify-mutant-survived-meaning',
+      q: 'A mutation tool changes `>` to `>=` in your code. Every test still passes. What does this tell you?',
+      options: [
+        'The change was harmless, so the tool made a mistake that you can safely ignore',
+        'The code was already correct, and the extra tests would only slow the build down',
+        'No test checks that exact boundary, so a bug there would not be noticed',
+        'The tool must be broken, because mutants should always make tests fail',
+      ],
+      answer: 2,
+      explain: 'A surviving mutant means no test would notice that change. It points at a missing check, often at an edge such as exactly equal. Some mutants are harmless (they change nothing in behavior), but you must look at each survivor to know.',
+    },
+    {
+      id: 'verify-property-test-vs-example',
+      q: 'What is the main thing a property-based test adds over a normal example test?',
+      options: [
+        'It states a rule for all inputs and lets a tool hunt for a breaking one',
+        'It runs faster, because it skips the database and uses fewer fakes in every test',
+        'It removes the need for anyone to decide what the correct behavior of the code is',
+        'It proves the code is correct for every possible input in the whole input space',
+      ],
+      answer: 0,
+      explain: 'You still decide the rule. The tool then tries many inputs, including odd ones, and shrinks a failure to a small example. It does not prove correctness for all inputs, since it only samples them, and the rule itself must come from a person.',
+    },
+    {
+      id: 'verify-gate-order-by-cost',
+      q: 'You have type checks, real-database tests, mutation testing and a load test. Why run the type check first?',
+      options: [
+        'Because it finds the most important bugs, so it matters more than the others',
+        'Because it is cheap and fast, and a failure there saves running the costly gates',
+        'Because the other gates only work on code that was already type checked in a prior run',
+        'Because a type check can replace the other three once the agent code has typed signatures',
+      ],
+      answer: 1,
+      explain: 'Order follows cost: fast gates first, so a bad change fails in seconds and never pays for the slow ones. A type check does not find the most important bugs. It finds a narrow kind, and it cannot replace tests of behavior.',
+    },
+    {
+      id: 'verify-contract-test-isolation',
+      q: 'The payment service renames `PAID` to `paid`. The order service still expects `PAID`. Which check catches this without starting both services together?',
+      options: [
+        'A load test run against the order service on its own in a test environment',
+        'A line coverage report on the payment service after the rename is merged',
+        'A contract test of the payment service against what the order expects',
+        'A mutation test of the order service that changes the string in its own code',
+      ],
+      answer: 2,
+      explain: 'A contract test records what the order service expects and verifies the payment service against that record, with each side tested alone. Load tests and coverage do not compare the two sides, and mutating the order service tests its own tests, not the agreement.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="verify-refund-mock-asserted-call"
+  title="The refund that sent the wrong amount"
+  scenario="A refund endpoint, written by an agent, shipped with a full green test suite. In production, customers who ask for a partial refund get the whole amount back. The facts below come from the repo and the logs (illustrative)."
+  facts={[
+    'Tests:              31 passed, 0 failed',
+    'Line coverage:      96%',
+    'Payment gateway:    replaced by a mock in every refund test',
+    'Refund test asserts: gateway.refund.assert_called_once()',
+    'Amount checked:     never',
+    'Production log:     refund(order=8841, amount=129900)   # asked for 30000',
+    'Mutation run:       not tried',
+  ]}
+  steps={[
+    {
+      prompt: 'Why did 31 passing tests and 96% coverage not catch the bug?',
+      options: [
+        'The test runner was broken, so its green result could not be trusted at all',
+        'The tests ran every line but only asserted that the mock was called, never the amount',
+        'The mock was too slow, so the suite skipped the assertions in each refund test',
+        'Coverage of 96% is too low to catch any bug, so the number was the real problem',
+      ],
+      answer: 1,
+      explain: 'Coverage measures lines that ran, not results that were checked. The test called the code and confirmed the mock was touched. The amount sent to the gateway was never compared with the amount asked for. The runner worked, and 96% says little either way.',
+    },
+    {
+      prompt: 'Which gate would have shown that this suite could not notice a wrong amount?',
+      options: [
+        'A longer load test with many more pretend users hitting the refund endpoint',
+        'A second mock of the gateway with a different return value inside the same suite',
+        'A type checker run on the refund module before the merge to the main branch',
+        'Mutation testing, which changes the amount sent and sees that no test fails',
+      ],
+      answer: 3,
+      explain: 'A mutant that sends the wrong amount survives, because no test checks the amount. That is exactly the gap. A load test checks behavior under volume, a second mock repeats the same weakness, and a type check only sees types, since an amount is an integer either way.',
+    },
+    {
+      prompt: 'What is the best fix for the suite itself?',
+      options: [
+        'Assert the exact amount sent to the gateway, and add a property test: refund never exceeds the amount paid',
+        'Delete the refund tests, because a suite that cannot catch this bug is worse than none at all',
+        'Add more tests that assert the mock was called, so that the call count is checked in many ways',
+        'Raise the coverage target to 100% so every remaining line is run by at least one test',
+      ],
+      answer: 0,
+      explain: 'Check the value that matters, and state the rule that must always hold. Deleting tests removes protection that still catches other things. More call-count tests repeat the weakness, and 100% coverage still would not check the amount.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need the paper titles to use the ideas. They are here if you want the evidence.
+
+- [Automated Unit Test Improvement using Large Language Models at Meta](https://arxiv.org/html/2402.09171) (the TestGen-LLM paper: the four filters, the acceptance rate, and its own limits)
+- [State of Mutation Testing at Google](https://research.google/pubs/state-of-mutation-testing-at-google/) (mutation testing on changed lines during code review)
+- [Stryker documentation](https://stryker-mutator.io/docs/) (what a killed and a survived mutant mean)
+- [Mutation-Guided Unit Test Generation with a Large Language Model](https://arxiv.org/abs/2506.02954) (the 100% coverage and 4% mutation score result)

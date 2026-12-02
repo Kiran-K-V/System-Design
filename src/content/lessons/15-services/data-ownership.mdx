@@ -1,0 +1,218 @@
+---
+summary: 'When a system is split into services, each piece of data needs one owner. Other services read it through an API or keep their own copy fed by events, and writes that cross services use sagas.'
+requires: ['15-services/monolith-to-services', '06-async/cdc', '09-patterns/multi-step']
+---
+
+import Callout from '../../../components/lesson/Callout.astro';
+import Quiz from '../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import SvcOwnership from '../../../components/anim/lessons/SvcOwnership.tsx';
+
+## The problem
+
+A food-delivery app has split its monolith into six services: Checkout, Billing, Shipping, Support, Reports and Search. The code is separate now. The data is not. All six services read and write one `orders` table in one database.
+
+A **table** is a grid of rows and columns that a database keeps. Each row is one order. Each **column** is one fact about it, such as `status` or `delivery_address`. The names and types of the columns are the table's **schema**.
+
+Last week the Checkout team renamed the column `address` to `delivery_address`. They tested Checkout. It worked. Billing, Shipping, Support and Reports had queries that used the old name. All four broke in production, at dinner time.
+
+Nobody was careless. The table is a shared promise, and nobody knew who had signed it. Now every schema change needs a meeting with five other teams. The services are separate on the diagram and joined at the database.
+
+This lesson shows how to cut the data along with the code. Cutting data creates its own problems, and we deal with each one.
+
+## The shared database
+
+A **shared database** is one database that several services use directly. It is how most teams begin, and it has real benefits.
+
+- **Transactions are simple.** A transaction groups changes so that all of them happen or none does. With one database, "create the order and reduce the stock" is one transaction.
+- **Joins are free.** A **join** puts rows from two tables side by side, such as each order next to its customer. One database does that in one query.
+- **One thing to run.** One database to back up and watch.
+
+The cost shows up as teams and services multiply. It has two parts.
+
+- **Coupling at development time.** A schema change must be agreed with every team that touches the table. That is the story above. Picture a shared kitchen fridge: nobody can rearrange the shelves without asking the whole office.
+- **Coupling at run time.** All services use the same database, so they can hurt each other. If Reports runs a huge query at 8 pm, Checkout's orders get slow.
+
+So a shared database keeps the services tied together, whatever the diagram says. The [Monolith, Modular Monolith, Microservices](/learn/backend/15-services/monolith-to-services/) lesson said the point of a service boundary is independent change and a smaller blast radius. A shared table removes both.
+
+## One owner for each piece of data
+
+The fix is a rule: **each piece of data has one owner**. The owner is one service. Only the owner writes the data, and only the owner touches the database that holds it. Other services never connect to that database. This is called **database per service**.
+
+Picture a bank. Only the bank itself may change your account balance. Other businesses cannot open its vault. If a shop needs to know your balance, it asks the bank, and the bank decides what to say.
+
+The owner is free to change its tables whenever it wants, as long as its public API keeps working. An **API** (application programming interface) is the set of calls other programs are allowed to make. The API is now the promise. The table is a private detail.
+
+Note what "database per service" does not mean. It does not require a separate database server for each service. A team may run several logical databases on one server. What matters is that nobody outside the owner can see inside.
+
+The rule creates a new question. Billing still needs to know the order's total. Support still needs the delivery address. How do other services get data they do not own? There are three ways.
+
+## Reading data you do not own
+
+### Way 1: ask the owner each time
+
+Billing calls the Orders service's API: "give me order 42". The answer comes from the owner's own database, so it is always current.
+
+The cost is a run-time link. Every Billing request that needs an order now needs Orders to be up and quick. If Orders is down, Billing is stuck. Add the delay of one network call (and a retry or two) to every use. Picture phoning the bank for your balance each time you want to buy a tea.
+
+Use this when freshness matters more than speed, or when you read only now and then.
+
+### Way 2: keep a local copy, fed by events
+
+Instead of asking each time, the other service keeps its own **copy** of the few fields it needs. The owner announces every change as an **event**: a small message that says something happened, such as "order 42 changed its delivery address to ...". The message travels through a **message broker**, a server that holds messages and delivers them to everyone who subscribed. A service that receives and acts on the messages is a **consumer**.
+
+Picture a newspaper. The bank does not answer each question. It prints a daily bulletin of changes. Each shop reads the bulletin and updates its own notebook.
+
+Reads are now local and fast. Orders can be down, and Billing still works from its notebook.
+
+The cost is **lag**: a copy is always a little behind the owner. If the bulletin is late, the shop's notebook is old. You need to be sure that is acceptable. A delivery address that is a few seconds old is fine. A bank balance that is a few seconds old may not be. There is also extra storage and a new thing to keep working.
+
+### Way 3: build a view that joins data for reading
+
+Sometimes a screen needs data from three owners at once, such as an order page with the order, the customer and the delivery status. Two ways to build it:
+
+- **API composition.** A small service, the **composer**, calls each owner and then stitches the answers together in its own memory. This needs no copies. But the stitching happens in memory, one call at a time. For a page of 50 orders, it may call the customer service many times. It is slow, and any one slow owner slows the whole page.
+- **A read view fed by events.** A service listens to events from all three owners and keeps one ready-made table shaped for that screen. Reads are one lookup. This is the read side in the [Event Sourcing and CQRS](/learn/backend/14-data-patterns/event-sourcing-cqrs/) lesson. It has the same cost as any copy: it lags.
+
+A **distributed join** (a join across two databases, over the network) is the thing you try to avoid. A normal join runs inside one database that has both tables next to each other and good indexes. A distributed join drags rows over the network, then matches them somewhere else, and fails if any one part fails. So the rule of thumb is: **copy the data you need, then join locally.**
+
+## Watch the move
+
+Step through the whole story: the shared table, the break, the owner, and the two ways to read.
+
+<SvcOwnership client:visible />
+
+| Way to read | Fresh? | Fast? | If the owner is down | Pick it when |
+|---|---|---|---|---|
+| Ask the API each time | Always | One network call each time | You are stuck too | Rare reads, or freshness is critical |
+| Local copy from events | A little behind | Local read | You keep working | Frequent reads that can be slightly old |
+| Composer joins in memory | Fresh | Slow for big lists | Screen is stuck or partial | Small lists, quick to build |
+| Read view from events | A little behind | One lookup | You keep working | Heavy screens that join many owners |
+
+## Keeping copies in sync
+
+A copy is only useful if it follows the owner. Three habits keep it honest.
+
+**1. Publish reliably.** The owner must never change its data and forget to announce it, or announce a change that did not happen. A service that writes its database and then sends a message can crash in between, and the copies drift forever. The fix is the **transactional outbox**, from the [Change Data Capture](/learn/backend/06-async/cdc/) lesson. In one transaction, the owner writes the order change and also writes a ready-made event into an `outbox` table. A separate relay program reads the outbox and sends each event to the broker. Either both rows exist or neither does.
+
+**2. Consume safely.** The relay can crash after sending and before noting that it sent, so it may send the same event twice. So consumers must be **idempotent**: handling the same event twice gives the same result as handling it once. A simple way is to store the id of each event already handled and skip repeats. The [Delivery Semantics](/learn/backend/06-async/delivery-semantics/) lesson explains why this is unavoidable.
+
+**3. Watch for stuck copies.** A consumer that cannot process one bad message may retry it forever and let every later message wait behind it. The copy then freezes at an old value, and no error reaches a user. The [Backpressure and Dead-letter Queues](/learn/backend/06-async/backpressure-dlq/) lesson shows the fix: after a few tries, move the bad message to a side queue, carry on, and alert on how far behind the consumer is. Always alert on that lag. It is the heartbeat of every copy.
+
+<Callout type="deep" title="Some copies must never update">
+Not every copy should follow the owner. An invoice must show the delivery address as it was when the customer paid. If the customer moves house next month, the old invoice must not change. So the Orders service stores a **snapshot**: a copy taken at one moment and then frozen. Ask of each copied field: "should this follow the owner, or freeze at the moment of the event?" Mixing the two up is a common data bug.
+</Callout>
+
+## Writes that cross services
+
+Reading is half the story. What about a change that touches two owners? A customer places an order. Orders must create the order. Billing must take the money.
+
+With one database, this is one transaction. With two owners, there is no transaction that covers both. A tool called **two-phase commit** tries to stretch one across databases. It makes every database wait, locked, for the slowest one, and one failed or slow participant blocks the rest. Writers on the microservices.io patterns site say distributed transactions are best avoided because of the trade-off described in the [CAP and PACELC](/learn/backend/04-data/cap-pacelc/) lesson. Many modern databases do not support them at all.
+
+The usual answer is a **saga**: a series of small local transactions, one per service, each followed by the next. If a later step fails, earlier steps are undone by **compensating** steps. For example: create the order, take payment, and if the restaurant rejects the order, refund the payment. The [Multi-step Processes](/learn/backend/09-patterns/multi-step/) lesson covers sagas in full, so this lesson only points to it.
+
+Two things to remember from the saga lesson, because they follow from data ownership. First, undo steps are code you must write. Second, a saga has weaker isolation than a transaction: other readers can see a half-finished state, such as an order that exists but is not yet paid. Your design must be able to show that state to the user.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Pick it when |
+|---|---|---|---|
+| Shared database | Joins and transactions for free, one thing to run | Teams tied together by the schema, services slow each other | A small team, early on, or a single owner anyway |
+| Database per service | Free schema changes, one clear writer, isolation | No cross-service joins, no single transaction | Many teams that need to change on their own |
+| Read by API | Always fresh data | Run-time coupling, extra latency | Rare reads where freshness is critical |
+| Local copy from events | Fast reads, survives owner downtime | Lag, storage, a pipeline to watch | Frequent reads that can be a little old |
+| Saga | Cross-service writes without one big transaction | Undo code, weaker isolation | A business action that spans owners |
+
+## Interview lens
+
+<Callout type="tip">
+Name the owner of every important piece of data, and say how each other service reads it. For example: "Orders owns order data. Billing keeps a copy of the order total, fed by events from Orders. Orders publishes through a transactional outbox, and Billing's consumer is idempotent. Placing an order is a saga: reserve, pay, confirm, with a refund as the undo step." Naming the outbox and the lag shows you know where copies go wrong.
+</Callout>
+
+<Callout type="mistake">
+Do not let a second service read the owner's tables "just this once". It is the shared database again, one cut at a time. Also do not promise a distributed transaction across services as if it were free. And do not publish an event after the database commit in a separate step, hoping the code never crashes in between.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'data-ownership-rename-column-breaks-teams',
+      q: 'Six services share one orders table. One team renames a column and four other services break. What is the root problem?',
+      options: ['The schema is a shared promise, so a change needs every team to agree', 'The Checkout team skipped testing, so tests must be stricter in future', 'The table is too big, so it should be split into smaller tables by row count', 'The database is too slow to support so many services using it at once'],
+      answer: 0,
+      explain: 'The table is used as a shared interface, but nobody owns it as one. This is development-time coupling. Better testing does not remove it, because the other teams\' queries live in other repositories. The fix is one owner and a public API.',
+    },
+    {
+      id: 'data-ownership-orders-needs-customer-name',
+      q: 'The Orders service shows the customer name on every page. The Customer service is down for a few minutes each week. Which way of reading the name fits best?',
+      options: ['Call the Customer API on every page, so the name is always fresh', 'Join the two databases directly, since that is the fastest way', 'Keep a local copy of the name, fed by Customer events', 'Store the name in a browser cookie, so it never needs a lookup'],
+      answer: 2,
+      explain: 'Orders reads the name often, and a name that is a few seconds old is fine. A local copy keeps working when Customer is down. Calling the API each time breaks whenever Customer is down. Reading its database directly rebuilds the shared database.',
+    },
+    {
+      id: 'data-ownership-publish-event-after-commit',
+      q: 'A service saves an order to its database and then, in the next line, sends an event to the broker. Why is this unsafe?',
+      options: ['The broker is slower than the database, so events arrive late', 'A crash between the two steps saves the order but never announces it', 'Events cannot be sent after a commit, because the connection is closed', 'The database then holds two copies of the order, which wastes space'],
+      answer: 1,
+      explain: 'The two steps are not atomic. A crash between them leaves the order saved and no event sent, so every copy stays wrong. The transactional outbox writes the event in the same transaction as the order, so both exist or neither does.',
+    },
+    {
+      id: 'data-ownership-order-payment-across-services',
+      q: 'Placing an order needs the Orders service and the Billing service to both change. They have separate databases. What is the usual way to keep them consistent?',
+      options: ['Let Orders write into the Billing tables directly, inside one transaction on both', 'Ignore the failures, since the customer can simply place the order again', 'Put both services back on one shared database, so a transaction covers them', 'A saga: local steps in each service, with a compensating undo step'],
+      answer: 3,
+      explain: 'Across owners there is no single transaction. A saga runs local steps in order and undoes earlier ones with compensating steps, such as a refund. Writing into another service\'s tables breaks ownership. Going back to one shared database gives up the independence you wanted.',
+    },
+  ]}
+/>
+
+## Prove it
+
+<Diagnose
+  client:visible
+  id="data-ownership-stuck-address-copy"
+  title="The old address that will not update"
+  scenario="A customer changes their delivery address in the app. The change is saved. Forty minutes later, the Orders service still shows the old address."
+  facts={[
+    'customer service database: new address saved',
+    'events published: yes, in the broker',
+    'orders consumer log: retrying message number 5,812, again and again',
+    'orders consumer lag: growing, with no alert',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the most likely cause?',
+      options: [
+        'The Customer service failed to save the new address',
+        'The broker lost the event on its way to Orders',
+        'The Orders copy is stuck behind one message that its consumer cannot process',
+        'The browser is showing a cached page, so refresh it',
+      ],
+      answer: 2,
+      explain: 'The new address is saved and the event exists. The consumer keeps retrying one message and every later message waits behind it, so the copy freezes at an old value. This is a stuck consumer, not a failed write or a lost event.',
+    },
+    {
+      prompt: 'What is the best fix, and what should be added?',
+      options: [
+        'Skip the bad message silently and drop it, with no record of it',
+        'After a few tries, move the bad message to a dead-letter queue, keep going, and alert on consumer lag',
+        'Make Orders read the Customer database directly, so no events are needed',
+        'Restart the consumer every hour, so it clears whatever is stuck',
+      ],
+      answer: 1,
+      explain: 'A dead-letter queue holds the poison message for a human to inspect, and the consumer carries on, so the copy catches up. Alerting on lag finds the problem in minutes, not at the next complaint. Dropping the message hides data loss. Reading the other database brings back the shared database. A timed restart does not remove the bad message.',
+    },
+  ]}
+/>
+
+## Further reading
+
+You do not need these to follow the course. They are short pattern write-ups with the exact trade-offs.
+
+- [microservices.io: Database per service](https://microservices.io/patterns/data/database-per-service.html) (the rule, and why cross-service queries and transactions get hard)
+- [microservices.io: Shared database](https://microservices.io/patterns/data/shared-database.html) (the benefits, and development-time and run-time coupling)
+- [microservices.io: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html) (writing the event in the same transaction, and why consumers must be idempotent)
+- [microservices.io: API composition](https://microservices.io/patterns/data/api-composition.html) (joining data from several owners in memory, and its limits)
