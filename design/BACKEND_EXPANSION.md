@@ -1,6 +1,6 @@
 # Backend track expansion: plan
 
-Status: planned 2026-12-02. Nothing written yet. Implement later.
+Status: done 2026-12-02. All 15 lessons written and verified. Decisions taken: placement A (after `10-advanced`), new lessons only (no back-link edits to existing lessons yet), two new track parts ("Data and services" = 14+15, "Running systems" = 16+17). Incidents used: CrowdStrike 2024 (deploy-strategies), Knight Capital 2012 (feature-flags), Facebook 2021 (config-changes). Capital One dropped (primary sources do not confirm SSRF). Open follow-up: back-links from existing case studies (section 2, item 2).
 
 This plan adds 4 concept modules and 15 lessons to the backend track. Module 13 is taken by "Building Systems with AI" (see `design/M13_BUILDING_WITH_AI.md`), so these are Modules 14 to 17.
 

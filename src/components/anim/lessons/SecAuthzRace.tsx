@@ -34,7 +34,7 @@ const steps: Step[] = [
     storeNote: ['Bob removed', 'ok'],
     cacheNote: ['Bob: still editor', 'warn'],
     copyTone: 'warn',
-    packets: [{ from: 'alice', to: 'store', label: 'remove Bob' }],
+    packets: [{ from: 'alice', to: 'store' }],
     active: ['store'],
   },
   {
@@ -61,8 +61,8 @@ const steps: Step[] = [
     tones: { bob: 'bad', cache: 'bad' },
     copyTone: 'warn',
     packets: [
-      { from: 'bob', to: 'docs', label: 'open 1043' },
-      { from: 'docs', to: 'cache', label: 'may Bob?', delay: 0.9 },
+      { from: 'bob', to: 'docs' },
+      { from: 'docs', to: 'cache', delay: 0.9 },
     ],
     active: [],
   },
@@ -75,7 +75,7 @@ const steps: Step[] = [
     cacheNote: ['Bob: still editor', 'warn'],
     docsNote: ['1043 + token: change 6', 'ok'],
     copyTone: 'warn',
-    packets: [{ from: 'store', to: 'docs', label: 'token: 6', tone: 'ok' }],
+    packets: [{ from: 'store', to: 'docs', tone: 'ok' }],
     active: ['docs'],
   },
   {
@@ -90,9 +90,9 @@ const steps: Step[] = [
     tones: { bob: 'ok' },
     copyTone: 'warn',
     packets: [
-      { from: 'bob', to: 'docs', label: 'open 1043' },
-      { from: 'docs', to: 'cache', label: 'token 6?', delay: 0.9 },
-      { from: 'docs', to: 'store', label: 'ask', delay: 1.8, tone: 'ok' },
+      { from: 'bob', to: 'docs' },
+      { from: 'docs', to: 'cache', delay: 0.9 },
+      { from: 'docs', to: 'store', delay: 1.8, tone: 'ok' },
     ],
     active: ['store'],
   },

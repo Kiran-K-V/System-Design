@@ -67,8 +67,8 @@ function Band({ i, level, s }: { i: number; level: (typeof LEVELS)[number]; s: S
         {level.sub}
       </HandText>
 
-      <SketchBox cx={190} cy={y} w={96} h={44} r={8} seed={seedOf('req-' + level.id)} stroke={reqStroke} />
-      <HandText x={190} y={y} size={TEXT_SIZES.label}>
+      <SketchBox cx={218} cy={y} w={92} h={44} r={8} seed={seedOf('req-' + level.id)} stroke={reqStroke} />
+      <HandText x={218} y={y} size={TEXT_SIZES.label}>
         Tenant A
       </HandText>
 
@@ -103,9 +103,9 @@ function Pool({ y, on, leak }: { y: number; on: boolean; leak: boolean }) {
           </g>
         );
       })}
-      <SketchArrow points={[[244, y], [316, y]]} stroke={on ? (leak ? 'var(--bad)' : 'var(--accent)') : 'var(--muted)'} dashed={on && leak} seed={seedOf('pool-arrow')} />
+      <SketchArrow points={[[270, y], [316, y]]} stroke={on ? (leak ? 'var(--bad)' : 'var(--accent)') : 'var(--muted)'} dashed={on && leak} seed={seedOf('pool-arrow')} />
       {on && (
-        <HandText x={280} y={y - 18} size={TEXT_SIZES.note} color={leak ? 'var(--bad)' : 'var(--accent)'}>
+        <HandText x={293} y={y - 18} size={TEXT_SIZES.note} color={leak ? 'var(--bad)' : 'var(--accent)'}>
           {leak ? 'all rows' : 'only A'}
         </HandText>
       )}
@@ -128,7 +128,7 @@ function Bridge({ y, on }: { y: number; on: boolean }) {
           </HandText>
         </g>
       ))}
-      <SketchArrow points={[[244, y], [331, y + 8]]} stroke={on ? 'var(--accent)' : 'var(--muted)'} seed={seedOf('bridge-arrow')} />
+      <SketchArrow points={[[270, y], [331, y + 8]]} stroke={on ? 'var(--accent)' : 'var(--muted)'} seed={seedOf('bridge-arrow')} />
     </g>
   );
 }
@@ -144,7 +144,7 @@ function Silo({ y, on }: { y: number; on: boolean }) {
           </HandText>
         </g>
       ))}
-      <SketchArrow points={[[244, y], [333, y]]} stroke={on ? 'var(--accent)' : 'var(--muted)'} seed={seedOf('silo-arrow')} />
+      <SketchArrow points={[[270, y], [333, y]]} stroke={on ? 'var(--accent)' : 'var(--muted)'} seed={seedOf('silo-arrow')} />
     </g>
   );
 }

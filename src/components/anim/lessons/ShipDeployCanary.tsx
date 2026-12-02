@@ -115,10 +115,10 @@ export default function ShipDeployCanary() {
                 />
               );
             })}
-            <HandText x={GX + 15} y={150} size={TEXT_SIZES.note} anchor="start" color={st.canary === 'o' ? 'var(--muted)' : st.canary === 'b' ? 'var(--bad)' : 'var(--accent)'}>
+            <HandText x={GX + 2} y={60} size={TEXT_SIZES.note} anchor="start" color={st.canary === 'o' ? 'var(--muted)' : st.canary === 'b' ? 'var(--bad)' : 'var(--accent)'}>
               {st.points === 0 ? '' : st.canary === 'o' ? 'canary back on version 1' : 'canary'}
             </HandText>
-            <HandText x={GX + 15 + PITCH} y={192} size={TEXT_SIZES.note} anchor="start" color="var(--muted)">
+            <HandText x={GX + 2} y={184} size={TEXT_SIZES.note} anchor="start" color="var(--muted)">
               {st.points === 0 ? '20 servers, one version' : 'control: the other 19 servers'}
             </HandText>
 

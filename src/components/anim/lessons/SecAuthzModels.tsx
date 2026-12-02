@@ -35,8 +35,8 @@ const steps: Step[] = [
     notes: ['allow', '', ''],
     noteTones: ['ok', 'muted', 'muted'],
     packets: [
-      { from: 'r1', to: 'r2', label: 'role?' },
-      { from: 'r2', to: 'r3', label: 'list?', delay: 0.9 },
+      { from: 'r1', to: 'r2' },
+      { from: 'r2', to: 'r3', delay: 0.9 },
     ],
   },
   {
@@ -47,8 +47,8 @@ const steps: Step[] = [
     notes: ['allow', 'allow', ''],
     noteTones: ['ok', 'ok', 'muted'],
     packets: [
-      { from: 'a1', to: 'a2', label: 'Pune' },
-      { from: 'a3', to: 'a2', label: 'Pune', delay: 0.3 },
+      { from: 'a1', to: 'a2' },
+      { from: 'a3', to: 'a2', delay: 0.3 },
     ],
   },
   {
@@ -59,9 +59,9 @@ const steps: Step[] = [
     notes: ['allow', 'allow', 'allow'],
     noteTones: ['ok', 'ok', 'ok'],
     packets: [
-      { from: 'g1', to: 'g2', label: 'member' },
-      { from: 'g2', to: 'g3', label: 'editor', delay: 0.8 },
-      { from: 'g3', to: 'g4', label: 'holds', delay: 1.6 },
+      { from: 'g1', to: 'g2' },
+      { from: 'g2', to: 'g3', delay: 0.8 },
+      { from: 'g3', to: 'g4', delay: 1.6 },
     ],
   },
   {

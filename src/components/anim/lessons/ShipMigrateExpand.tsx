@@ -50,7 +50,7 @@ const steps: Step[] = [
   {
     caption:
       'Expand. A first deploy adds the new column, phone_number, empty and with no default. This is quick and the app does not notice. The table now supports both shapes. Version 1 keeps running and ignores the new column.',
-    headline: 'Step 1: expand, add the new column',
+    headline: 'Expand: add the new column',
     headTone: 'accent',
     apps: [A],
     oldFill: 1,
@@ -62,7 +62,7 @@ const steps: Step[] = [
   {
     caption:
       'A second deploy ships version 2, which writes every change to both columns. During the roll-out version 1 and version 2 run together, and both work. New and updated rows now fill the new column. Old rows are still empty there.',
-    headline: 'Step 2: write to both columns',
+    headline: 'Write to both columns',
     headTone: 'accent',
     apps: [A, B],
     oldFill: 1,
@@ -74,7 +74,7 @@ const steps: Step[] = [
   {
     caption:
       'Backfill. A separate job copies old values into the new column for existing rows, in small batches, with a pause between batches. The app keeps serving users the whole time. Version 2 keeps both columns in step for any row that changes meanwhile.',
-    headline: 'Step 3: backfill in small batches',
+    headline: 'Backfill in small batches',
     headTone: 'accent',
     apps: [B],
     oldFill: 1,
@@ -86,7 +86,7 @@ const steps: Step[] = [
   {
     caption:
       'Check, then switch reads. Once the backfill is finished and a check shows no row is missing a value, a third deploy ships version 3. It reads the new column but still writes both. If version 3 has a bug, you can go back to version 2, because the old column is still up to date.',
-    headline: 'Step 4: switch reads to the new column',
+    headline: 'Switch reads to the new column',
     headTone: 'ok',
     apps: [B, C],
     oldFill: 1,
@@ -98,7 +98,7 @@ const steps: Step[] = [
   {
     caption:
       'Stop writing the old column. A fourth deploy ships version 4, which uses only phone_number. Now the old column goes stale. Going back to version 3 still works, because version 3 reads the new column. Going back further, to a version that reads the old column, would show stale data. After this step, undoing gets harder, so wait until you are sure.',
-    headline: 'Step 5: stop writing the old column',
+    headline: 'Stop writing the old column',
     headTone: 'warn',
     apps: [C, D],
     oldFill: 1,
@@ -110,8 +110,8 @@ const steps: Step[] = [
   },
   {
     caption:
-      'Contract. When no running version touches the old column, drop it. The rename took several separate changes, but the app never stopped working. Until step 5, each change could be undone on its own.',
-    headline: 'Step 6: contract, drop the old column',
+      'Contract. When no running version touches the old column, drop it. The rename took several separate changes, but the app never stopped working. Until the old column stopped being written, each change could be undone on its own.',
+    headline: 'Contract: drop the old column',
     headTone: 'ok',
     apps: [D],
     oldFill: 0,
