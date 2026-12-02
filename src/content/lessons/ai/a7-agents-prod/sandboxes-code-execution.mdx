@@ -1,5 +1,5 @@
 ---
-summary: 'An agent that runs code can leak keys or wreck files, so run it in a disposable box with no ambient credentials, a network allow list, a limited file view, and time and memory caps. Choose the box (process, container, gVisor, microVM) by who wrote the code.'
+summary: 'An agent that runs code can leak keys or wreck files, so run it in a disposable box with no ambient credentials, a network allow list, a limited file view, and time and memory caps. Keep keys outside the box in a proxy that adds them per request. Choose the box (process, container, gVisor, microVM) by who wrote the code.'
 requires: ['ai/a6-agents/mcp', '03-api-design/auth']
 ---
 
@@ -7,6 +7,7 @@ import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
 import Ai7BoxWalk from '../../../../components/anim/lessons/Ai7BoxWalk.tsx';
+import Ai7CredProxy from '../../../../components/anim/lessons/Ai7CredProxy.tsx';
 
 ## The problem
 
@@ -46,13 +47,83 @@ Hosted services package these choices. Modal Sandboxes offer two runtimes. gViso
 
 Pick a box, then apply these. None depends on the box.
 
-1. **No ambient credentials.** The box starts with no cloud keys, no SSH keys, no token in the environment. Give it only what this run needs, as a scoped, short-lived secret (see [auth basics](/learn/backend/03-api-design/auth/) and the [Agent Identity and OAuth for Tools](/learn/ai/a7-agents-prod/agent-identity-oauth/) lesson for token design). Delete it when the run ends.
+1. **No ambient credentials.** The box starts with no cloud keys, no SSH keys, no token in the environment. When the code must call a service that needs a key, the best design keeps the key outside the box, in a proxy that adds it to each request. The next section shows how. Only when that is not possible, give the box a scoped, short-lived secret for this run, and delete it when the run ends (see [auth basics](/learn/backend/03-api-design/auth/) and the [Agent Identity and OAuth for Tools](/learn/ai/a7-agents-prod/agent-identity-oauth/) lesson for token design).
 2. **Network egress allow list.** Deny all outbound traffic by default. Allow the few hosts the task needs. This is the control that stops data from leaving even after a read.
 3. **A limited file view.** Writes go to one working directory. Reads cover only what the task needs.
 4. **Time and memory caps.** A run ends on a timeout and a memory limit, as the loop caps in the [Loop Control and Stopping](/learn/ai/a7-agents-prod/loop-control/) lesson do.
 5. **Disposable.** Make a new box for each run, or at least each tenant, and throw it away. State from one run cannot leak into the next.
 
 Treat everything that comes out of the box as untrusted input. A file the code wrote can hold text aimed at the next model call.
+
+## Keys stay outside: the credential proxy
+
+Control 1 says the box starts with no keys. But the code often needs to call something that asks for a key. It pushes a branch to git. It installs a package from a private package server. It calls a model API. How does code with no key do any of that?
+
+### What a proxy is
+
+A **proxy** is a server that sends requests for someone else. The code in the box does not connect to the internet itself. It hands each request to the proxy. The proxy makes the call and passes back the answer.
+
+Picture the front desk of an office building. Visitors cannot walk into the offices. They hand a parcel to the desk. The desk checks the name on it and decides whether it goes in.
+
+The proxy exists because one door is easy to guard. When the box has no other route out, every request passes one place. That place can check the host, write a log line, and refuse. The egress allow list from control 2 lives here.
+
+The Claude Code sandbox, described in the next section, works this way. Sandboxed commands have no direct route out. Each connection goes through a proxy that checks the host against an allow list.
+
+### The proxy adds the key
+
+There are two ways to let the code use a key.
+
+1. **Put a key in the box.** Even a narrow key that expires in an hour is a real key while it lives. The code can read it, print it, and send it out through any door that is open.
+2. **Keep the key in the proxy.** The code sends its request with no key. The proxy checks the request, then adds the key on the way out. Engineers call this a **credential-injecting proxy**.
+
+Picture a hotel. A guest never gets the master key. The guest asks the front desk, and a staff member opens one door for one guest, and keeps the key.
+
+The reason is simple. What is not in the box cannot leak from the box. Prompt injection can make the code do anything the code can do, including print every environment variable. With a proxy, that print shows nothing useful. The proxy also checks every use of the key, not only the first one. A key in the box cannot say "push to this branch only". A proxy can.
+
+Anthropic uses this design in Claude Code on the web. The goal is "to ensure that sensitive credentials (such as git credentials or signing keys) are never inside the sandbox". The git client in the sandbox holds only a narrow credential that the proxy accepts. The proxy checks the request, for example that a push goes to the right branch, and then adds the real token.
+
+| Design | What a leak gives an attacker | Checks per request | Choose it when |
+|---|---|---|---|
+| Key in the box (narrow, short-lived) | A working key until it expires | None after you hand it over | The client cannot be pointed at a proxy |
+| Proxy adds the key | Nothing usable | Host, path, branch, rate, on every call | Always, when the client allows it |
+
+### How the proxy knows which run is calling
+
+The proxy must decide which rules apply to a request. It must not trust what the code says about itself. If the box sent a header that said "I am run 42", the code could change that header.
+
+So the platform gives each box its own private network link to the proxy. The proxy knows which run owns which link, because the platform set it up before the code started. A request from an unknown link gets nothing.
+
+Some designs also give the box a session token. That is fine if the token works only at the proxy. Outside the private link it opens nothing, so a leak of it is harmless.
+
+A **secret store** holds the real keys. It is a locked service that gives keys only to trusted callers, such as the proxy. The proxy asks it for a short-lived key for this run, uses it, and never passes it into the box.
+
+<Ai7CredProxy client:visible />
+
+### The HTTPS catch
+
+HTTPS is the locked envelope of the web. It encrypts a request between the program and the far server, and the headers are inside the envelope. The key usually goes in a header. So a proxy in the middle sees only the host name on the outside. It cannot add a key to a sealed envelope.
+
+There are two ways around this.
+
+- **The program sends to the proxy as a plain request.** The link between the box and the proxy is private and never leaves the platform. The proxy opens the HTTPS connection to the real server and adds the key. Most git and API client libraries let you set the server address (the base URL), so you point them at the proxy.
+- **The proxy opens the envelope.** Every HTTPS server shows a certificate, an ID card that proves its name. The proxy can show its own certificate, and the box is set up to trust it. The proxy then decrypts, adds the key, and encrypts again. This works for any program. The cost: the proxy now sees all traffic in the clear, so it holds a lot of trust.
+
+An allow list that checks only host names does not need either way. The host name is readable on the outside of the envelope.
+
+### Where the model API key lives
+
+The agent itself needs a key to call the model. Where it lives depends on where the agent loop runs.
+
+- **The loop runs outside the box.** This is the common layout for a hosted agent. The loop calls the model and sends only commands into the box, the way you type into a remote shell. The model key never comes near the box.
+- **The loop runs inside the box.** For example, you run a whole coding agent program in a virtual machine. Then point the program's model API base URL at the proxy, and let the proxy add the key. A bonus: the proxy can count tokens and stop a run that spends too much.
+
+Do not put the model API key in the box environment "because the agent needs it". Code in the box can read that key and send it out. Then anyone can call the model on your bill.
+
+### When the run ends
+
+The loop tells the proxy the run is over. The proxy drops that run's rules. The short-lived key in the secret store expires on its own. The box is thrown away.
+
+This also gives you a fast kill switch. To stop a run that misbehaves, remove its rules at the proxy. Every outside call fails at once, even while the code is still running. One place to revoke beats a hunt for every copy of a key.
 
 ## A real default to learn from
 
@@ -85,11 +156,11 @@ This is a rule of thumb. It encodes the facts above and nothing more.
 ## Interview lens
 
 <Callout type="tip">
-Say: "I separate the box from the policy. The box depends on who wrote the code: an OS sandbox for my own, gVisor or a microVM for model-written or tenant code. The policy is always the same: no ambient credentials, an egress allow list, and a limited file view. The policy also includes time and memory caps and a new box per run. I treat output as untrusted." That shows both layers.
+Say: "I separate the box from the policy. The box depends on who wrote the code: an OS sandbox for my own, gVisor or a microVM for model-written or tenant code. The policy is always the same: no ambient credentials, an egress allow list, and a limited file view. Keys stay in a proxy outside the box, which checks each request and adds the key, so the code never holds one. The policy also includes time and memory caps and a new box per run. I treat output as untrusted." That shows both layers.
 </Callout>
 
 <Callout type="mistake">
-Do not say "we run it in Docker" as if that were a full answer. A container shares the host kernel and says nothing about credentials, egress, or file reads. Also do not set only write limits. Reads of `~/.ssh` and a free network path are how keys leave.
+Do not say "we run it in Docker" as if that were a full answer. A container shares the host kernel and says nothing about credentials, egress, or file reads. Also do not set only write limits. Reads of `~/.ssh` and a free network path are how keys leave. And do not put the model API key in the box environment because the agent needs it. Run the loop outside the box, or let a proxy add the key.
 </Callout>
 
 ## Check yourself
@@ -128,18 +199,29 @@ Do not say "we run it in Docker" as if that were a full answer. A container shar
         'The box is strong, but the code can use the keys in it',
       ],
       answer: 3,
-      explain: 'The box limits reach to the host. Anything placed inside is ambient authority for the code. Start the VM with no keys, or with a scoped short-lived secret, and use an egress allow list.',
+      explain: 'The box limits reach to the host. Anything placed inside is ambient authority for the code. Start the VM with no keys. Let a proxy outside the VM add keys to the requests it allows, and use an egress allow list.',
     },
     {
       q: 'Firecracker says each microVM adds only a small monitor overhead. What does that NOT tell you when you plan how many VMs fit on a host?',
       options: [
         'How many CPU cores the monitor uses on boot',
-        'How much memory the guest itself needs, which usually dominates',
+        'How much memory the guest itself needs',
         'Whether the VM has its own kernel',
         'Whether the VM is behind a hardware boundary',
       ],
       answer: 1,
       explain: 'The overhead figure covers the monitor only. The guest still needs its own memory for the code it runs, and that is usually the larger part. The vendor figure also comes without test conditions, so measure on your hardware.',
+    },
+    {
+      q: 'Model-written code in a sandbox runs env and prints every variable to the log. Which design leaves nothing useful in that log?',
+      options: [
+        'A proxy outside the box adds the git token to each allowed request',
+        'The box holds a git token that is scoped to one repository',
+        'The box holds a git token that expires after fifteen minutes',
+        'The box holds a git token, and the log hides values that look like keys',
+      ],
+      answer: 0,
+      explain: 'Only the proxy design keeps the token out of the box, so env has nothing to print. A scoped or short-lived token is still a working token while it lives, and the code can send it out through any open door. Masking the log hides the print but not the token itself.',
     },
   ]}
 />
