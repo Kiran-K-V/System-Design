@@ -10,6 +10,7 @@ import IsolationMatrix from '../../../components/anim/lessons/IsolationMatrix.ts
 import LocksVsMvcc from '../../../components/anim/lessons/LocksVsMvcc.tsx';
 import TwoPhaseCommit from '../../../components/anim/lessons/TwoPhaseCommit.tsx';
 import TxVersionStack from '../../../components/anim/lessons/TxVersionStack.tsx';
+import Decide from '../../../components/lesson/Decide.tsx';
 
 ## The problem
 
@@ -146,6 +147,112 @@ A flash sale on one product row hits this wall. Two rules follow. Keep transacti
 | Pessimistic lock (`FOR UPDATE`) | No retries | Waits, deadlocks (the database aborts one), a lower hot-row ceiling | High contention on known rows |
 | Optimistic (version column) | No waits at low contention | Wasted work and retries at high contention | Rare conflicts, long think time between read and write |
 | Two-phase commit | Atomic across databases | Blocks if the coordinator fails; locks held across a network | Rare. Prefer sagas or an outbox |
+
+## Make the call
+
+Use the table on a real requirement. Read the limits first. Then pick.
+
+<Decide
+  client:visible
+  id="transactions-clinic-on-call"
+  title="Doctors on call"
+  scenario="A clinic app lets each doctor go off call with one button. At least one doctor must always stay on call. Two doctors may press the button at the same moment."
+  limits={[
+    { id: 'l1', kind: 'must', text: 'At least one doctor stays on call, even when two doctors press the button at the same moment.' },
+    { id: 'l2', kind: 'must', text: 'The app has no retry code, and a press never fails with a database error.' },
+    { id: 'l3', kind: 'nice', text: 'Each press holds locks only briefly.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'How should the app protect the rule?',
+      decidingLimit: 'l2',
+      answer: 1,
+      options: [
+        {
+          text: 'Each press reads the on-call count, then sets its own doctor off call, at the default Read committed level',
+          why: 'Both presses read "two on call", then each writes a different row. Nothing collides, so both doctors go off call. This bug is called write skew.',
+          rightWhen: 'The rule concerns only the row being written.',
+        },
+        {
+          text: 'Each press locks all on-call doctor rows in one fixed order (others wait), checks the count, then updates',
+          why: 'The two presses line up one behind the other. The second sees the result of the first, so the rule holds. One fixed lock order keeps two presses from waiting on each other in a circle, which the database would abort as a deadlock.',
+        },
+        {
+          text: 'Each press runs at Serializable level, and the app retries when the database aborts it',
+          why: 'The rule holds. But the app needs retry code, and a press can fail with a serialization error. The second limit allows neither.',
+          rightWhen: 'The rule spans many rows, and the app can retry.',
+        },
+        {
+          text: 'Each press updates its own doctor row only if a version column is unchanged',
+          why: 'Each press checks only the row it writes. The two presses write different rows, so both succeed and the rule breaks.',
+          rightWhen: 'Conflicts are rare and come from two writers of the same row.',
+        },
+      ],
+    },
+    {
+      kind: 'ai-check',
+      prompt: 'An AI agent wrote this press handler. What is the most serious problem?',
+      code: `BEGIN;
+SELECT id FROM doctors WHERE on_call ORDER BY id FOR UPDATE;
+-- the app counts the rows and stops if only one is left
+UPDATE doctors SET on_call = false WHERE id = 5;
+rota_service.post_update(5);   -- HTTP call to another service
+COMMIT;`,
+      decidingLimit: 'l3',
+      answer: 3,
+      options: [
+        {
+          text: 'It locks the on-call rows with FOR UPDATE rather than running at Serializable level',
+          why: 'Locking the rows the decision depends on is a valid way to keep the rule, and it needs no retry code.',
+          rightWhen: 'Contention is high on known rows and the app cannot retry.',
+        },
+        {
+          text: 'It counts the on-call rows in the app rather than in a single SQL statement',
+          why: 'The rows are locked, so the count cannot change between the read and the write.',
+          rightWhen: 'The rows are not locked, so the count could change before the update.',
+        },
+        {
+          text: 'It updates only one doctor row, rather than the rows of every doctor',
+          why: 'Only the doctor who pressed the button changes status, so one row is right.',
+          rightWhen: 'The press changes the whole team at once.',
+        },
+        {
+          text: 'It calls another service while holding row locks, so presses wait behind it',
+          why: 'The locks stay until COMMIT, so their hold time includes the whole HTTP call. Every other press waits behind it. The call belongs outside the lock.',
+        },
+      ],
+    },
+    {
+      kind: 'twist',
+      prompt: 'The clinic grows. Which design fits now?',
+      change: { limitId: 'l2', text: 'The app already retries a failed database call. A press must never wait behind another press, because presses are very frequent.' },
+      decidingLimit: 'l2',
+      answer: 2,
+      options: [
+        {
+          text: 'Each press locks all on-call doctor rows in one fixed order (others wait), checks the count, then updates',
+          why: 'Presses queue behind each other, and the limit now forbids waiting.',
+          rightWhen: 'The app cannot retry, and waiting is fine.',
+        },
+        {
+          text: 'Each press runs at Repeatable read, with a frozen snapshot of the data',
+          why: 'The snapshot stops lost updates. But the two presses write different rows, so write skew still gets through.',
+          rightWhen: 'A report or check reads several rows and needs one stable view.',
+        },
+        {
+          text: 'Each press runs at Serializable level, and the app retries when the database aborts it',
+          why: 'The database aborts one of two presses that no one-at-a-time order could explain. The rule holds, and the retry the app already does covers the abort.',
+        },
+        {
+          text: 'Each press reads the on-call count, then sets its own doctor off call, at the default Read committed level',
+          why: 'Both presses read "two on call", then write different rows, so both doctors go off call.',
+          rightWhen: 'The rule concerns only the row being written.',
+        },
+      ],
+    },
+  ]}
+/>
 
 ## In practice
 

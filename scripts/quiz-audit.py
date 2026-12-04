@@ -188,6 +188,10 @@ def check_decide(path, block, seen_ids):
             errors.append(f'{tag}: decidingLimit {st.get("decidingLimit")!r} is not a limit id')
         if kind == 'twist' and (st.get('change') or {}).get('limitId') not in ids:
             errors.append(f'{tag}: twist needs change.limitId naming a limit')
+        elif kind == 'twist':
+            orig = next((l for l in limits if l.get('id') == st['change']['limitId']), {})
+            if orig.get('kind') == 'nice' and st['change'].get('kind') != 'must':
+                errors.append(f'{tag}: twist changes a nice limit; set change.kind to "must" so it reads as a requirement')
         if kind == 'ai-check' and not st.get('code'):
             errors.append(f'{tag}: ai-check needs code')
         lens = [len(o.get('text', '')) for o in opts]

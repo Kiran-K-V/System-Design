@@ -21,7 +21,7 @@ interface Step {
   kind: 'pick' | 'twist' | 'ai-check';
   prompt: string;
   /** Twist only: one limit changes. */
-  change?: { limitId: string; text: string };
+  change?: { limitId: string; text: string; kind?: LimitKind };
   /** AI check only: a short sketch to read. */
   code?: string;
   options: Option[];
@@ -82,14 +82,16 @@ export default function Decide({ id, title, scenario, limits, steps, worked = fa
   // Limits as they stand at the newest visible step: each twist on screen rewrites one limit.
   const view = useMemo(() => {
     const text = new Map(limits.map((l) => [l.id, l.text]));
+    const kinds = new Map(limits.map((l) => [l.id, l.kind]));
     const changed = new Set<string>();
     steps.slice(0, shown).forEach((s) => {
       if (s.kind === 'twist' && s.change) {
         text.set(s.change.limitId, s.change.text);
+        if (s.change.kind) kinds.set(s.change.limitId, s.change.kind);
         changed.add(s.change.limitId);
       }
     });
-    return { text, changed };
+    return { text, kinds, changed };
   }, [limits, steps, shown]);
   /** Text of a limit as it stood at step `si`, so an earlier step never quotes a later twist. */
   const textAt = (limitId: string, si: number) => {
@@ -138,7 +140,7 @@ export default function Decide({ id, title, scenario, limits, steps, worked = fa
         <p className="font-mono text-[11px] uppercase tracking-wide text-muted">Limits</p>
         <ul className="mt-2 space-y-1.5 text-sm">
           {sorted.map((l) => {
-            const k = KIND[l.kind];
+            const k = KIND[view.kinds.get(l.id) ?? l.kind];
             const isLit = lit === l.id;
             return (
               <li key={l.id} className={`flex items-baseline gap-x-2 rounded-md px-2 py-1 transition-colors ${isLit ? 'bg-accent-soft ring-1 ring-accent' : ''}`}>

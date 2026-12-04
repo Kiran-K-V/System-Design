@@ -1,16 +1,5 @@
-// Client-only store for lesson progress, activity, and self-explanations.
+// Client-only store for lesson progress, activity, and drills.
 // Read localStorage only from effects or handlers, never during render, to keep SSR hydration stable.
-
-export type Confidence = 'sure' | 'think' | 'guess';
-
-/** [points if right, points if wrong]. Each level beats the one below it only when p(right) > 0.5. */
-export const POINTS: Record<Confidence, [number, number]> = {
-  sure: [3, -2],
-  think: [2, -1],
-  guess: [1, 0],
-};
-
-type Explain = Record<string, { text: string; at: number }>;
 
 const DAY = 86_400_000;
 const EVENT = 'sd-mastery';
@@ -31,7 +20,6 @@ function write(key: string, value: unknown) {
   dispatchEvent(new Event(EVENT));
 }
 
-const loadExplain = () => read<Explain>('sd-explain', {});
 export const loadDone = () => read<string[]>('sd-progress', []);
 
 const ACTIVITY_DAYS = 200;
@@ -48,12 +36,6 @@ export function recordActivity(now = new Date()) {
   const days = loadActivity().filter((d) => d >= cutoff);
   days.push(isoDay(now));
   write('sd-activity', days);
-}
-
-export function saveExplain(id: string, text: string) {
-  const all = loadExplain();
-  all[id] = { text, at: Date.now() };
-  write('sd-explain', all);
 }
 
 /** Review gaps in days. A missed drill is due again after 1 day, then 3, then 7, then it is done. */
