@@ -47,6 +47,7 @@ Imports use relative paths: `../../../components/lesson/Callout.astro`, `../../.
 3. **The mechanism.** Build the real solution step by step from earlier lessons.
 4. **Scale feel (optional).** One or two order-of-magnitude anchors in words, only when they change the design. No arithmetic. Link lesson 1.5.
 5. **Trade-offs.** A table: gain, pay, when to choose.
+5b. **Make the call (pilot, 2026-12-04).** One `Decide` block right after the Trade-offs table, under an h2 "Make the call" and one plain sentence: "Use the table on a real requirement. Read the limits first. Then pick." Rules in the "Decide blocks" section below. Done: `04-data/sql-vs-nosql`, `06-async/queues`, `ai/a6-agents/workflows-vs-agents`.
 6. **Interview lens.** `<Callout type="tip">` and `<Callout type="mistake">`. Optional `<Callout type="deep" title="...">`. These are the only three callout types.
 6b. **Real incident (optional, pilot).** `IncidentCard.astro` tells one public outage that this lesson's idea would have prevented. Props: `org`, `date`, `title`, `cost`, `missing`, `source`, `sourceLabel`; the body is a short numbered story. Add a one-line hook in "The problem" that links to `#incident`, and add the postmortem to Further reading. Use only a primary postmortem, check every quote against the raw page, and mark your own conclusions "Our reading". Done: replication (GitLab 2017), invalidation-stampede (Facebook 2010), timeouts-retries (AWS 2021), failure-modes (S3 2017), consensus (GitHub 2018), ids-and-time (Cloudflare leap second 2017), postgresql (Sentry 2015), dns (AWS DynamoDB 2025), deploy-strategies (CrowdStrike 2024), feature-flags (Knight Capital 2012), config-changes (Facebook October 2021). Capital One 2019 is not usable: its primary sources (DOJ indictment, OCC order) do not name SSRF. Use each incident in one lesson only.
 7. **Check yourself.** `Quiz` (3 to 5 questions). Add one `Diagnose` (a short incident puzzle) where it fits. `Ballpark` only in number lessons (see Numbers policy).
@@ -181,3 +182,25 @@ created, shared-file problems found, anything unverified.
 ## 10. Definition of done for a batch
 
 All lessons written, check and scratch build pass, sweep is clean at both widths, every animation step viewed, widgets tested, links checked, no duplicate questions. The orchestrator updates the status table in section 1 and the project memory note.
+
+## Decide blocks (2026-12-04)
+
+A `Decide` is a requirement-first drill: the reader reads limits, states a confidence, picks a design, then sees why every option wins or loses here. Component: `src/components/lesson/Decide.tsx`. Plan and rationale: `design/DECISION_FIRST.md`. Import with a relative path and use `client:visible`. The block must end with a line that is only `/>` (the audit and the home puzzle bank both read it).
+
+Write each block with props in this order: `id`, `title`, `scenario` (plain double-quoted strings, no inner double quotes), then `limits`, `steps`, and optionally `worked`.
+
+1. **Requirement.** `scenario` is 1 to 3 sentences about a real product. No term the lesson has not taught. The kid test applies.
+2. **Limits.** 3 to 5. Kinds: `must`, `nice`, `fixed`. At least one `must`. Each step names one `decidingLimit`: the limit that separates the right option from its closest rival. Name it before you write the options.
+3. **Options.** 3 or 4 per step. Each is a real design some team would ship. Every wrong option has `rightWhen`: the situation where it would be the right choice. If you cannot write one, replace the option.
+4. **`why` text.** 1 to 3 sentences, design terms only. Never refer to another option by letter or position: the order is shuffled per attempt. Numbers policy applies: no number carries the answer.
+5. **Twist.** Add one `twist` step. It changes exactly one limit (`change: { limitId, text }`). About 1 in 3 twists across a module should have the old design as the right answer. Options are full designs, never "keep" or "switch".
+6. **AI check.** An `ai-check` step in about 1 in 3 blocks, only where AI output really goes wrong in that topic. Show 4 to 8 lines of code or a 3-line design summary in `code`. The right answer is one design flaw the lesson taught. Never style or naming. The wrong options are plausible remarks that are fine or irrelevant.
+7. **Stance.** Name components ("the worker checks a record"), never "your code".
+8. **No answer leaks.** The right option is not the longest, not the only one with a technical term, and not the only one that repeats the requirement's words. Vary the answer position between blocks. `python3 scripts/quiz-audit.py` flags the longest-option leak.
+9. **`worked`.** Use it only for the first Decide a reader meets in a module. It shows step 1 solved. It is not recorded.
+10. **Style.** No level tags. Define a term in one plain clause at first use.
+
+Checks: `python3 scripts/quiz-audit.py` reports structure errors for every Decide block and always exits 1 on them. Answer leaks fail only with `--strict`. The quiz part of `--strict` already fails on about 128 old questions, so it does not gate yet.
+
+Results are stored by the block's `id` in `sd-drills` (`src/lib/mastery.ts`). `Diagnose` also writes there. Keep every drill `id` unique across the site.
+

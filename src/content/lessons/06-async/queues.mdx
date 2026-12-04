@@ -6,6 +6,7 @@ requires: ['01-one-machine/throughput-vs-latency', '03-api-design/idempotency']
 import Callout from '../../../components/lesson/Callout.astro';
 import Quiz from '../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import Decide from '../../../components/lesson/Decide.tsx';
 import AsyncVisibilityWalk from '../../../components/anim/lessons/AsyncVisibilityWalk.tsx';
 import AsyncFlowLab from '../../../components/anim/lessons/AsyncFlowLab.tsx';
 
@@ -92,6 +93,111 @@ Store the payload by reference when it is big. A message with an S3 key and a fe
 | FIFO queue (first in, first out) | Order within a group. 5 minute dedupe, meaning it drops a repeat of the same message (the [Delivery Semantics](/learn/backend/06-async/delivery-semantics/) lesson). | Lower throughput | Jobs that must run in order |
 | Short visibility timeout | Fast recovery | Duplicates for slow jobs | Short, idempotent jobs |
 | Long visibility timeout | Few duplicates | Slow recovery after a crash | Long jobs. Or extend the timeout while working. |
+
+## Make the call
+
+Use the table on a real requirement. Read the limits first. Then pick.
+
+<Decide
+  client:visible
+  id="queues-booking-email"
+  title="Booking confirmation email"
+  scenario="A hotel site must email a confirmation after each booking. Today the booking request sends the email itself, and the email provider is sometimes slow."
+  limits={[
+    { id: 'q1', kind: 'must', text: 'The guest sees "booked" at once, even when the email provider is slow or down.' },
+    { id: 'q2', kind: 'must', text: 'Every guest gets a confirmation within a few minutes. No booking is left without one.' },
+    { id: 'q3', kind: 'nice', text: 'A guest rarely gets the same email twice.' },
+    { id: 'q4', kind: 'fixed', text: 'Three engineers. A managed queue service is available.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'How should the booking service send the email?',
+      decidingLimit: 'q1',
+      answer: 1,
+      options: [
+        {
+          text: 'Keep it synchronous: the booking request calls the email provider and waits for its reply',
+          why: 'It is simple and the result is in hand. But a slow or dead provider now slows or fails every booking.',
+          rightWhen: 'The call is fast and always up, and the caller needs the result right away.',
+        },
+        {
+          text: 'Save the booking, queue a "send confirmation" message, and return at once. A worker sends the email',
+          why: 'The guest gets an answer after one fast write. The queue keeps the message while the provider is down, so no confirmation is lost.',
+        },
+        {
+          text: 'Send the email from a background thread inside the booking server, with no queue and no record of the job',
+          why: 'The request returns early. But the job lives only in the server memory. A restart erases it without a trace, and that guest never gets an email.',
+          rightWhen: 'Losing a job is harmless, such as warming a cache.',
+        },
+        {
+          text: 'Save the booking, and let a nightly job email every guest who has no confirmation yet',
+          why: 'Nothing is lost. But a guest waits up to a day, and the second limit asks for minutes.',
+          rightWhen: 'The message is a report or a digest, and a delay is fine.',
+        },
+      ],
+    },
+    {
+      kind: 'twist',
+      prompt: 'Which design fits now?',
+      change: { limitId: 'q3', text: 'A duplicate email costs a support ticket, so repeats must be very rare.' },
+      decidingLimit: 'q3',
+      answer: 0,
+      options: [
+        {
+          text: 'Keep the queue, and have the worker check a "sent" record for the booking before it sends',
+          why: 'A standard queue delivers at least once, so a repeat can happen. The record turns the common repeat into a no-op. A crash between the send and the record can still repeat it. The limit says "very rare", not "never".',
+        },
+        {
+          text: 'Go back to synchronous calls from the booking request, so that each booking has only one send',
+          why: 'One attempt per request avoids queue repeats. But a guest who retries a slow booking can still send twice, and the first limit breaks again.',
+          rightWhen: 'The provider is fast and always up.',
+        },
+        {
+          text: 'Switch to a queue that promises "exactly once" delivery, and remove the check in the worker',
+          why: 'A queue can drop a repeat of the same message for a short time. A worker can still crash after sending and before it confirms, and then the send repeats. The check belongs in the worker.',
+          rightWhen: 'It is an extra layer: it stops the producer from adding the same message twice. It cannot be the only guard.',
+        },
+        {
+          text: 'Shorten the visibility timeout, so that a failed or slow job is retried much sooner',
+          why: 'A shorter timeout hands slow jobs to a second worker sooner, so duplicates become more common.',
+          rightWhen: 'Jobs are short and a crash must recover fast.',
+        },
+      ],
+    },
+    {
+      kind: 'ai-check',
+      prompt: 'An AI agent wrote the worker below. What is the most serious problem?',
+      code: `def handle(msg):
+    booking = db.get(msg["booking_id"])
+    email.send(booking.guest, "Booking confirmed")
+    queue.delete(msg)`,
+      decidingLimit: 'q3',
+      answer: 3,
+      options: [
+        {
+          text: 'It deletes the message only after the email is sent, rather than deleting it first and then doing the work',
+          why: 'That order is right. Deleting first loses the job if the worker crashes in between.',
+          rightWhen: 'Losing a job is harmless.',
+        },
+        {
+          text: 'It reads the booking from the database by id, instead of carrying the whole booking inside the message',
+          why: 'A message that carries only the id stays small and always sees current data. That is the right shape.',
+          rightWhen: 'The data is tiny and must be frozen at the moment of sending.',
+        },
+        {
+          text: 'It uses a queue at all, for something as small as an email',
+          why: 'The first limit rules out the synchronous call, so the queue is the right tool here.',
+          rightWhen: 'The call is fast and the caller needs the result right away.',
+        },
+        {
+          text: 'Nothing records that this booking was already confirmed, so a repeat delivery sends a second email',
+          why: 'If the worker is slow or crashes before the delete, the message comes back, and the guest gets another email. The worker must check a record first, as in the twist.',
+        },
+      ],
+    },
+  ]}
+/>
 
 ## Interview lens
 

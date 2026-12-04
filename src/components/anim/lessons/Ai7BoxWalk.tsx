@@ -25,7 +25,7 @@ const steps: Step[] = [
   { caption: 'A container. Namespaces and resource limits change what the process can see and use, but its system calls still reach the one host kernel. A kernel bug can break out. Fast and cheap, and the weakest of the boxes below.', row: 1 },
   { caption: 'gVisor. A user-space kernel written in Go. The Sentry answers the container\'s system calls itself. The gVisor docs say it does not pass system calls through to the host kernel. A Gofer process mediates file access. The price: higher cost per system call and some programs that do not run.', row: 2 },
   { caption: 'A microVM, such as Firecracker. A small virtual machine with its own guest kernel behind a hardware (KVM) boundary, plus a jailer as a second line of defense. Firecracker states under 125 ms boot and under 5 MiB overhead per VM. Those are vendor figures.', row: 3 },
-  { caption: 'The box is only half of it. Inside any of them the policy decides the damage: no ambient credentials, an egress allow list, a limited file view, and time and memory caps. A strong box with the host's ~/.ssh mounted in it is still a leak.', row: -1, policy: true },
+  { caption: 'The box is only half of it. Inside any of them the policy decides the damage: no ambient credentials, an egress allow list, a limited file view, and time and memory caps. A strong box with the host\'s ~/.ssh mounted in it is still a leak.', row: -1, policy: true },
 ];
 
 const Y = [70, 130, 190, 250];

@@ -56,6 +56,48 @@ export function saveExplain(id: string, text: string) {
   write('sd-explain', all);
 }
 
+/** Review gaps in days. A missed drill is due again after 1 day, then 3, then 7, then it is done. */
+const DRILL_GAPS = [1, 3, 7] as const;
+
+export interface DrillRecord {
+  /** Time of the last recorded attempt. */
+  last: number;
+  /** Whether that attempt was fully right. */
+  right: boolean;
+  /** Confidence behind the attempt: the one on the first wrong step, or the weakest when all were right. */
+  confidence: Confidence | null;
+  /** When the drill is due again. null: nothing to review. */
+  due: number | null;
+  /** 0 to 2: next gap is DRILL_GAPS[box]. 3: done. */
+  box: 0 | 1 | 2 | 3;
+}
+
+export const loadDrills = () => read<Record<string, DrillRecord>>('sd-drills', {});
+
+/**
+ * Save the first attempt at a drill in this visit. Retries are not recorded, so an instant retry cannot pass a review.
+ * A miss or a guess puts the drill on the review ladder at 1 day. A right answer on a drill that is on the ladder
+ * climbs one rung (3 days, then 7, then done). A right answer on a drill that is not on the ladder stays off it.
+ */
+export function recordDrill(id: string, right: boolean, confidence: Confidence | null, now = Date.now()) {
+  const all = loadDrills();
+  const prev = all[id];
+  const pending = prev !== undefined && prev.due !== null;
+  let box: DrillRecord['box'];
+  if (!right || confidence === 'guess') box = 0;
+  else box = pending ? (Math.min(prev.box + 1, 3) as DrillRecord['box']) : 3;
+  all[id] = { last: now, right, confidence, box, due: box === 3 ? null : now + DRILL_GAPS[box] * DAY };
+  write('sd-drills', all);
+}
+
+/** Ids of drills whose review time has come, most overdue first. */
+export function dueDrills(now = Date.now()): string[] {
+  return Object.entries(loadDrills())
+    .filter(([, r]) => r.due !== null && r.due <= now)
+    .sort((a, b) => a[1].due! - b[1].due!)
+    .map(([id]) => id);
+}
+
 /** Deterministic permutation of 0..n-1 from a string seed (mulberry32 + Fisher-Yates). */
 export function seededOrder(n: number, seed: string): number[] {
   let h = 1779033703;

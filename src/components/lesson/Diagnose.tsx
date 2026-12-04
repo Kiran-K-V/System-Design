@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { seededOrder } from '../../lib/mastery';
+import { recordDrill, seededOrder } from '../../lib/mastery';
 
 interface Step {
   /** Extra facts that appear only for this step (a second card in the same puzzle). */
@@ -55,7 +55,12 @@ export default function Diagnose({ id, title, scenario, facts, steps }: Props) {
                       <button
                         type="button"
                         disabled={pick !== null}
-                        onClick={() => setPicks((p) => p.map((v, i) => (i === si ? orig : v)))}
+                        onClick={() => {
+                          const next = picks.map((v, i) => (i === si ? orig : v));
+                          setPicks(next);
+                          // Only the first attempt counts for review. A retry right after a miss is not recall.
+                          if (attempt === 0 && next.every((v) => v !== null)) recordDrill(id, next.every((v, i) => v === steps[i].answer), null);
+                        }}
                         className={`w-full rounded-md border px-3 py-2 text-left text-sm transition-colors ${
                           state === 'idle'
                             ? 'border-line hover:bg-surface'

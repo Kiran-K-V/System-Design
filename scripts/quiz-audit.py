@@ -7,8 +7,17 @@ Checks every Quiz question in src/content/lessons/**/*.mdx:
 - the correct option index is skewed (answers should spread across positions).
 
 --strict exits 1 when any question is flagged, so it can gate a build later.
+
+Also checks every <Decide> block (design/DECISION_FIRST.md). Structure errors always exit 1:
+- id, title and scenario exist, and the id is unique across the site
+- 3 to 5 limits with unique ids and at least one "must"
+- the first step is a "pick"; every step has 3 or 4 options and an answer in range
+- every option has "why"; every wrong option has "rightWhen"
+- decidingLimit names a real limit; a twist has "change" naming a real limit; an ai-check has "code"
+Answer leaks (the right option is the longest) are listed, and fail only with --strict.
 """
 import glob
+import json
 import re
 import statistics
 import sys
@@ -58,6 +67,152 @@ def questions(path):
             yield qm.group(1), opts, int(om.group(2))
 
 
+def js_to_json(text):
+    """Turn a JS object/array literal (single quotes, bare keys, trailing commas, template strings) into JSON."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "'\"`":
+            j, buf = i + 1, []
+            while j < n and text[j] != c:
+                if text[j] == '\\' and j + 1 < n:
+                    j += 1
+                    buf.append({'n': '\n', 't': '\t'}.get(text[j], text[j]))
+                else:
+                    buf.append(text[j])
+                j += 1
+            out.append(json.dumps(''.join(buf)))
+            i = j + 1
+        elif c.isalpha() or c in '_$':
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in '_$'):
+                j += 1
+            word = text[i:j]
+            k = j
+            while k < n and text[k].isspace():
+                k += 1
+            prev = next((t for t in reversed(out) if t.strip()), '')
+            if k < n and text[k] == ':' and prev in ('{', ','):
+                out.append(json.dumps(word))
+            else:
+                out.append(word)
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    flat = ''.join(out)
+    return re.sub(r',(\s*[\]}])', r'\1', flat)
+
+
+def literal_after(block, name):
+    """The {[...]} or {...} literal after `name=` in a JSX block, as parsed JSON, or None."""
+    m = re.search(r'\b' + name + r'=\{', block)
+    if not m:
+        return None
+    start = m.end()
+    depth, quote, esc = 1, None, False
+    for i in range(start, len(block)):
+        c = block[i]
+        if quote:
+            if esc:
+                esc = False
+            elif c == '\\':
+                esc = True
+            elif c == quote:
+                quote = None
+        elif c in "'\"`":
+            quote = c
+        elif c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return json.loads(js_to_json(block[start:i]))
+    return None
+
+
+def decide_blocks(src):
+    """Yield the text of each <Decide ... /> block. A block closes with a line that is only '/>'."""
+    for m in re.finditer(r'^<Decide\b.*?^/>', src, re.S | re.M):
+        yield m.group(0)
+
+
+def check_decide(path, block, seen_ids):
+    """Return (errors, leaks) for one Decide block."""
+    errors, leaks = [], []
+    attr = lambda n: (re.search(r'\b' + n + r'="([^"]*)"', block) or [None, None])[1]
+    bid = attr('id')
+    where = f'{path.split("lessons/")[-1][:-4]} [{bid}]'
+    for a in ('id', 'title', 'scenario'):
+        if not attr(a):
+            errors.append(f'{where}: missing {a}')
+    if bid in seen_ids:
+        errors.append(f'{where}: duplicate id')
+    seen_ids.add(bid)
+    try:
+        limits, steps = literal_after(block, 'limits'), literal_after(block, 'steps')
+    except json.JSONDecodeError as e:
+        return [f'{where}: cannot parse limits/steps ({e})'], leaks
+    if not isinstance(limits, list) or not isinstance(steps, list):
+        return errors + [f'{where}: limits and steps must be arrays'], leaks
+    ids = [l.get('id') for l in limits]
+    if not 3 <= len(limits) <= 5:
+        errors.append(f'{where}: needs 3 to 5 limits, has {len(limits)}')
+    if len(set(ids)) != len(ids):
+        errors.append(f'{where}: duplicate limit ids')
+    if not any(l.get('kind') == 'must' for l in limits):
+        errors.append(f'{where}: needs at least one must limit')
+    for l in limits:
+        if l.get('kind') not in ('must', 'nice', 'fixed') or not l.get('text'):
+            errors.append(f'{where}: bad limit {l.get("id")}')
+    if not steps or steps[0].get('kind') != 'pick':
+        errors.append(f'{where}: first step must be a pick')
+    for si, st in enumerate(steps, 1):
+        tag = f'{where} step {si}'
+        kind, opts, ans = st.get('kind'), st.get('options', []), st.get('answer')
+        if kind not in ('pick', 'twist', 'ai-check'):
+            errors.append(f'{tag}: bad kind {kind!r}')
+        if not st.get('prompt'):
+            errors.append(f'{tag}: missing prompt')
+        if not 3 <= len(opts) <= 4:
+            errors.append(f'{tag}: needs 3 or 4 options, has {len(opts)}')
+        if not isinstance(ans, int) or not 0 <= ans < len(opts):
+            errors.append(f'{tag}: answer out of range')
+            continue
+        for oi, o in enumerate(opts):
+            if not o.get('text') or not o.get('why'):
+                errors.append(f'{tag}: option {oi} needs text and why')
+            if oi != ans and not o.get('rightWhen'):
+                errors.append(f'{tag}: wrong option {oi} needs rightWhen')
+        if st.get('decidingLimit') not in ids:
+            errors.append(f'{tag}: decidingLimit {st.get("decidingLimit")!r} is not a limit id')
+        if kind == 'twist' and (st.get('change') or {}).get('limitId') not in ids:
+            errors.append(f'{tag}: twist needs change.limitId naming a limit')
+        if kind == 'ai-check' and not st.get('code'):
+            errors.append(f'{tag}: ai-check needs code')
+        lens = [len(o.get('text', '')) for o in opts]
+        others = [l for i, l in enumerate(lens) if i != ans]
+        if others and lens[ans] > max(others):
+            leaks.append(f'{tag}: right option is the longest')
+    return errors, leaks
+
+
+def audit_decide():
+    errors, leaks, count, seen = [], [], 0, set()
+    for path in sorted(glob.glob(LESSONS, recursive=True)):
+        for block in decide_blocks(open(path, encoding='utf-8').read()):
+            count += 1
+            e, l = check_decide(path, block, seen)
+            errors += e
+            leaks += l
+    print(f'decide blocks: {count}')
+    for line in errors:
+        print(f'  ERROR {line}')
+    for line in leaks:
+        print(f'  leak  {line}')
+    return errors, leaks
+
+
 def main():
     rows = []
     for path in sorted(glob.glob(LESSONS, recursive=True)):
@@ -81,7 +236,9 @@ def main():
     print('\nflagged questions:')
     for lesson, text, ans, flags in flagged:
         print(f'  {lesson} [{",".join(flags)}] {text[:72]}')
-    if '--strict' in sys.argv and flagged:
+    print()
+    d_errors, d_leaks = audit_decide()
+    if d_errors or ('--strict' in sys.argv and (flagged or d_leaks)):
         sys.exit(1)
 
 
