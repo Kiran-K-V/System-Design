@@ -13,13 +13,13 @@ import Ai7CredProxy from '../../../../components/anim/lessons/Ai7CredProxy.tsx';
 
 Many useful agents run code. A data agent runs a Python script. A coding agent runs tests and shell commands. A research agent runs a parser on a downloaded file. The model writes the code, and the model reads untrusted text, such as a web page or an issue comment. A hidden instruction in that text can steer the code it writes. The [Tool-calling Protocol](/learn/ai/a3-llm-apis/tool-calling-protocol/) lesson introduced this as prompt injection. Module A10 covers prompt injection.
 
-Now ask where that code runs. If it runs as your service, on your host, with your environment variables, it has your reach. It can read `~/.ssh`. It can open a connection to any address. It can delete files. The model does not need to be malicious. One confused step is enough.
+Now ask where that code runs. If it runs inside the agent service, on the same host, with the same environment variables, it has the full reach of that service. It can read `~/.ssh`. It can open a connection to any address. It can delete files. The model does not need to be malicious. One confused step is enough.
 
 Anthropic's Claude Code sandboxing post makes the point in two sentences. Without network isolation, "a compromised agent could exfiltrate sensitive files like SSH keys". Without filesystem isolation, "a compromised agent could easily escape the sandbox and gain network access". It says "effective sandboxing requires both". You need to close both doors, because each one alone leaves the other open.
 
 ## The naive design: run it next to the app
 
-The first version calls `subprocess.run` in the service, or runs a container that mounts the host's cloud credentials "so tools just work". Both have the same fault. The code inherits whatever the process can reach, which is called **ambient authority**. The agent got no permission on purpose. It got every permission that was lying around.
+The first design runs the code inside the agent service, or in a container that mounts the host's cloud credentials "so tools just work". Both have the same fault. The code inherits whatever the process can reach, which is called **ambient authority**. The agent got no permission on purpose. It got every permission that was lying around.
 
 ## The mechanism: a box, plus a policy
 
@@ -37,9 +37,7 @@ A strong box with a weak policy still leaks. A weak box with a strict policy is 
 - **Process.** Same user, same kernel, same files. No box at all.
 - **Container.** Namespaces and resource limits restrict what a process sees and uses. All containers on a host still share one host kernel. A kernel bug can break out of the box.
 - **gVisor.** A **user-space kernel** written in Go. Its Sentry answers the container's system calls. The gVisor docs say "the Sentry does not pass system calls through to the host kernel". A Gofer process mediates file access. The docs state the cost: "reduced application compatibility and higher per-system call overhead". The docs also state that gVisor "may provide poor performance for system call heavy workloads". It avoids large fixed overheads, so it starts light. It does not implement every system call, so some programs fail.
-- **MicroVM.** A small virtual machine with its own guest kernel behind a hardware boundary. Firecracker uses the Linux Kernel-based Virtual Machine (KVM). Firecracker also adds a jailer, "a second line of defense in case the virtualization barrier is ever compromised". Its site states boot in under 125 ms and under 5 MiB overhead per VM. The site also states up to 150 microVMs created per second per host. These are the vendor's own figures, and the page gives no test conditions. Measure on your hardware.
-
-Derived from the vendor number: 1,000 idle microVMs at no more than 5 MiB each add no more than 5,000 MiB, about 4.9 GiB, of monitor overhead. The guest's own memory is extra.
+- **MicroVM.** A small virtual machine with its own guest kernel behind a hardware boundary. Firecracker uses the Linux Kernel-based Virtual Machine (KVM). Firecracker also adds a jailer, "a second line of defense in case the virtualization barrier is ever compromised". Its site states boot in under 125 ms and under 5 MiB overhead per VM. The site also states up to 150 microVMs created per second per host. These are the vendor's own figures. Treat them as targets and load-test the real workload.
 
 Hosted services package these choices. Modal Sandboxes offer two runtimes. gVisor "provides strong isolation and is suitable for most workloads". VMs "run the Sandbox in a virtual machine with its own Linux kernel". VMs suit work such as running Docker, mounting FUSE filesystems, or nested cgroups. Its GPU sandboxes work only on gVisor. A sandbox has a default maximum lifetime of 5 minutes. The `timeout` can raise that lifetime to 24 hours. E2B is another hosted option. Check E2B's docs for its isolation technology, start time, and timeout.
 
@@ -105,7 +103,7 @@ HTTPS is the locked envelope of the web. It encrypts a request between the progr
 
 There are two ways around this.
 
-- **The program sends to the proxy as a plain request.** The link between the box and the proxy is private and never leaves the platform. The proxy opens the HTTPS connection to the real server and adds the key. Most git and API client libraries let you set the server address (the base URL), so you point them at the proxy.
+- **The program sends to the proxy as a plain request.** The link between the box and the proxy is private and never leaves the platform. The proxy opens the HTTPS connection to the real server and adds the key. Most git and API client libraries let you set the server address (the base URL), so the platform can point them at the proxy.
 - **The proxy opens the envelope.** Every HTTPS server shows a certificate, an ID card that proves its name. The proxy can show its own certificate, and the box is set up to trust it. The proxy then decrypts, adds the key, and encrypts again. This works for any program. The cost: the proxy now sees all traffic in the clear, so it holds a lot of trust.
 
 An allow list that checks only host names does not need either way. The host name is readable on the outside of the envelope.
@@ -135,19 +133,27 @@ The Claude Code docs describe the defaults of its Bash sandbox. They are worth r
 - **Environment variables:** inherited from Claude Code, including any secrets in its environment.
 - **Not covered:** the file tools (Read, Edit, Write), MCP servers, and hooks run outside the sandbox. The sandbox is also off by default.
 
-It builds on Linux bubblewrap and macOS seatbelt. Anthropic reports that, in its internal use, sandboxing "safely reduces permission prompts by 84%". That is the point of a good box: a person approves less (the [Human-in-the-Loop](/learn/ai/a7-agents-prod/human-in-the-loop/) lesson), because the blast radius is small. It is an internal figure from one team. Do not assume your number.
+It builds on Linux bubblewrap and macOS seatbelt. Anthropic reports that, in its internal use, sandboxing "safely reduces permission prompts by 84%". That is the point of a good box: a person approves less (the [Human-in-the-Loop](/learn/ai/a7-agents-prod/human-in-the-loop/) lesson), because the blast radius is small. It is an internal figure from one team, so measure the effect on the real workflow before quoting it.
 
 Notice the lesson inside the defaults. A write-only box still lets code read `~/.ssh`, and the network rule is what stops the key from leaving. Closing one door was not enough. You must set read rules, not only write rules.
 
 ## Choosing
 
-This is a rule of thumb. It encodes the facts above and nothing more.
+Two questions pick the box. Who wrote the code? Who else shares the host?
+
+1. **The team wrote it and it runs on a dev machine.** An OS sandbox is enough. The cost is the shared kernel, and the risk is one person's own machine.
+2. **The code is trusted but runs on shared servers.** A container is the cheap step up, and it still shares the host kernel.
+3. **The model wrote it.** Use gVisor if the code makes few system calls. Use a microVM if it needs a full Linux or makes many.
+4. **Tenants or strangers wrote it.** Use a microVM. A kernel bug must not cross from one customer to the next.
+5. **No team to run boxes.** Use a hosted sandbox service, and accept its limits on lifetime and egress.
+
+The policy from the section above stays the same in every case. Only the box changes.
 
 ## Trade-offs
 
 | Box | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Process plus OS sandbox | Cheapest, fast, no new service | Shared host kernel | Your own code on a dev machine |
+| Process plus OS sandbox | Cheapest, fast, no new service | Shared host kernel | Code the team wrote, on a dev machine |
 | Container | Easy tooling | Shared host kernel | Trusted code, low risk |
 | gVisor | A user-space kernel with no large fixed overhead | Per-call cost, some programs fail | Model-written code, light on system calls |
 | MicroVM | Own kernel, hardware boundary | Image to build, memory per VM | Untrusted tenants, or full Linux needed |
@@ -210,7 +216,7 @@ Do not say "we run it in Docker" as if that were a full answer. A container shar
         'Whether the VM is behind a hardware boundary',
       ],
       answer: 1,
-      explain: 'The overhead figure covers the monitor only. The guest still needs its own memory for the code it runs, and that is usually the larger part. The vendor figure also comes without test conditions, so measure on your hardware.',
+      explain: 'The overhead figure covers the monitor only. The guest still needs its own memory for the code it runs, and that is usually the larger part. The vendor figure is a target, so load-test the real workload.',
     },
     {
       q: 'Model-written code in a sandbox runs env and prints every variable to the log. Which design leaves nothing useful in that log?',
