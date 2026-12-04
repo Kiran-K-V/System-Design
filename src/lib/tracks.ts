@@ -128,6 +128,13 @@ export function levelOf(track: TrackId, moduleIndex: number): 'Beginner' | 'Inte
 /** URL of a track home. */
 export const trackHref = (track: TrackId) => `${BASE}/learn/${track}/`;
 
+/** URL of the drills page, optionally filtered to one track and one part of it. */
+export const drillsHref = (track?: TrackId, part?: number) =>
+  `${BASE}/drills/${track ? `?track=${track}${part === undefined ? '' : `&part=${part}`}` : ''}`;
+
+/** Index of the part that holds a module, or -1. */
+export const partOf = (track: TrackId, moduleIndex: number) => tracks[track].parts.findIndex((p) => p.modules.includes(moduleIndex));
+
 /** URL of a lesson page. The only place that builds one. AI ids lose their `ai/` prefix in the URL. */
 export function lessonHref(id: string): string {
   return trackOf(id) === 'ai' ? `${BASE}/learn/ai/${id.slice(3)}/` : `${BASE}/learn/backend/${id}/`;

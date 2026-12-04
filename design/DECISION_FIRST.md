@@ -1,6 +1,6 @@
 # Decision-first plan
 
-Status: plan v2, 2026-12-04. Phases 0, 1, 2 and 3 built the same day. Revised after review: no confidence step, no "fixed" limit kind. Pilot tests by the user (2.4) and fixes from them (3.1) are still open.
+Status: plan v2, 2026-12-04. Phases 0, 1, 2, 3, 5 and 6 built the same day. Phase 4 in progress. Revised after review: no confidence step, no "fixed" limit kind. Pilot tests by the user (2.4) and fixes from them (3.1) are still open.
 Owner: orchestrator (main session). Workers draft content only after the pilot passes.
 The implementation checklist is in section 12.
 
@@ -272,11 +272,11 @@ The site has no analytics. Use local signals and direct tests.
 - [ ] 4.4 Spot check 1 in 5 blocks cold.
 
 ### Phase 5: Drills page
-- [ ] 5.1 `src/pages/drills.astro`: build-time bank of all Decide and Diagnose blocks (shared with the hub's bank code).
-- [ ] 5.2 Filters (track, part, type) and tabs (All, Due, Missed) from `sd-drills`.
-- [ ] 5.3 Each Part checkpoint on the track home links to `/drills/` filtered to that part.
-- [ ] 5.4 Add `/drills/` to the site nav.
+- [x] 5.1 `src/pages/drills.astro`: build-time bank of all Decide and Diagnose blocks (shared with the hub's bank code).
+- [x] 5.2 Filters (track, part, type) and tabs (All, Due, Missed) from `sd-drills`.
+- [x] 5.3 Each Part checkpoint on the track home links to `/drills/` filtered to that part.
+- [x] 5.4 Add `/drills/` to the site nav.
 
 ### Phase 6: Syntax audit
-- [ ] 6.1 Worker sweep: list every code block over 15 lines and every config or flag walkthrough, with file and line.
-- [ ] 6.2 Main session cuts each one to the idea it shows, or states the design reason to keep it.
+- [x] 6.1 Sweep: 132 fenced blocks, 23 over 15 lines in 16 files (a script was enough, no workers). Result: 20 left over 15 lines.
+- [x] 6.2 Cut: second vendor JSON in `structured-output`, token-exchange request code in `agent-identity-oauth`. Trimmed: `agents-as-graphs`, `prompt-optimization`. Design reason added in the lead-in: `agent-loop`, `agentic-filesystem`, `computer-browser-use`, `agent-ux`. The rest are copy-in templates (md/text checklists, specs) or wire-format examples that already say what to notice.

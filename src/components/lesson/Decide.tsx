@@ -130,7 +130,7 @@ export default function Decide({ id, title, scenario, limits, steps, worked = fa
   };
 
   return (
-    <div className="not-prose my-6 rounded-xl border border-line p-4" role="group" aria-label={`Decide: ${title}`} data-pagefind-ignore onKeyDown={onKey}>
+    <div id={id} className="not-prose my-6 scroll-mt-24 rounded-xl border border-line p-4" role="group" aria-label={`Decide: ${title}`} data-pagefind-ignore onKeyDown={onKey}>
       <p className="font-mono text-[12px] uppercase tracking-wide text-muted">Decide · {title}</p>
       <p className="mt-2 font-medium">{scenario}</p>
 
