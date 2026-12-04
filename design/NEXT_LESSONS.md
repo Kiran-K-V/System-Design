@@ -185,12 +185,12 @@ All lessons written, check and scratch build pass, sweep is clean at both widths
 
 ## Decide blocks (2026-12-04)
 
-A `Decide` is a requirement-first drill: the reader reads limits, states a confidence, picks a design, then sees why every option wins or loses here. Component: `src/components/lesson/Decide.tsx`. Plan and rationale: `design/DECISION_FIRST.md`. Import with a relative path and use `client:visible`. The block must end with a line that is only `/>` (the audit and the home puzzle bank both read it).
+A `Decide` is a requirement-first drill: the reader reads the limits, picks a design, then sees why every option wins or loses here. Component: `src/components/lesson/Decide.tsx`. Plan and rationale: `design/DECISION_FIRST.md`. Import with a relative path and use `client:visible`. The block must end with a line that is only `/>` (the audit and the home puzzle bank both read it).
 
 Write each block with props in this order: `id`, `title`, `scenario` (plain double-quoted strings, no inner double quotes), then `limits`, `steps`, and optionally `worked`.
 
 1. **Requirement.** `scenario` is 1 to 3 sentences about a real product. No term the lesson has not taught. The kid test applies.
-2. **Limits.** 3 to 5. Kinds: `must`, `nice`, `fixed`. At least one `must`. Each step names one `decidingLimit`: the limit that separates the right option from its closest rival. Name it before you write the options.
+2. **Limits.** 3 to 5. Kinds: `must` and `nice` only. At least one `must`. Put context the reader needs (for example a managed queue is available) in the scenario. Do not add team size or other background that decides nothing. Each step names one `decidingLimit`: the limit that separates the right option from its closest rival. Name it before you write the options.
 3. **Options.** 3 or 4 per step. Each is a real design some team would ship. Every wrong option has `rightWhen`: the situation where it would be the right choice. If you cannot write one, replace the option.
 4. **`why` text.** 1 to 3 sentences, design terms only. Never refer to another option by letter or position: the order is shuffled per attempt. Numbers policy applies: no number carries the answer.
 5. **Twist.** Add one `twist` step. It changes exactly one limit (`change: { limitId, text }`). About 1 in 3 twists across a module should have the old design as the right answer. Options are full designs, never "keep" or "switch".

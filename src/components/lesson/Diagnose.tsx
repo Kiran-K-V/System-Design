@@ -59,7 +59,7 @@ export default function Diagnose({ id, title, scenario, facts, steps }: Props) {
                           const next = picks.map((v, i) => (i === si ? orig : v));
                           setPicks(next);
                           // Only the first attempt counts for review. A retry right after a miss is not recall.
-                          if (attempt === 0 && next.every((v) => v !== null)) recordDrill(id, next.every((v, i) => v === steps[i].answer), null);
+                          if (attempt === 0 && next.every((v) => v !== null)) recordDrill(id, next.every((v, i) => v === steps[i].answer));
                         }}
                         className={`w-full rounded-md border px-3 py-2 text-left text-sm transition-colors ${
                           state === 'idle'

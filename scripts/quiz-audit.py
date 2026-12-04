@@ -163,7 +163,7 @@ def check_decide(path, block, seen_ids):
     if not any(l.get('kind') == 'must' for l in limits):
         errors.append(f'{where}: needs at least one must limit')
     for l in limits:
-        if l.get('kind') not in ('must', 'nice', 'fixed') or not l.get('text'):
+        if l.get('kind') not in ('must', 'nice') or not l.get('text'):
             errors.append(f'{where}: bad limit {l.get("id")}')
     if not steps or steps[0].get('kind') != 'pick':
         errors.append(f'{where}: first step must be a pick')

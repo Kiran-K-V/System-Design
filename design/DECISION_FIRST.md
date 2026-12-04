@@ -1,6 +1,6 @@
 # Decision-first plan
 
-Status: plan v2, 2026-12-04. Phases 1, 2 and 3 built the same day. Pilot tests by the user (2.4) and fixes from them (3.1) are still open.
+Status: plan v2, 2026-12-04. Phases 0, 1, 2 and 3 built the same day. Revised after review: no confidence step, no "fixed" limit kind. Pilot tests by the user (2.4) and fixes from them (3.1) are still open.
 Owner: orchestrator (main session). Workers draft content only after the pilot passes.
 The implementation checklist is in section 12.
 
@@ -35,11 +35,9 @@ Item 3 is the important one. Someone who can recall facts can do 1 and 2. Only s
 | Retrieval practice | Pulling an idea out of memory makes it stick better than reading it again. | The learner picks before any explanation appears. Nothing is revealed early. |
 | Transfer through variation | A skill transfers only if it was practised in more than one setting. | Every Decide block has a **twist**: one requirement changes, and the right answer may change with it. |
 | Explained wrong answers | Wrong options built from real misconceptions teach the most. | Every option gets its own explanation. Each wrong option must be right somewhere else, and the explanation says where. |
-| Calibration | Learners should know how sure they are, not only whether they are right. | Reuse the Sure / Think / Guess step and `POINTS` from `src/lib/mastery.ts`. |
 | Worked example, then fading | Show one full solution first, then hand more of the work to the learner. | The first Decide in a module can show step 1 solved, with the reasoning. Later blocks do not. |
 | Interleaving | Mixing topics in practice beats doing one topic in a block. | The daily puzzle draws from Decide and Diagnose across all lessons. The drills page has a "mixed" mode. |
-| Spacing | Reviewing after a gap beats reviewing straight away. | A missed or guessed drill is due again after 1, 3 and 7 days. The drills page shows a "Due" list. |
-| Self-explanation | Saying why in your own words builds understanding. | A wrong "Sure" pick asks for a one-line reason, as QuestionCard already does. |
+| Spacing | Reviewing after a gap beats reviewing straight away. | A missed drill is due again after 1, 3 and 7 days. The drills page shows a "Due" list. |
 
 **Rule for every drill: there is no universally best answer.** The requirement decides. If an option is never right, delete it.
 
@@ -67,13 +65,10 @@ File: `src/components/lesson/Decide.tsx`. Same house style as `Diagnose.tsx`: th
 │                                                          │
 │ ┌ Limits ─────────────────────────────────────────────┐ │
 │ │ ● Must    A payment is never charged twice          │ │  must-haves first
-│ │ ● Must    Steady load that one database can carry   │ │
 │ │ ○ Nice    Order history loads fast                  │ │  nice-to-haves after
-│ │ ◆ Fixed   Team of 3, one cloud region               │ │  fixed context
 │ └─────────────────────────────────────────────────────┘ │
 │                                                          │
 │ 1/2  Which design fits best?                             │
-│ How sure?  [Sure] [Think] [Guess]                        │
 │ ┌──────────────────────────────────────────────────────┐ │
 │ │ A  One Postgres primary, idempotency key per payment │ │
 │ │ B  Cassandra, write to any node                      │ │
@@ -132,12 +127,12 @@ After the pick, the deciding limit is highlighted in the Limits box. That teache
 
 ### 5.4 Interaction rules
 
-- Commit before reveal: confidence first, then the pick, as in QuestionCard.
+- Commit before reveal: the reader picks before any reason shows.
 - One step visible at a time. Earlier steps stay above, read-only.
 - Options shuffle per attempt (`seededOrder`). "Try again" reshuffles.
 - End summary: "Clean call" or "1 of 2 right", plus the deciding limit of each step in one line.
 - Mobile (375 px): the Limits box stacks above the question. Option buttons are at least 44 px high.
-- Keyboard: 1 to 4 picks an option. S, T and G set confidence. Keys work only while the card has focus.
+- Keyboard: 1 to 4 picks an option. Keys work only while the card has focus.
 - Screen readers: the card is a `role="group"` labelled by its title. The reveal text goes to an `aria-live="polite"` region.
 - `data-pagefind-ignore` on the card, so answers stay out of search.
 - Colour is never the only signal. Every state also shows ✓, ✗ or –.
@@ -146,7 +141,7 @@ After the pick, the deciding limit is highlighted in the Limits box. That teache
 ### 5.5 Props
 
 ```ts
-interface Limit { id: string; kind: 'must' | 'nice' | 'fixed'; text: string }
+interface Limit { id: string; kind: 'must' | 'nice'; text: string }
 interface DecideOption { text: string; why: string; rightWhen?: string }
 interface DecideStep {
   kind: 'pick' | 'twist' | 'ai-check';
@@ -166,10 +161,10 @@ interface Props {
 
 ### 5.6 Drill store
 
-Today no drill saves its result: Diagnose keeps state only in memory, and the daily puzzle is one date-hashed pick that links to its lesson. Spacing, the "Due" list and calibration need a store.
+Today no drill saves its result: Diagnose keeps state only in memory, and the daily puzzle is one date-hashed pick that links to its lesson. Spacing, the "Due" list need a store.
 
-- New key `sd-drills` in `src/lib/mastery.ts`: `{ [drillId]: { last: number; right: boolean; confidence: Confidence | null; due: number; box: 0 | 1 | 2 | 3 } }`.
-- Box steps: miss or guess resets to box 0 (due in 1 day). A right pick moves up one box: 1 day, 3 days, 7 days, then done.
+- New key `sd-drills` in `src/lib/mastery.ts`: `{ [drillId]: { last: number; right: boolean; due: number | null; box: 0 | 1 | 2 | 3 } }`.
+- Box steps: a miss resets to box 0 (due in 1 day). A right pick moves up one box: 1 day, 3 days, 7 days, then done.
 - Drill id: the block's own `id` prop (for example `queues-booking-email`). It is unique across the site and stable if blocks move. The hub's `lessonId#index` key stays separate.
 - `Diagnose.tsx` also writes to this store, so both drill types share spacing.
 - Read and write only in effects or handlers, never during render (the rule at the top of `mastery.ts`).
@@ -218,7 +213,6 @@ Each phase ends with a check. Do not start the next phase until the check passes
 The site has no analytics. Use local signals and direct tests.
 
 - **Pilot test.** 2 or 3 engineers do the pilot blocks cold and think aloud. Watch for options they call obviously wrong (too easy), confusion about the limits (bad requirement), and right answers they cannot explain (guessing).
-- **Calibration (from `sd-drills`).** "Sure" picks should be right much more often than "Guess" picks. If not, the explanations do not teach the deciding limit.
 - **Twist recovery.** A learner who misses step 1 should mostly get the twist right. That shows the step 1 reveal teaches.
 
 ## 10. Risks
@@ -242,19 +236,20 @@ The site has no analytics. Use local signals and direct tests.
 ## 12. Implementation checklist
 
 ### Phase 0: Messaging
-- [ ] 0.1 Hero headline and subline in `src/pages/index.astro`.
-- [ ] 0.2 Why band in `src/pages/index.astro`: calculator comparison, 5 outcomes, link to a live Decide.
-- [ ] 0.3 Review track taglines and the "Building with AI" part text in `src/lib/tracks.ts`.
-- [ ] 0.4 Update the meta description in `src/layouts/Layout.astro` if it repeats the old pitch.
+- [x] 0.1 Hero headline and subline in `src/pages/index.astro`.
+- [x] 0.2 Why band in `src/pages/index.astro`: calculator comparison, 5 outcomes, link to a live Decide.
+- [x] 0.3 Review track taglines and the "Building with AI" part text in `src/lib/tracks.ts`.
+- [x] 0.4 Update the meta description in `src/layouts/Layout.astro` if it repeats the old pitch. (Also the page title and OG alt text. The `og.png` image is an old "Groundwork" design and was left alone.)
 
 ### Phase 1: Component and store
-- [x] 1.1 `sd-drills` store in `src/lib/mastery.ts`: types, `loadDrills`, `recordDrill(id, right, confidence)`, `dueDrills(now)`, box steps 1/3/7 days.
-- [x] 1.2 `src/components/lesson/Decide.tsx`: limits box, confidence step, pick, per-option reveal with `rightWhen`, deciding-limit highlight.
+- [x] 1.1 `sd-drills` store in `src/lib/mastery.ts`: types, `loadDrills`, `recordDrill(id, right)`, `dueDrills(now)`, box steps 1/3/7 days.
+- [x] 1.2 `src/components/lesson/Decide.tsx`: limits box, pick, per-option reveal with `rightWhen`, deciding-limit highlight.
 - [x] 1.3 Twist step: changed-limit tag, "keep" support.
 - [x] 1.4 AI-check step: mono code block, design-only options.
 - [x] 1.5 `worked` mode: step 1 shown solved.
 - [x] 1.6 End summary and "Try again" with reshuffle.
 - [x] 1.7 Accessibility: group label, `aria-live` reveal, focus-scoped keys, symbols beside colour.
+- [x] 1.11 Removed the confidence step (Sure / Think / Guess) and the "fixed" limit kind after review. Limits are must or nice only.
 - [x] 1.8 Mobile layout at 375 px; 44 px option buttons.
 - [x] 1.9 `Diagnose.tsx` calls `recordDrill` when finished.
 - [x] 1.10 Daily puzzle in `src/pages/index.astro`: add `Decide` to the bank regex, kind label, empty-state text.

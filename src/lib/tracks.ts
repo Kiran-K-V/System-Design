@@ -37,7 +37,7 @@ export const tracks: Record<TrackId, Track> = {
     id: 'backend',
     name: 'Backend System Design',
     short: 'Backend',
-    tagline: 'How real systems stay fast, correct and up, from one machine to planet scale.',
+    tagline: 'How real systems stay fast, correct and up, and how to choose between the designs that get them there.',
     outline: syllabus,
     numberPrefix: '',
     parts: [
@@ -67,9 +67,9 @@ export const tracks: Record<TrackId, Track> = {
         next: 'Teach a design to someone else. That is the real test.' },
     ],
     bullets: [
-      'Size a system on the back of an envelope.',
-      'Pick the database and say why.',
-      'Survive a failure you did not plan for.',
+      'Pick the database and say which limit decided it.',
+      'Find the cause when a system fails.',
+      'Spot the flaw in a design an agent proposes.',
     ],
     levels: [1, 5],
   },
@@ -77,7 +77,7 @@ export const tracks: Record<TrackId, Track> = {
     id: 'ai',
     name: 'AI System Design',
     short: 'AI',
-    tagline: 'How to build with models: APIs, context, retrieval, agents, evals and safety, in production.',
+    tagline: 'How to build with models and judge what they produce: APIs, context, retrieval, agents, evals and safety, in production.',
     outline: aiSyllabus,
     numberPrefix: '',
     parts: [
@@ -107,7 +107,7 @@ export const tracks: Record<TrackId, Track> = {
         next: 'Go deeper in the area your role needs.' },
     ],
     bullets: [
-      'Call a model from your code, and price each request.',
+      'Choose between a workflow and an agent, and say why.',
       'Build retrieval that finds the right page.',
       'Ship an agent you can evaluate and trust.',
     ],
