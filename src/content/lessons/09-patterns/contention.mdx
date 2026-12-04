@@ -9,6 +9,7 @@ import Diagnose from '../../../components/lesson/Diagnose.tsx';
 import PatternsBuildsOn from '../../../components/anim/lessons/PatternsBuildsOn.tsx';
 import ContentionRace from '../../../components/anim/lessons/ContentionRace.tsx';
 import ContentionFencing from '../../../components/anim/lessons/ContentionFencing.tsx';
+import Decide from '../../../components/lesson/Decide.tsx';
 
 ## The problem
 
@@ -136,6 +137,114 @@ PostgreSQL has a lighter option inside one database: **advisory locks**. They ar
 | Hold with TTL | No long lock, good user flow | Expiry logic, seats hidden by abandoned holds | Multi-minute checkout |
 | Queue per key | No race, clear order | Async answer, one-worker ceiling per key | Hot key, work can wait |
 | Distributed lock | Works across machines | Pauses and clock problems, needs fencing | Cross-service mutual exclusion |
+
+## Make the call
+
+Use the table on a real requirement. Read the limits first. Then pick.
+
+<Decide
+  client:visible
+  id="contention-seat-checkout"
+  title="Seat checkout"
+  scenario="A ticket site lets a buyer pick a seat, then enter a card and pass a bank check. Payment takes a few minutes. All seats live in one database."
+  limits={[
+    { id: 'c1', kind: 'must', text: 'A seat is never sold twice, even when two buyers pick it at the same moment.' },
+    { id: 'c2', kind: 'must', text: 'A buyer who picked a seat keeps it for the minutes that payment takes.' },
+    { id: 'c3', kind: 'must', text: 'Other buyers see a seat that is being paid for as taken at once, and pick another. They do not wait on it.' },
+    { id: 'c4', kind: 'nice', text: 'A seat that a buyer walks away from goes back on sale soon.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'How should the site reserve the seat while the buyer pays?',
+      decidingLimit: 'c3',
+      answer: 2,
+      options: [
+        {
+          text: 'Lock the seat row with SELECT FOR UPDATE when the buyer picks it, and release the lock after payment',
+          why: 'The lock does keep the seat, but it ties up a database connection for minutes, and every other buyer who touches that row waits behind it.',
+          rightWhen: 'The transaction is short, conflicts are frequent, and everything happens in one database.',
+        },
+        {
+          text: 'Reserve nothing while buyers pay. At the end, update the seat only if its version is unchanged',
+          why: 'Nothing is held, so two buyers can both pay for one seat. The slower buyer finds the seat gone only at the very end, and loses the seat they picked.',
+          rightWhen: 'Conflicts are rare, so a lost race is a small cost.',
+        },
+        {
+          text: 'Write a hold with the buyer and an end time, in one atomic write. Payment then confirms the hold into a booking',
+          why: 'Only one buyer can win the atomic write. The record shows the seat as taken at once, no database lock stays open during payment, and the expiry time frees the seat if the buyer leaves.',
+        },
+        {
+          text: 'Send every request for a seat to one queue line. One worker handles that line in order, and tells each buyer the result later',
+          why: 'There is no race, and the arrival order decides the winner. But the answer comes late, and a hot seat runs at the speed of one worker, so buyers wait to learn whether they got it.',
+          rightWhen: 'One key is very hot and the answer can come later.',
+        },
+      ],
+    },
+    {
+      kind: 'twist',
+      prompt: 'Which design fits now?',
+      change: { limitId: 'c4', kind: 'must', text: 'A seat that a buyer walks away from goes back on sale within minutes, with no manual step.' },
+      decidingLimit: 'c4',
+      answer: 0,
+      options: [
+        {
+          text: 'Write the hold with an expiry time. The next buyer\'s atomic write takes the seat once it has passed',
+          why: 'The seat frees itself when the time passes, so nobody has to clean up after a buyer who left. The hold is still an atomic write, so a seat still cannot be sold twice.',
+        },
+        {
+          text: 'Write the hold with no expiry time. It ends only when the buyer pays or presses the cancel button',
+          why: 'Pay and cancel are the only ways it ends, so a buyer who closes the tab leaves the seat hidden from everyone.',
+          rightWhen: 'A person always finishes or cancels, such as an agent at a sales counter.',
+        },
+        {
+          text: 'Write the hold with an expiry time, and free expired holds only with a cleanup job that runs each night',
+          why: 'The hold has an expiry, but nothing acts on it until the job runs, so an abandoned seat stays hidden for hours.',
+          rightWhen: 'The event sells over many days, and an overnight delay is fine.',
+        },
+        {
+          text: 'Put every buyer for the seat in one line, and let each wait until the one ahead has finished paying',
+          why: 'The seat is never sold twice. But every other buyer waits on the seat, and the third limit asks that they pick another.',
+          rightWhen: 'One very hot seat, and buyers accept waiting for an answer.',
+        },
+      ],
+    },
+    {
+      kind: 'ai-check',
+      prompt: 'An AI agent wrote this function to take one unit of limited stock. What is the most serious problem?',
+      code: `def take_one(item_id):
+    row = db.query_one("SELECT units_left FROM stock WHERE id = %s", item_id)
+    if row.units_left > 0:
+        db.execute("UPDATE stock SET units_left = %s WHERE id = %s",
+                   row.units_left - 1, item_id)
+        return True
+    return False`,
+      decidingLimit: 'c1',
+      answer: 1,
+      options: [
+        {
+          text: 'The two statements are not wrapped in one transaction, and that alone is the problem',
+          why: 'At the default Read committed level, two transactions can still both read one unit left. A transaction alone does not close the gap between the read and the write.',
+          rightWhen: 'The level is Repeatable read, where the second writer fails with an error and retries.',
+        },
+        {
+          text: 'The read and the write are separate steps, so two requests can both see one unit left and take it',
+          why: 'Any read, decide, write sequence has this gap. The check and the change must be one step, such as an UPDATE with a condition on the count.',
+        },
+        {
+          text: 'The function does not hold a lock on the row for the whole checkout, from the first click to the charge',
+          why: 'A lock held through a slow call makes every other buyer queue behind it. Not holding one is not the flaw.',
+          rightWhen: 'The lock covers only a short read and write, with no slow call inside it.',
+        },
+        {
+          text: 'The function returns True or False for sold out, instead of raising an error',
+          why: 'A returned flag is a fine way to say sold out. The bug is in how the count is changed.',
+          rightWhen: 'Callers must tell sold out apart from a crash, and an error type carries that.',
+        },
+      ],
+    },
+  ]}
+/>
 
 ## Interview lens
 

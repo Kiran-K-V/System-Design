@@ -9,6 +9,7 @@ import Diagnose from '../../../components/lesson/Diagnose.tsx';
 import PatternsBuildsOn from '../../../components/anim/lessons/PatternsBuildsOn.tsx';
 import MultiStepSaga from '../../../components/anim/lessons/MultiStepSaga.tsx';
 import MultiStepStyles from '../../../components/anim/lessons/MultiStepStyles.tsx';
+import Decide from '../../../components/lesson/Decide.tsx';
 
 ## The problem
 
@@ -138,6 +139,106 @@ Do not say "roll back the database". The earlier steps already committed in othe
 <Callout type="deep" title="Why sagas are not ACID">
 Atomicity is replaced by "eventually all steps done or all compensated." Consistency holds at the end, not during. Isolation is gone: another request can read the PENDING order or try to spend the same stock. Durability is per step. Common fixes for the missing isolation are a status field that acts as a soft lock. A second fix orders the steps so the scarce resource is claimed first. They reduce the problem. They do not remove it.
 </Callout>
+
+## Make the call
+
+Use the table on a real requirement. Read the limits first. Then pick.
+
+<Decide
+  client:visible
+  id="multi-step-order-saga"
+  title="Order across three services"
+  scenario="A shop places an order in three steps. The order service records it, the payment service charges the card, and the inventory service reserves the item. Each service has its own database."
+  limits={[
+    { id: 'm1', kind: 'must', text: 'If the item cannot be reserved after the card was charged, the customer gets a refund.' },
+    { id: 'm2', kind: 'must', text: 'If a process dies between two steps, the order still moves on from where it stopped.' },
+    { id: 'm3', kind: 'must', text: 'Each service keeps its own database, and the card processor never joins a shared transaction.' },
+    { id: 'm4', kind: 'nice', text: 'Support can see which step each order has reached.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'How should the three steps be tied together?',
+      decidingLimit: 'm2',
+      answer: 1,
+      options: [
+        {
+          text: 'One distributed transaction across the three databases, run by a coordinator that asks each one to prepare, and then tells each one to commit',
+          why: 'It commits all or none. But each participant holds its locks while it waits for the coordinator, and a card processor will not join it.',
+          rightWhen: 'There are a few databases you control, and every party can join.',
+        },
+        {
+          text: 'Each service commits its step and an event record together. A relay publishes it, and a later failure triggers a retried refund',
+          why: 'Every step is a local transaction, so no service waits on the locks of another. The saved event record survives a crash, and a failed step triggers a new action that undoes the effect of an earlier one.',
+        },
+        {
+          text: 'One request handler calls the three services in order and retries each call. If the handler dies, the order simply stays as it was',
+          why: 'It is simple to write. But when the handler dies, nothing records how far the order got, so a charged card may never get its item.',
+          rightWhen: 'Orders are rare, and support fixes half-done ones by hand.',
+        },
+        {
+          text: 'Put the order, payment, and inventory tables in one shared database, so that a single transaction covers every step of an order',
+          why: 'One transaction covers all three tables. But the services no longer own their data, so one team cannot change its tables without asking the others, and the card processor stays outside it.',
+          rightWhen: 'The system is small and one team owns every table.',
+        },
+      ],
+    },
+    {
+      kind: 'twist',
+      prompt: 'Which design fits now?',
+      change: { limitId: 'm4', kind: 'must', text: 'Support can see in one place, right now, which step each order has reached, without reading logs from several services.' },
+      decidingLimit: 'm4',
+      answer: 0,
+      options: [
+        {
+          text: 'One orchestrator service tells each service its step, then records where the order stands in its own database',
+          why: 'The flow lives in one place, and the record survives a crash. Support reads the state of any order there, and the saga resumes after a restart.',
+        },
+        {
+          text: 'The services react to each other\'s events with no central service, and each one publishes the result of its own step',
+          why: 'There is no central point of failure. But the flow exists only as a web of subscriptions, so finding a stuck order means reading logs from several services.',
+          rightWhen: 'The flow has two or three steps with little branching.',
+        },
+        {
+          text: 'One orchestrator service tells each service its step, and keeps the state of each order only in its own memory',
+          why: 'The flow is in one place. But a crash of the orchestrator loses the state of every order it was running.',
+          rightWhen: 'The flow is short and every order can safely be started again from the first step.',
+        },
+      ],
+    },
+    {
+      kind: 'ai-check',
+      prompt: 'An AI agent wrote the first step of the order saga below. What is the most serious problem?',
+      code: `def create_order(order):
+    with db.transaction():
+        db.insert("orders", order)
+    broker.publish("order.created", {"id": order.id})`,
+      decidingLimit: 'm2',
+      answer: 2,
+      options: [
+        {
+          text: 'The order insert is wrapped in a database transaction although it writes only a single row, which is needless',
+          why: 'A transaction around one local insert is harmless. Each saga step is a local transaction.',
+          rightWhen: 'The step writes more than one row that must commit together.',
+        },
+        {
+          text: 'The step has no refund to run in case a later step fails afterwards, so a charged card stays charged',
+          why: 'This is the first step, so no earlier effect needs undoing. Refunds belong to steps that come after a charge.',
+          rightWhen: 'The step comes after a charge or another effect that must be undone.',
+        },
+        {
+          text: 'Insert and publish are two writes, so a crash between them saves the order and never announces it',
+          why: 'This is the dual-write problem. The event record must be saved in the same local transaction as the order, and a relay publishes it from there.',
+        },
+        {
+          text: 'The next service may receive the very same event twice from the relay, and then repeat its own work',
+          why: 'A repeat is possible with any relay, and the next step is built to skip a repeat. It is not a flaw of this step.',
+          rightWhen: 'The next service has no way to spot a repeat, so a repeat would double its effect.',
+        },
+      ],
+    },
+  ]}
+/>
 
 ## Check yourself
 
