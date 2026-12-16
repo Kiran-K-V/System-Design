@@ -1,4 +1,4 @@
-/** Capacity and cost arithmetic for lesson A2.7. Output tokens only, as in lesson A0.4. Pure functions. */
+/** Capacity and cost arithmetic for lesson A2.7. Output tokens only, as in lesson A0.5. Pure functions. */
 
 export const HOURS_PER_MONTH = 730;
 /** Listed throughput in the E2E Networks row. It counts prompt plus output tokens (35.04 x 256 = 8,970, about 8,399). */

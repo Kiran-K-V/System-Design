@@ -8,6 +8,7 @@ export const aiSyllabus: ModuleOutline[] = [
     slug: 'ai/a0-orientation',
     title: 'Orientation',
     lessons: [
+      { slug: 'how-ai-got-here', title: 'How AI Got Here' },
       { slug: 'how-ai-interviews-differ', title: 'How AI Design Interviews Differ' },
       { slug: 'ai-design-method', title: 'The AI Design Method' },
       { slug: 'probabilistic-components', title: 'Probabilistic Components' },

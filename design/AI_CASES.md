@@ -13,7 +13,7 @@ Read `design/NEXT_LESSONS.md` and `design/AI_LESSONS.md` first. Every rule there
 
 1. **The problem** (one paragraph: the pain, then what makes this hard).
 2. **Requirements and the quality bar.** Functional, out of scope, and non-functional in words (fast, cheap, correct), with a number only when it sets the bar. Say which metric is the bar and how it is measured.
-3. **Eval plan.** Before any design (A0.2 method: eval is step 2). Offline set, online signals, the slice that matters.
+3. **Eval plan.** Before any design (A0.3 method: eval is step 2). Offline set, online signals, the slice that matters.
 4. **Budgets.** Which stage dominates latency and cost, and why. No arithmetic walk; state the conclusion. Latency per stage and dollars per request. Live prices only, with provider, model, unit, price, "as of 2026-10-19" and the pricing page URL. Fetch the page yourself. If you cannot load a price, leave the number out.
 5. **Core entities and API.** Short.
 6. **A naive design and where it breaks.** Show the failure as a story.
