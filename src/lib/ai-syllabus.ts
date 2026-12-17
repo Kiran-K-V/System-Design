@@ -180,7 +180,9 @@ export const aiSyllabus: ModuleOutline[] = [
       { slug: 'speech-pipeline', title: 'Speech Pipeline and Voice Agent Latency Budget' },
       { slug: 'diffusion-serving', title: 'Diffusion Serving Cost and Latency' },
       { slug: 'video-gen', title: 'Video Generation' },
-      { slug: 'media-evals', title: 'Evals for Generated Media' },
+      { slug: 'media-evals', title: 'Evals for Generated Images' },
+      { slug: 'video-evals', title: 'Evals for Generated Video' },
+      { slug: 'voice-evals', title: 'Evals for Voice Agents' },
     ],
   },
   {

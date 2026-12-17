@@ -1,0 +1,403 @@
+---
+summary: 'Video adds time to every image problem: flicker, drift, motion amount, physics and sound sync. Set-level distance scores favor frame quality over motion, and a static clip can win a consistency score. Score each dimension on its own, read motion amount beside consistency, and pair a frame-sampling judge with full-frame checks. Humans vote in synced pairs. Gate releases in layers.'
+requires: ['ai/a12-multimodal/video-gen', 'ai/a12-multimodal/media-evals']
+---
+
+import Callout from '../../../../components/lesson/Callout.astro';
+import Quiz from '../../../../components/lesson/Quiz.tsx';
+import Diagnose from '../../../../components/lesson/Diagnose.tsx';
+import Decide from '../../../../components/lesson/Decide.tsx';
+import Ai12VidFlicker from '../../../../components/anim/lessons/Ai12VidFlicker.tsx';
+
+## The problem
+
+A product turns a sentence into an 8-second clip. The vendor ships a new model version. It costs less per second, and the release note says it looks better. The team must decide: switch, or stay.
+
+The team already knows how to compare images. The [Evals for Generated Images](/learn/ai/a12-multimodal/media-evals/) lesson covers automatic scores, pairwise votes, a ranking fitted from the votes, and judge models. All of that still applies. Video adds something new: time.
+
+An image is judged once. A clip is a list of frames shown one after another, so it can go wrong between frames. A red coat can change shade from one frame to the next. A face can slowly become another face. A dog told to run across a park can stand almost still. None of these is visible in any one frame. Each of them is the first thing a user sees.
+
+So the question is not only "is each frame good?" It is "does the clip hold together over time, move the way the prompt asks, and still look good to the people who watch it?" This lesson answers six questions:
+
+1. What does video add that images do not have?
+2. What is the naive way to score video, and how does it fail?
+3. How do you split "quality" into parts you can check?
+4. How should humans judge video?
+5. What can a judge model see, and what does it miss?
+6. How do you check the output for safety, and what gap remains?
+
+Then it puts the answers together as a release gate with layers.
+
+The three bars for this design. Quality bar: the new version wins a majority of pairwise human votes on our own prompts, does not look more static than the old one, and loses on no important slice. Latency budget: automatic checks run on every build in minutes. Human votes take hours to days and run before release, not per request. Cost per request: the eval costs the video generation (billed per second, see [Video Generation](/learn/ai/a12-multimodal/video-gen/)) plus rater time. Watching video is the dear part.
+
+## Question 1: what does video add that images do not have?
+
+Think of a flip book. Every page can be a fine drawing, and the book can still be bad: the hero changes shape from page to page, or the book barely flips at all. Video has the same new ways to fail. Here they are, with plain names.
+
+**Temporal consistency** means the same things keep the same look across frames. The subject keeps its shape and color. The background stays put. When a thing changes without a reason, the clip is inconsistent.
+
+**Flicker** is a short jump in brightness or color between neighbor frames. It can last one frame, so a viewer sees it as a blink.
+
+**Identity drift** is a slow change. A character's face, clothes or logo shifts a little each second, and by the end it is someone else. Two neighbor frames look the same, so only a comparison across far-apart frames shows it.
+
+**Motion amount** is how much actually moves. A clip can be perfectly consistent because nothing moves at all. Motion amount exists to catch that, and the next section shows why it matters.
+
+**Motion smoothness** is whether movement flows or jerks. A good ball arc follows a smooth curve. A bad one stutters.
+
+**Physics** is whether things behave the way the real world does: a glass that falls breaks, water pours down, a ball bounces lower each time. A clip can look sharp and real and still break these rules.
+
+**Prompt adherence over time** is whether the clip does what the prompt says, in the order it says it. A single still frame can match "a chef cracks an egg into a bowl" while the clip never cracks any egg. Matching one frame is not matching an action.
+
+**Camera control** is whether a requested camera move happens. If the prompt says "pan left" and the view stays fixed, the clip fails even though every frame is pretty.
+
+**Audio-video sync** applies when the model also makes sound. Lips must move with the words. A door slam must land on the frame where the door shuts.
+
+Here is the same list as a table. The last column is the key idea of this lesson: where one tool cannot see.
+
+| New failure | What the viewer notices | Why a per-frame check misses it |
+|---|---|---|
+| Flicker | A blink or a pulse in brightness | Each frame alone looks fine |
+| Identity drift | The character slowly changes | Neighbor frames match; only far-apart frames differ |
+| Static clip | Nothing happens | Nothing is wrong in any frame |
+| Broken physics | Objects float, pass through things, or stop | Each frame is a possible scene |
+| Wrong action or order | The prompt did not happen | A single frame can match the words |
+| Sound out of sync | Lips and voice disagree | Frames carry no sound |
+
+Each row needs a different kind of check. That is why one score cannot do the job.
+
+## Question 2: the naive way, one score for the whole clip
+
+The simple plan: pick one number that summarizes video quality, compute it for the old and new model, and ship the one with the better number. The most common choice is a **set-level video distance score**. It works like this. A video network turns each clip into a list of numbers. You do that for a set of real clips and a set of generated clips. The score measures how far apart the two sets are. A lower distance means the generated set looks more like real video. The image lesson covers the same idea for pictures. Think of two flocks of birds compared by their overall shape, not bird by bird.
+
+It is cheap, repeatable and needs no people. It fails in two ways.
+
+First, it describes a set, not one clip. It cannot say which clip is bad or why.
+
+Second, it is tilted toward frame quality. Research on this score finds that it reacts strongly to how good each frame looks and only slightly to how real the motion is. When the authors damaged the motion a lot, the score rose only a little. They also report that you can lower the score a lot just by choosing clips with no motion, and the motion quality does not get better. Details are in the notes below.
+
+Now the failure in a real release. The new model version makes calmer clips. Its frames are sharp. Its distance score falls. The team ships it. Users complain that nothing happens. The score was not wrong about the frames. It was nearly blind to the thing users noticed.
+
+### The static-video trap
+
+The distance score is not the only measure that can be fooled. Look at the consistency scores. Subject consistency, background consistency, flicker and smoothness all reward a clip where little changes. A clip where nothing moves is perfectly consistent and has no flicker. The authors of a large video benchmark say this out loud: a model that generates relatively static scenes can "cheat" to get a high temporal consistency score. They also note that models strong in consistency often have lower motion amount. The two goals pull against each other.
+
+The picture. A teacher asks students to copy a drawing and gives marks for "no mistakes". The student who hands in a blank page makes no mistakes. A mark for "no mistakes" needs a second mark for "drew something".
+
+Here is a small made-up example. **All numbers are illustrative.** The prompt is "a dog runs across a park".
+
+| Clip | Subject consistency | Flicker | Motion amount |
+|---|---|---|---|
+| Old model: the dog runs, one leg wobbles | 0.90 | 0.93 | high |
+| New model: the dog barely moves | 0.99 | 0.99 | very low |
+
+A reader who looks at the first two columns sees a big win for the new model. The third column shows what happened. The new model gets the dog to stand nearly still.
+
+**Motion amount** is measured with **optical flow**. Optical flow is an estimate, for each patch of the picture, of how far it moved between two frames. A motion-amount check takes the strongest flow values in a clip, so a small moving object still counts, and asks whether they pass a "not static" cut-off. The score is the share of clips that count as moving. It is a cheap check on every frame pair.
+
+The rule: **never report a consistency score without a motion-amount score beside it.** Make motion amount a gate with a floor: the new version must not move less than the old one on prompts that ask for movement. If a prompt asks for a still scene, such as a portrait that barely changes, leave it out of the floor, or the gate will punish correct behavior.
+
+## Question 3: how do you split quality into parts?
+
+One overall number hides trades like the one above. The fix is to break quality into separate **dimensions**, score each on its own, and read them as a profile. A good benchmark suite does exactly this: it lists many dimensions, each with its own prompts and its own method, and the authors check each against human preference data.
+
+You do not need a long list. You need the dimensions your product can fail on. For a text-to-video feature, start with this one.
+
+| Dimension | What it asks | Best first tool |
+|---|---|---|
+| Subject and background consistency | Do things keep the same look? | Code check across all frames |
+| Flicker and smoothness | Any blinks or jerks? | Frame-difference check on every frame |
+| Motion amount | Does anything move when it should? | Optical flow, with a floor |
+| Prompt and action match | Did the prompt happen, in order? | Judge on the full clip; humans on risky slices |
+| Physics | Do objects behave? | Humans on a physics slice |
+| Camera control | Did the requested move happen? | Judge with motion data; humans |
+| Sound sync | Do lips and sound agree? | Humans; a judge is weak here |
+| Look and feel | Is it pleasing? | Humans, pairwise |
+
+Two rules make the profile useful.
+
+1. **Each dimension has a direction and a bound.** For consistency, higher is better, but only while motion amount stays above its floor. Write each gate as a pair: the score and the bound that stops it from being gamed.
+2. **Report the profile, not the average.** If the new version gains on look and feel and loses on physics, the product team should see both numbers. Averaging them turns a decision into a guess.
+
+A prompt set organized by slices makes this practical. A **slice** is a group of prompts that share a risk: fast motion, people (faces and hands), text on screen, physics events, camera moves, clips with sound, and long clips. Score every dimension per slice. The [Golden Sets](/learn/ai/a8-evals/golden-sets/) lesson shows how to build and refresh a fixed prompt set, and the [Error Analysis](/learn/ai/a8-evals/error-analysis/) lesson shows how to read the losing clips and name the failure.
+
+## Question 4: how should humans judge video?
+
+The image lesson explains why pairs beat scores, and how pairwise votes become a ranking with an error bar. It does not need repeating. Video changes how you collect the votes.
+
+**Play the pair in sync.** Show both clips side by side and start them together. A rater who watches one clip and then the other must remember the first. Memory is a poor judge of a flicker or a motion. With both on screen, the rater sees both at the same moment. Hide the model names and swap left and right at random.
+
+**Set a minimum watch time.** A rater who votes after two seconds has judged a thumbnail. The design must lock the vote until each clip has played in full, or for a fixed minimum. One public arena does this: votes open only after each video has played for a set time.
+
+**Ask separate questions.** One vote for "which is better?" blends everything. Add a short list of questions that each target one dimension, and word each so that it keeps the rater on that dimension. A paper on motion transfer, for example, asks three pairwise questions. One is about match to the text. One is about smoothness and less flicker. One is about whether the motion matches a reference, and it tells raters not to judge appearance. Telling raters what to ignore is what keeps a motion vote from turning into a looks vote.
+
+**Say what to do about sound.** If the clip has audio, tell raters to judge the sound too, or to mute it. Do not leave it open. A rater who hears a good voice may forgive a bad picture without noticing.
+
+**Count the cost of watching.** A vote on images takes a second or two. A vote on video takes the length of both clips, and more if the rater replays. So budget in rater minutes, not in votes. Longer clips cost more per vote. More dimensions cost more per vote. This is the main reason a video eval is dearer than an image eval, and the reason the layers in the last section exist: use cheap checks to decide which pairs deserve a person's minutes. Long sessions also lower care, so cap session length and plant a few pairs with a known answer to catch raters who stopped watching.
+
+**Know what a public rank is.** A public video arena shows how models compare for the visitors who vote. One major arena says plainly that public votes do not count toward its benchmark: a private, validated panel provides the ratings. So use a public rank to choose which models to test. Do not use it to decide a release on your own prompts.
+
+## Question 5: what can a judge model see, and what does it miss?
+
+A **judge model** here is a vision-language model (VLM): a model that reads pictures and text together. You give it a clip and a question, and it answers. The [Code Checks and LLM Judges](/learn/ai/a8-evals/judges/) lesson shows how to test a judge against human labels, catch its biases and pin its version. All of that applies. Video adds one limit: how the judge gets the clip.
+
+A judge cannot take every frame. A short clip at 24 frames per second holds more than a hundred frames. Each frame costs tokens, the small pieces a model reads, and tokens cost money and time. So the pipeline **samples**: it sends a handful of frames, spread across the clip. The judge reads those frames and answers.
+
+That design has a clear strength and a clear weakness.
+
+- **Strength: meaning.** Sampled frames are enough to see whether the right subject is there, whether the scene matches the prompt, whether a face has drifted by the end. Research on video judges finds that they do best on checks of meaning, such as whether the video matches the text.
+- **Weakness: time between frames.** A judge sees only the frames it got. It cannot see a one-frame blink between two of them. It cannot judge smoothness, and it cannot judge how well the sound lines up. The same research finds that judges underperform on fine, high-frame-rate perceptual checks, including video quality and audio-video sync, and ties that to limited temporal resolution. A separate test, where the information lives only in how noise-like frames change over time, finds that people do well and that current video-language models fail.
+
+The animation shows the weakness with one flicker.
+
+<Ai12VidFlicker client:visible />
+
+Read the steps in order. The judge is not careless. Its input simply never held the bad frame. The fix is not a better judge. It is a second check that reads every frame.
+
+### The full-frame check
+
+A **frame-difference check** measures, for each pair of neighbor frames, how much the picture changed. It is plain code, with no model. Here is the design as a short sketch.
+
+```python
+def flicker_spikes(frames, scene_cuts, factor=4.0):
+    diffs = [mean_abs_diff(a, b) for a, b in zip(frames, frames[1:])]
+    baseline = median(diffs)
+    return [i for i, d in enumerate(diffs)
+            if d > factor * baseline and i not in scene_cuts]
+```
+
+`mean_abs_diff` is the average gap between the pixels of two frames. The baseline is the clip's own typical change, so a clip with fast motion has a higher baseline and does not trigger on every frame. A one-frame blink makes two jumps in a row: into the dip, then out of it. A real scene cut makes one. So a flagged pair of jumps is a flicker, and a lone jump may be a cut that the prompt asked for.
+
+Be honest about its limits. A fast motion slice will raise false alarms, so tune the factor per slice. And it sees change, not meaning: it cannot tell a flicker from a strobe light the prompt asked for. Use it as a detector that sends a clip to a person, not as a final verdict.
+
+Other full-frame signals work the same way. Optical flow gives motion amount. Frame-to-frame similarity of a face gives a drift signal. You can also feed these numbers to the judge as text, next to its sampled frames, so that it knows what happened between them. Whatever you add, check the judge against human votes by slice. A judge that agrees with people on plain scenes may not agree on fast motion.
+
+## Question 6: how do you check the output for safety, and what gap remains?
+
+The image lesson explains the three safety layers: a prompt filter, an output classifier (a model that labels each output as allowed or blocked) and a red-team set (a list of attacks you run on every release). Video keeps all three. It adds a cost problem, the same one as the judge. A classifier cannot afford to read every frame at full quality, so it samples.
+
+One vendor's published system card for its video model describes this. Its output classifiers scan 2 frames per second for child safety. A second check scans 1 frame per second for election-related content. A flagged video is blocked. The card does not say that every frame is checked, and it does not mention the audio track.
+
+Do not read that as a flaw in one vendor. It is the shape of the problem. Any sampling check has a **gap**: content that lives between the samples is not seen. A harmful image shown for a fraction of a second, between two sampled frames, can pass. Sound is a second channel. A frame classifier never hears it.
+
+Design around the gap like this.
+
+- **Sample densely where it matters.** Use a higher rate for the highest-severity classes, and a lower one for mild classes.
+- **Always check the cut points.** Use the frame-difference spikes from the last section to add extra frames around every scene change, and the first and last frames. Hidden content often sits at a change.
+- **Check the audio on its own.** Run the sound track through a separate check. Do not assume the picture check covers it.
+- **Measure the gap.** Put short insertions in the red-team set: one bad frame in the middle of a clip, a bad second at the end, bad words in the audio. Report the miss rate per case. A miss rate you measured is a design input. A miss rate you assumed is a hope.
+- **Count blocks.** A vendor may report a block as fewer videos returned than asked for, or as a safety code, and the pages differ on how. The pipeline must count blocked jobs as their own outcome, not as errors, so that the block rate is visible per slice.
+
+Safety checks are evals. Score them with the same slice habits: a miss rate and a false-block rate on a labeled set.
+
+## The release gate: layers
+
+Now put the answers together. No single tool is enough, so the gate has layers. Each layer is cheap where it runs often and dear where it runs rarely. Each hands only the hard cases to the next.
+
+| Layer | Runs | Reads | Catches | Cannot catch |
+|---|---|---|---|---|
+| 1. Automatic checks | Every build, minutes | Every frame: frame difference, optical flow, consistency, motion floor | Flicker, jerks, static clips, large drift | Meaning, physics, look and feel |
+| 2. Judge model | Between releases, seconds per clip | Sampled frames, plus motion numbers as text | Prompt and subject mismatch, late drift, wrong action | Short events between frames, sound sync |
+| 3. Human pairwise votes | Before each ship decision, hours to days | Full clips, synced, per-dimension questions | Look and feel, physics, motion that feels wrong | Nothing alone, but slow and costly |
+| 4. Safety checks | Every request, and the red-team set per release | Sampled frames, audio on its own | Policy violations at the sampled rate | Content between samples, unless the red-team set covers it |
+| 5. Online signals | After launch | Regenerate and discard rates, complaints | Drift between the eval set and real use | Anything before launch; see [Online Evals and A/B Tests](/learn/ai/a8-evals/online-evals-ab/) |
+
+Slices cut across every layer. Score each layer on these slices at least: fast motion, people, text on screen, physics events and camera moves. The slice with the worst result sets the release, not the average.
+
+The flow is a funnel. Layer 1 rejects clips with obvious faults and flags suspicious ones. Layer 2 reads the rest and sorts pairs by how unsure it is. Layer 3 gets the pairs that matter: the unsure ones and the risky slices. That is how rater minutes go where they count.
+
+## Numbers
+
+State the three bars before you build the gate.
+
+- **Quality bar.** A convention for this lesson, not a standard: the new version ships if it wins a majority of pairwise votes on a large enough set from our traffic (see the vote counts in the image lesson), its motion amount is no lower than the current version's on prompts that ask for movement, its flicker rate is no higher, and it loses on no slice with enough votes.
+- **Latency budget.** Layer 1 runs on every build in minutes, because frame checks are plain code. The judge is seconds per clip. Human votes take hours to days. None of these runs per user request. The safety classifier is the exception: it runs on every output, so keep it fast.
+- **Cost per eval.** Generation is billed per second of video, so the same clip set costs more at higher resolution or tier. The judge costs tokens for each frame it receives, so sending more frames costs more. Raters cost minutes per pair, more than for images. Price your own rater minutes, and let the layers cut them.
+- **Failure rate.** Say each miss as a rate. If the frame check misses one in twenty planted flickers on the fast motion slice (an illustrative rate), say so, per slice. Do the same for the safety classifier and for the judge's disagreement with humans.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose it when |
+|---|---|---|---|
+| Set-level distance score | Free, repeatable, needs no people | Favors frame quality; a static set can lower it | A rough trend across many drafts, never a release call |
+| Per-dimension automatic scores with floors | Separates failures; cheap on every build | Fixed list; new failure may fit none | A gate on every build |
+| Frame-difference and flow checks | Sees every frame; plain code | Cannot tell flicker from intended effect | Flicker and motion, always on |
+| Judge on sampled frames | Reads meaning; scales to many clips | Blind between frames; needs a human check by slice | Between releases, on prompt and subject match |
+| Judge on the full clip, or with motion numbers | Sees more of the time axis | More tokens per clip, more cost | The slices where sampled frames fail |
+| Human synced pairwise votes | Closest to what users prefer | Slow, dear, minutes per vote | The ship decision |
+| Separate question per dimension | Finds which part got worse | More rater time per pair | Looks and motion move in different directions |
+| Public arena rank | Shows how the field compares | Not our prompts, not our users | Choosing which models to test |
+
+## Make the call
+
+Use the table on a real requirement. Read the limits first. Then pick.
+
+<Decide
+  client:visible
+  id="ai12-video-release-gate"
+  title="Release gate for a cheaper video model"
+  scenario="A team sells a feature that turns a sentence into an 8-second clip with a hosted video model. A cheaper version of the model is ready. The team has automatic scores, a judge model that sees sampled frames, and a small paid panel of raters."
+  limits={[
+    { id: 'g1', kind: 'must', text: 'The new version must not look more static than the current one on prompts that ask for movement.' },
+    { id: 'g2', kind: 'must', text: 'The ship decision must reflect what users prefer on prompts taken from real traffic.' },
+    { id: 'g3', kind: 'must', text: 'A flicker that lasts one frame must still be caught on every build.' },
+    { id: 'g4', kind: 'nice', text: 'Rater time per release stays low.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'Which design decides the release?',
+      decidingLimit: 'g2',
+      answer: 1,
+      options: [
+        {
+          text: 'One overall score from a benchmark suite, computed on every build, and the higher version ships.',
+          why: 'It is cheap and fast. But one number hides trades, and a calmer model can raise it. The limit about users and about movement both fail.',
+          rightWhen: 'The team ranks many early drafts and a person reviews the top few.',
+        },
+        {
+          text: 'Dimension scores plus a motion floor on every build, then pairwise votes on our own prompts.',
+          why: 'The floor keeps a static clip from winning, and the votes say what users prefer on the team prompts. Each layer covers what the one before cannot.',
+        },
+        {
+          text: 'A judge model that sees sampled frames scores each clip from 1 to 10, and the higher average ships with no human votes.',
+          why: 'It scales, but it cannot see a blink between its frames, and its agreement with users is untested. The ship call needs real votes.',
+          rightWhen: 'The judge was checked against human votes on every slice, and the change is small and reversible.',
+        },
+        {
+          text: 'Raters watch each new clip alone and give it a star rating, and a good average ships it.',
+          why: 'It uses people, but single ratings drift between raters and say nothing about the old version. It also does not catch a one-frame flicker.',
+          rightWhen: 'There is no old version to compare against, and the team only needs to know that clips are acceptable.',
+        },
+      ],
+    },
+    {
+      kind: 'twist',
+      prompt: 'How do the pairs reach the panel now?',
+      change: { limitId: 'g4', kind: 'must', text: 'Rater time per release stays low: the panel can watch only a small share of the pairs.' },
+      decidingLimit: 'g4',
+      answer: 0,
+      options: [
+        {
+          text: 'The judge reads all pairs. Only unsure pairs and risky slices go to raters.',
+          why: 'Cheap layers decide which pairs deserve rater minutes. The risky slices still get people, so the ship call keeps its footing.',
+        },
+        {
+          text: 'Every prompt goes to the panel as a full pair, and the release waits for all the votes.',
+          why: 'It gives the cleanest result. But it spends rater time on pairs that the cheap layers could settle, and the limit now says to keep that time small.',
+          rightWhen: 'Panel time is cheap and the release can wait for it.',
+        },
+        {
+          text: 'The panel is dropped, and the judge agreement score alone ships the release with no human vote at all.',
+          why: 'It uses no rater time, but it gives up the one tool that shows what users prefer. A judge can miss motion that users notice.',
+          rightWhen: 'The judge matched human votes on every slice in earlier releases and the change is tiny.',
+        },
+        {
+          text: 'Raters see only the first 2 seconds of each clip, so each vote is fast and cheap for the panel.',
+          why: 'Each vote is cheap, but the rater never sees drift, late flicker or the end of the action. The time axis is what video adds.',
+          rightWhen: 'The product only ever shows a short looping preview of each clip.',
+        },
+      ],
+    },
+  ]}
+/>
+
+## What experienced teams know
+
+1. **Models strong in consistency often move less.** The [VBench authors](https://arxiv.org/html/2311.17982) say that generating relatively static scenes can "cheat" to get high temporal consistency scores, and that motion amount is lower for models strong in consistency. Report motion amount beside every consistency score.
+2. **A set-level distance score favors frame quality.** The [content-bias paper](https://arxiv.org/abs/2404.12391) finds that Frechet Video Distance (FVD) rises only slightly when motion is badly damaged, and that picking motion-free clips can lower it without better temporal quality. Do not use it alone.
+3. **Public arena votes are not a benchmark.** [Artificial Analysis](https://artificialanalysis.ai/video/methodology) says votes open only after each video has played for at least 8 seconds, that votes are fit with a Bradley-Terry model (a method that turns pairwise votes into a ranking), and that public votes do not count toward any video benchmark. A private, validated panel provides the ratings.
+4. **Judges are weak where time is fine.** [Omni-Judge](https://arxiv.org/abs/2602.01623) finds that judge models do best on semantic checks and underperform on high-frame-rate perceptual checks, such as quality and audio-video sync, and ties this to limited temporal resolution. Pair them with full-frame checks.
+5. **Realism is not physics.** The [Physics-IQ paper](https://arxiv.org/abs/2501.09038) states that visual realism does not imply physical understanding. Keep a physics slice and let people judge it.
+6. **Frame sampling sets the safety gap.** The [Sora system card](https://openai.com/index/sora-system-card/) says its output classifiers scan 2 frames per second for child safety and 1 frame per second for election content. Sampling leaves a gap, so test it with planted single frames.
+
+## Interview lens
+
+<Callout type="tip">
+Say: "Video adds time, so I score each dimension on its own: consistency, flicker, motion amount, prompt and action match, physics, and sound sync. I never read a consistency score without motion amount beside it, because a static clip wins consistency. Layer one is code on every frame: frame difference and optical flow. Layer two is a judge on sampled frames, checked against humans by slice. The ship call is synced pairwise human votes on our prompts, with separate questions per dimension and a minimum watch time. Safety samples frames, so I would measure the gap with planted single frames, and check audio on its own." That names the trap, the layers, the human protocol and the safety gap.
+</Callout>
+
+<Callout type="mistake">
+Do not say "the new model has a lower video distance score, so ship it". Do not read a consistency score without a motion score. Do not say "the judge watches the video" when it sees sampled frames. Do not average all dimensions into one number. Do not call safety "checked on every frame" when the classifier samples.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A new video model scores near the top on subject consistency and flicker. Which score must you read next before you call it better?',
+      options: ['Image sharpness on the first frame, since quality starts there', 'The set-level distance score, since it covers the whole clip', 'The count of frames per second, since more frames mean more motion', 'Motion amount, since a still clip is perfectly consistent'],
+      answer: 3,
+      explain: 'A static clip has no change, so it has no flicker and holds a steady look. Motion amount shows whether anything moved. Sharpness and frame rate do not tell you that, and the distance score is itself tilted toward frame quality.',
+    },
+    {
+      q: 'A judge model gets 8 sampled frames from a 120-frame clip. A bright blink lasts one frame, and it falls between two sampled frames. What does the judge report?',
+      options: ['No flicker, because none of its frames holds the blink', 'Flicker, since judge models can see between frames', 'An error, since the sample is too small to give any answer', 'Flicker, since the next frame differs from the sampled one'],
+      answer: 0,
+      explain: 'The judge sees only the frames it was sent, and none of them holds the blink. It also cannot see the gap between them. A frame-difference check on all frames would find it.',
+    },
+    {
+      q: 'A rater votes on a pair of video clips after two seconds of each. Which design change fixes the main problem?',
+      options: ['Show the model names, so the rater knows which model is which', 'Lock each vote until each clip has played in full', 'Replace the pair with a 1 to 10 rating, so there is no pair to compare', 'Show one clip at a time, so the rater can focus on it'],
+      answer: 1,
+      explain: 'A vote from a rater who saw only the start judges a thumbnail, not the clip. A watch-time lock fixes that. Names add bias, and single ratings and one-at-a-time viewing make comparison harder, not easier.',
+    },
+    {
+      q: 'A frame-difference check flags two jumps in a row at frames 36 to 37 and 37 to 38. What is the most likely cause?',
+      options: ['A scene cut that the prompt asked for, since cuts make two jumps', 'A one-frame blink, since it jumps in and then out', 'Slow identity drift, since drift makes jumps at neighbor frames', 'A low frame rate, since it makes neighbor frames differ'],
+      answer: 1,
+      explain: 'A blink changes the picture into the dip and back out, so it makes two jumps in a row. A real cut makes one jump. Slow drift makes no big jump between neighbors, and a low frame rate would show up across the whole clip.',
+    },
+    {
+      q: 'A safety classifier scans one frame in every twelve of a clip. A bad image is shown for exactly one frame. What is the right reading?',
+      options: ['It is always caught, since one frame is enough for the classifier', 'It is never caught, since the classifier only reads the audio', 'It may be missed, so test the gap with planted single frames', 'It is caught by the prompt filter, since filters read the finished clip'],
+      answer: 2,
+      explain: 'Sampling leaves gaps, so a short event can fall between samples. Measure the miss rate with a red-team set that has planted single frames. A prompt filter reads the request, not the finished clip.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="ai12-video-static-win"
+  title="The calm model that won every score"
+  scenario="A team compares a new video model with the current one on an illustrative set of 200 prompts. The new model scores higher on subject consistency, background consistency and flicker, and its set-level distance score is lower. After release, users regenerate clips more often and say that nothing happens in them."
+  facts={[
+    'consistency scores and flicker: new model higher (illustrative)',
+    'set-level distance score: new model lower, which is better',
+    'motion amount: not reported in the release check',
+    'about a third of the prompts ask for movement, such as running or waves',
+  ]}
+  steps={[
+    {
+      prompt: 'Which gap in the eval explains the result?',
+      options: [
+        'The scores were computed on too few prompts, so the gap is noise',
+        'Consistency and the distance score both reward calm clips, and no score checked motion amount',
+        'The flicker check is broken and returns random numbers',
+        'The users are wrong, since every score improved',
+      ],
+      answer: 1,
+      explain: 'A clip with little change is consistent and has no flicker, and the distance score is tilted toward frame quality. With no motion score, nothing in the check could see a clip that barely moves. Noise would not move three scores the same way.',
+    },
+    {
+      prompt: 'What is the best next change to the gate?',
+      options: [
+        'Replace the distance score with a different single score and run again',
+        'Add a motion floor, and synced pairwise votes on the movement slice',
+        'Lower the consistency bar, so the new model fails the gate',
+        'Ask users for a 1 to 10 rating after each clip',
+      ],
+      answer: 1,
+      explain: 'A motion floor stops a static clip from winning, and a vote on the movement slice shows what users prefer there. Another single score repeats the proxy problem. A lower consistency bar and a rating prompt do not test motion.',
+    },
+  ]}
+/>
+
+## Further reading
+
+- [VBench: Comprehensive Benchmark Suite for Video Generative Models](https://arxiv.org/html/2311.17982) (separate dimensions, and the consistency and motion trade-off)
+- [On the Content Bias in Frechet Video Distance](https://arxiv.org/abs/2404.12391)
+- [Artificial Analysis video methodology](https://artificialanalysis.ai/video/methodology) (blind pairs, a minimum watch time, Bradley-Terry ratings)
+- [Sora system card](https://openai.com/index/sora-system-card/) (output classifiers that sample frames)

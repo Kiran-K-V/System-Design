@@ -99,7 +99,7 @@ The 10 gaps come from section (b) of `1-platforms.md`.
 | 5 | Rollout of AI features | A/B, shadow, canary, rollback, version pinning | A8.7, A8.8, A9.3, A9.6, E1.8 |
 | 6 | Feedback pipelines | Logs to evals to training data, with a build lesson | A8.9, A11.5, A13.1 (eval-platform drill) |
 | 7 | Retrieval beyond a demo | Freshness, ACLs, chunking at scale, filtered search, RAG eval | A5.1 to A5.10, A13.3 |
-| 8 | Generative media pipelines | Image, speech, video with latency budgets, cost, evals | A12.1 to A12.5, A13.8 |
+| 8 | Generative media pipelines | Image, speech, video with latency budgets, cost, evals | A12.1 to A12.7, A13.8 |
 | 9 | Threat model for LLM apps | Indirect injection through tools, lethal trifecta, exfiltration, least privilege | A10.1 to A10.7, A7.4, A7.8 |
 | 10 | UX for probabilistic output | Progress, interrupt, undo, uncertainty display, correction flows | A7.10, A8.7, A8.9 |
 | 11 | Integration layer (added 2026-10-16) | LLM APIs, structured output, tool protocol, retries, gateways, metering, SaaS auth | A3.1 to A3.10, A7.8, A13.4 (workflow drill), A13.9 |
@@ -957,12 +957,22 @@ _Five lessons. Voice moves up._
 - Prove it: Ballpark. GPU time for 5 s of video at 24 fps with stated per-frame time.
 - Src: [P5]. UNVERIFIED.
 
-**A12.5 media-evals: Evals for Generated Media**
+**A12.5 media-evals: Evals for Generated Images** (image-only since 2026-12-16; video and voice moved to A12.6 and A12.7)
 - requires: A12.3, A8.4
 - Write: No exact answer exists. Metrics: human preference, model-based scores, prompt adherence checks. Safety checks on output (A10). ByteByteGo GenAI covers the cases with little eval depth [P5]. Pairwise preference as the main tool.
 - Animate: Pairwise vote UI feeding a leaderboard. Second: judge-human agreement chart.
 - Prove it: Diagnose. A new model has a better automatic score and worse user votes.
 - Src: [P5], [E2]
+
+**A12.6 video-evals: Evals for Generated Video** (added 2026-12-16)
+- requires: A12.4, A12.5
+- Write: What video adds over images: temporal consistency, flicker, motion amount, physics, prompt adherence over time. Set-level video distance favors frame quality over motion. Static-video trap: read a motion score beside every consistency score. Human votes with synced playback and per-dimension questions. Judges that see sampled frames miss motion. Frame-sampled safety checks.
+- Fact sheet: session scratchpad research/video-evals.md (2026-12-16).
+
+**A12.7 voice-evals: Evals for Voice Agents** (added 2026-12-16)
+- requires: A12.2, A8.6
+- Write: Layered evals per stage. Hearing: WER, normalization, phone audio and accent gaps, entity accuracy. Speaking: MOS and pairwise listening, round-trip WER, pronunciation set. Conversation: per-turn latency, false cutoffs, barge-in. Task success by end state and repeated trials. Text simulation per change, audio simulation and replayed real calls before release. Transcript-only judges miss tone and timing.
+- Fact sheet: session scratchpad research/voice-evals.md (2026-12-16).
 
 ### Part: Practice (A13 to A14)
 
