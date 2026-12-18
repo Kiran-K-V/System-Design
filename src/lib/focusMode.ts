@@ -6,20 +6,17 @@
  * State lives on <html data-focus>; Layout.astro sets it before first paint and carries it across page swaps.
  */
 import { onPage, once } from './page';
+import { READING_LINE as LINE, blockAtLine, proseBlocks, rectOf, scrollToBlock } from './readingPos';
 
 const KEY = 'sd-focus';
 const SIZE_KEY = 'sd-focus-size';
 const SIZES = [1, 1.12, 1.25, 1.4, 1.55];
 const DEFAULT_SIZE = 1.12;
-const LINE = 0.4;
 const root = document.documentElement;
 
 let blocks: HTMLElement[] = [];
 let active: HTMLElement | null = null;
 let frame = 0;
-
-/** The element before a block in the prose flow, looking past an island wrapper. */
-const lead = (el: Element) => (el.parentElement?.tagName === 'ASTRO-ISLAND' ? el.parentElement : el).previousElementSibling;
 
 const isOn = () => root.dataset.focus === '1';
 const hasLesson = () => !!document.getElementById('focus-btn');
@@ -36,36 +33,20 @@ const paintProgress = () => {
 
 const setActive = (el: HTMLElement | null) => {
   if (el === active) return;
-  active?.classList.remove('is-focus');
-  if (active) lead(active)?.classList.remove('is-focus-lead');
+  active?.removeAttribute('data-fm-focus');
+  active?.previousElementSibling?.removeAttribute('data-fm-lead');
   active = el;
   if (!el) return;
-  el.classList.add('is-focus');
+  el.setAttribute('data-fm-focus', '');
   // A heading stays lit with the block it introduces.
-  const prev = lead(el);
-  if (prev && /^H[2-4]$/.test(prev.tagName)) prev.classList.add('is-focus-lead');
+  const prev = el.previousElementSibling;
+  if (prev && /^H[2-4]$/.test(prev.tagName)) prev.setAttribute('data-fm-lead', '');
   paintProgress();
 };
 
 const pick = () => {
   frame = 0;
-  if (!isOn() || !blocks.length) return;
-  const y = innerHeight * LINE;
-  let best = blocks[0];
-  let gap = Infinity;
-  for (const b of blocks) {
-    const r = b.getBoundingClientRect();
-    if (r.top <= y && r.bottom >= y) {
-      best = b;
-      break;
-    }
-    const d = Math.min(Math.abs(r.top - y), Math.abs(r.bottom - y));
-    if (d < gap) {
-      gap = d;
-      best = b;
-    }
-  }
-  setActive(best);
+  if (isOn() && blocks.length) setActive(blockAtLine(blocks));
 };
 
 const schedule = () => {
@@ -78,12 +59,12 @@ const resize = (step: 1 | -1) => {
   const i = SIZES.findIndex((s) => s >= size() - 0.001);
   const next = SIZES[Math.max(0, Math.min(SIZES.length - 1, (i < 0 ? 1 : i) + step))];
   // Keep the block being read in place while the text reflows.
-  const anchor = active?.getBoundingClientRect().top;
+  const anchor = active ? rectOf(active).top : undefined;
   root.style.setProperty('--fm-scale', String(next));
   try {
     localStorage.setItem(SIZE_KEY, String(next));
   } catch {}
-  if (active && anchor !== undefined) scrollBy({ top: active.getBoundingClientRect().top - anchor, behavior: 'instant' });
+  if (active && anchor !== undefined) scrollBy({ top: rectOf(active).top - anchor, behavior: 'instant' });
   paintBar();
 };
 
@@ -100,14 +81,14 @@ const paintBar = () => {
 
 const set = (on: boolean) => {
   // Entering or leaving reflows the page. Keep the block being read at the same screen position.
-  const anchorEl = active ?? blocks.find((b) => b.getBoundingClientRect().bottom > innerHeight * LINE) ?? null;
-  const anchor = anchorEl?.getBoundingClientRect().top;
+  const anchorEl = active ?? blocks.find((b) => rectOf(b).bottom > innerHeight * LINE) ?? null;
+  const anchor = anchorEl ? rectOf(anchorEl).top : undefined;
   if (on) root.dataset.focus = '1';
   else delete root.dataset.focus;
   try {
     on ? localStorage.setItem(KEY, '1') : localStorage.removeItem(KEY);
   } catch {}
-  if (anchorEl && anchor !== undefined) scrollBy({ top: anchorEl.getBoundingClientRect().top - anchor, behavior: 'instant' });
+  if (anchorEl && anchor !== undefined) scrollBy({ top: rectOf(anchorEl).top - anchor, behavior: 'instant' });
   if (on) {
     setActive(anchorEl);
     pick();
@@ -121,7 +102,7 @@ const move = (step: 1 | -1) => {
   const next = blocks[Math.max(0, Math.min(blocks.length - 1, i + step))];
   setActive(next);
   // Put the block top just above the reading line, so scroll-based picking agrees.
-  scrollTo({ top: scrollY + next.getBoundingClientRect().top - innerHeight * (LINE - 0.05) });
+  scrollToBlock(next, 'auto');
 };
 
 // Bound once per session: these look the page up fresh, so they survive client-router swaps.
@@ -150,11 +131,8 @@ export function initFocusMode() {
   active = null;
   if (!prose || !btn || !bar) return;
   // Headings light up with the block after them, so they are not stops of their own.
-  // Widgets sit in display:contents <astro-island> wrappers; the island's first child is the visible box.
-  blocks = [...prose.children]
-    .map((c) => (c.tagName === 'ASTRO-ISLAND' ? c.firstElementChild : c))
-    .filter((c): c is HTMLElement => c instanceof HTMLElement && !/^H[1-6]$/.test(c.tagName) && c.offsetHeight > 0);
-  for (const b of blocks) b.classList.add('fm-block');
+  blocks = proseBlocks(prose);
+  for (const b of blocks) b.setAttribute('data-fm-block', '');
   if (once(prose)) {
     prose.addEventListener('click', (e) => {
       if (!isOn() || (e.target as HTMLElement).closest('a, button, input, select, textarea, summary')) return;
