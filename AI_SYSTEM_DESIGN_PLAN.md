@@ -888,7 +888,7 @@ _Seven lessons, agent-focused: tool permissions, indirect injection through tool
 
 #### A11. Fine-tuning and Post-training
 
-_Five lessons. Moved up from the old training module. Pretraining at scale is elective E2._
+_Five lessons plus one planned capstone case (A11.6). Moved up from the old training module. Pretraining at scale is elective E2._
 
 **A11.1 when-to-finetune: When to Fine-tune**
 - requires: A0.4, A5.10, A8.2
@@ -924,6 +924,29 @@ _Five lessons. Moved up from the old training module. Pretraining at scale is el
 - Animate: Teacher and student side by side on 5 prompts with growing agreement. Second: quality vs cost frontier plot with points for sizes (illustrative, labeled).
 - Prove it: Diagnose. A student matches the teacher on average but fails a rare category. Which eval slice was missing?
 - Src: [T6], [P1]
+
+**A11.6 finetune-case: Case: Fine-tuning a Base Model for a Product** (planned 2026-12-18; not written)
+- Why: A11.1 to A11.5 teach each method alone. This capstone follows one product from a prompt baseline to a shipped, monitored fine-tune, so the reader sees the order of decisions and the hand-offs between methods. It adds no new method theory: link the method lesson in one sentence and spend the words on decisions, data and failures.
+- Shape: A13 deep-case template (`design/AI_CASES.md` sections 2 to 4), 4,000 to 5,500 words. House example: `a13-cases/support-agent.mdx`. Numbers policy applies: no `Ballpark`, no calculators, no arithmetic walks. Prices as of the writing date, from the provider pricing page.
+- Syllabus: add `{ slug: 'finetune-case', title: 'Case: Fine-tuning a Base Model for a Product' }` as the last A11 lesson in `src/lib/ai-syllabus.ts` when the file is written, not before.
+- requires: A11.1, A11.2, A11.3, A11.4, A11.5, A8.9, A9.3
+- Product (illustrative company): a helpdesk SaaS ships two features on one open-weight base model. (1) Ticket routing: pick a queue and a priority. The answer is checkable against the label the human agent set. (2) Reply drafts: write a first reply in the customer's house style. Agents edit or send the draft. Today both run on a large hosted model with a long prompt. The pain: cost per ticket, latency, and style drift that prompt changes do not fix. Overlap: A13.4 support-agent covers the agent with tools. This case covers only the model. Mention A13.4 as plain text, no `CrossTrackLink`.
+- Requirements and quality bar: routing accuracy per queue at or above the hosted baseline; reply drafts sent without edit (accept rate) at or above baseline; latency and cost per ticket below baseline. Out of scope: tool use, retrieval of new facts (that stays RAG, A11.1).
+- Eval plan: frozen golden set per task cut from production traces before any training; slices by queue, language, and rare intents; judge for style validated on human labels (A8.4); online accept rate and edit distance (A8.7); a held-out split that never enters training data.
+- Budgets: state which cost dominates now (hosted tokens on a long prompt) and after (GPU hours to train, serving the small model). Conclusion only, no walk.
+- Core entities: TrainingRun, Dataset version, Adapter version, EvalReport, Rollout. API: train(dataset, base, recipe), eval(adapter, suite), promote(adapter, stage).
+- Naive design and where it breaks: the team fine-tunes on 50,000 raw historical replies in one SFT run. The model learns the bad replies, the PII, and the old refund policy. Accept rate falls. Nobody can say which data caused it.
+- High-level design (`DesignBuild`, one box per requirement): trace store, data pipeline (dedupe, PII scrub, policy filter, held-out split), training jobs per stage, eval gate, adapter registry, serving with adapters on one base, canary and rollback, feedback capture back into the data pipeline.
+- Deep dives:
+  1. The decision ladder per task. Prompt fix first, then SFT for format and style, then the method that matches the signal: routing has a checkable label, so reinforcement fine-tuning with a code grader (A11.4); drafts have edits and resends, so preference pairs and DPO (A11.3). Show why the two tasks take different paths from one product.
+  2. Data is the product. Build SFT examples from replies that were sent without edit. Build pairs from (draft, agent's edited reply). Filter replies that quote a retired policy. Show one data bug and the eval slice that caught it.
+  3. Distill and ship. The hosted model is the teacher for the rare intents; the small model is the student (A11.5). Check the provider terms on training with outputs. Serve both tasks as LoRA adapters on one base; adapter versioning and rollback (A9.3). Multi-tenant adapter serving is the A13.9 drill: mention as plain text, do not repeat.
+- Failure modes and incident drill: table (reward hacking on the routing grader, length bias after DPO, PII in training data, policy change makes adapters stale, eval contamination). `Diagnose`: two weeks after launch, the accept rate falls only for the billing queue. Cause: a pricing change made the training data wrong. Fix: data versioning, a policy filter, retrain trigger.
+- Staff vs senior: senior trains a LoRA and reports the eval score. Staff sets the bar before training, versions data and adapters, picks the method per signal, plans the retrain trigger and the rollback.
+- What experienced teams know: 4 to 6 sourced notes. Candidates to verify: small curated SFT sets beat large noisy ones; DPO length bias; graders get gamed; distillation terms of service; adapters merge with no extra latency [T7].
+- Animate: `DesignBuild`. Second: one timeline of the product from baseline to launch to retrain, each stage tagged with the A11 lesson it uses (passes the value test: it shows order and hand-offs, not numbers).
+- Prove it: the incident `Diagnose` above, plus 4 to 5 concept quiz questions.
+- Src: [T5], [T6], [T7], [T8], [P1], [P14]. Writer must find one primary write-up of a product fine-tune with published before-and-after results, or drop the claim.
 
 #### A12. Multimodal and Voice
 

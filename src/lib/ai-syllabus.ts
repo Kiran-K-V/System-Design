@@ -170,6 +170,7 @@ export const aiSyllabus: ModuleOutline[] = [
       { slug: 'preference-tuning', title: 'Preference Tuning and DPO' },
       { slug: 'reinforcement-finetuning', title: 'Reinforcement Fine-tuning and Graders' },
       { slug: 'distillation-data', title: 'Distillation and Training Data' },
+      { slug: 'finetune-case', title: 'Case: Fine-tuning a Base Model for a Product' },
     ],
   },
   {
