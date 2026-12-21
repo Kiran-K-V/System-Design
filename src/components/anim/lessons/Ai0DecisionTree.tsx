@@ -8,7 +8,7 @@ interface Row {
 }
 
 const ROWS: Row[] = [
-  { q: 'Can rules or heuristics hit the bar?', out: 'Ship rules, no model', sub: 'Google ML Rule 1' },
+  { q: 'Can rules or heuristics hit the bar?', out: 'Ship rules, no model', sub: 'Google Rules of ML' },
   { q: 'Does a hosted API plus a prompt hit it?', out: 'Ship API + prompt', sub: 'the default start' },
   { q: 'Does it fail for missing facts?', out: 'Add retrieval', sub: 'facts go in context' },
   { q: 'Does it fail on behavior or format?', out: 'Fine-tune', sub: 'after prompts fail' },
