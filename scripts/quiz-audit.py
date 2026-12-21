@@ -217,6 +217,24 @@ def audit_decide():
     return errors, leaks
 
 
+INTERACTIVE = ('Quiz', 'Diagnose', 'Decide')
+
+
+def audit_hydration():
+    """Interactive widgets without a client: directive render as dead HTML."""
+    errors = []
+    for path in sorted(glob.glob(LESSONS, recursive=True)):
+        text = open(path, encoding='utf-8').read()
+        for m in re.finditer(r'^<(' + '|'.join(INTERACTIVE) + r')\b', text, re.M):
+            end = text.find('/>', m.end())
+            if 'client:' not in text[m.end():end]:
+                line = text.count('\n', 0, m.start()) + 1
+                errors.append(f'{path}:{line}: <{m.group(1)}> has no client: directive, so it is not clickable')
+    for line in errors:
+        print(f'  ERROR {line}')
+    return errors
+
+
 def main():
     rows = []
     for path in sorted(glob.glob(LESSONS, recursive=True)):
@@ -242,6 +260,7 @@ def main():
         print(f'  {lesson} [{",".join(flags)}] {text[:72]}')
     print()
     d_errors, d_leaks = audit_decide()
+    d_errors += audit_hydration()
     if d_errors or ('--strict' in sys.argv and (flagged or d_leaks)):
         sys.exit(1)
 
