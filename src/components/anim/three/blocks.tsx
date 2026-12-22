@@ -21,6 +21,8 @@ export interface CubeTarget {
   hint?: string;
   /** Draws the eye: the box lifts a little and its outline turns bold. */
   pop?: boolean;
+  /** Fills the box like cut card: things behind it are hidden. Use it for floors that stack. */
+  solid?: boolean;
 }
 
 type Spring = { x: number; v: number };
@@ -110,6 +112,9 @@ export function Cube(t: CubeTarget) {
     const bold = Math.max(now.pop ? 1 : 0, st.hover);
     f.color.lerp(color, k);
     f.opacity += (now.face + bold * 0.12 * Math.sign(now.face) - f.opacity) * k;
+    f.depthWrite = !!now.solid && f.opacity > 0.6;
+    // Card keeps close to its paper color; toon light alone turns a white floor grey.
+    if (now.solid) f.emissive.copy(f.color).multiplyScalar(0.4);
     stroke.material.color.lerp(edgeColor, k);
     sketch.material.color.lerp(edgeColor, k);
     const edge = now.edge > 0 ? Math.min(1, now.edge + bold * 0.4) : 0;
@@ -123,7 +128,7 @@ export function Cube(t: CubeTarget) {
   return (
     <>
       <group ref={group} position={init.pos} scale={init.size}>
-        <mesh geometry={BOX} {...handlers}>
+        <mesh geometry={BOX} renderOrder={t.solid ? -1 : 0} {...handlers}>
           <meshToonMaterial ref={faceMat} color={init.color} gradientMap={TOON_GRADIENT} transparent opacity={init.face} depthWrite={false} />
         </mesh>
       </group>
