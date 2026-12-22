@@ -6,7 +6,7 @@ requires: ['ai/a2-inference-cost/batching-throughput', '06-async/queues']
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import AiE3SchedLoop from '../../../../components/anim/lessons/AiE3SchedLoop.tsx';
+import BatchLive from '../../../../components/anim/lessons/BatchLive.tsx';
 import AiE3SelectiveBatch from '../../../../components/anim/lessons/AiE3SelectiveBatch.tsx';
 
 ## The problem
@@ -44,23 +44,23 @@ The place where requests wait is the **request pool**. The endpoint puts each ne
 
 A picture helps. Think of a city bus that stops at every block. A passenger who reaches the stop can board. A passenger who reaches their street gets off. The bus never waits at the depot for a full load. Each block is one iteration.
 
-Step through the animation. It follows four requests through the real Orca loop. The sizes are made up so that you can see every step.
+Run the simulation below. It starts with whole-request batching, then follows the Orca loop. The sizes are made up so that you can see every step.
 
-<AiE3SchedLoop client:visible />
+<BatchLive client:visible />
 
-The animation shows three decisions that the scheduler makes before every iteration. Each is a knob that you will tune on a real server.
+The scheduler makes three decisions before every iteration. Each is a knob that you will tune on a real server.
 
 **Which requests go first?** Orca uses first-come-first-served at the iteration level. The paper states the rule: if request X arrived before request Y, then X has run at least as many iterations as Y. A late request can still return earlier if it is short. The rule keeps the loop fair and simple.
 
 **How many may run?** The scheduler has a **maximum batch size**: the most requests in one iteration. The paper says this knob trades throughput for latency. A larger batch gives more throughput with diminishing returns, and it makes each iteration longer. The operator sets the limit by the latency budget. The [Batching and Throughput](/learn/ai/a2-inference-cost/batching-throughput/) lesson showed the curve for this trade.
 
-**Is there memory?** This is the gate that stopped request C in the animation. Each request needs room for its **KV cache**, the keys and values of every token it has seen (the [KV Cache](/learn/ai/a2-inference-cost/kv-cache/) lesson). That memory grows by one token at every iteration. Orca measures it in **slots**: one slot holds the keys and values of one token.
+**Is there memory?** This is the gate that stopped request C in the **Memory gate** scene. Each request needs room for its **KV cache**, the keys and values of every token it has seen (the [KV Cache](/learn/ai/a2-inference-cost/kv-cache/) lesson). That memory grows by one token at every iteration. Orca measures it in **slots**: one slot holds the keys and values of one token.
 
 Why can the scheduler not just start a request and hope for room? Because it can deadlock. Imagine a batch full of requests that each need one more slot for their next token, and the free pool is empty. No request can run, and none can finish and give its slots back. Nothing moves.
 
 Orca avoids this by booking memory at admission. When a request joins, the scheduler books slots for the largest size the request may reach. That size is the `max_tokens` value that the client sends. The paper's algorithm admits a request only if its booking fits in the free slots. A request that is admitted can always finish. The scheduler gives the slots back when the request ends.
 
-Look at the cost of that safety. The booking is for the worst case, and most requests stop sooner. In the animation, B booked 4 slots and the slots stayed booked until B was done. A real batch has the same effect at a much larger scale. The booked memory, not the batch limit, decides how many requests can run. This waste is the subject of the [PagedAttention](/learn/ai/e3-inference-deep/paged-attention/) lesson, and it is why the next lesson exists.
+Look at the cost of that safety. The booking is for the worst case, and most requests stop sooner. In the **Memory gate** scene, D waited although much of the booked memory still held no token. A booking stays whole until its request ends. A real batch has the same effect at a much larger scale. The booked memory, not the batch limit, decides how many requests can run. This waste is the subject of the [PagedAttention](/learn/ai/e3-inference-deep/paged-attention/) lesson, and it is why the next lesson exists.
 
 <Callout type="deep" title="Why a batch limit and a memory gate both exist">
 The two limits protect different things. The batch limit protects latency: more requests per iteration means a longer iteration for everyone. The memory gate protects correctness: a request that cannot store its next token cannot run at all. A server with short outputs hits the batch limit first. A server with long contexts hits the memory gate first. When you tune, find out which gate is closing.
@@ -92,24 +92,23 @@ The same idea lives on in newer engines. The vLLM paper says that vLLM joins the
 
 ## The catch: a new prompt is a big iteration
 
-Selective batching makes a joiner possible. It does not make a joiner free. When request C joined in the animation, its whole prompt ran in that one iteration. In a real server a prompt can be thousands of tokens.
+Selective batching makes a joiner possible. It does not make a joiner free. In the **Long prompt** scene above, request C joins and its whole prompt runs in that one iteration. In a real server a prompt can be thousands of tokens.
 
 Recall from [the Prefill vs Decode: TTFT and TPOT lesson](/learn/ai/a2-inference-cost/prefill-decode/) that prefill is compute-bound and takes time in proportion to the prompt. In that lesson, TTFT is the time to first token, and TPOT is the time per output token. So the iteration that holds a long new prompt is much longer than a normal decode iteration. Every other request in that batch waits for it. The users of those requests see their token stream freeze for a moment. The throughput stays high, but the smoothness of the stream breaks.
 
-The fix is **chunked prefill**: cut the prompt into chunks and run one chunk per iteration, next to the decode tokens. The vLLM docs describe the policy. The scheduler first adds every decode request to the iteration. Then it fills the rest of a per-iteration token budget with prefill chunks. A prompt that does not fit is cut. The budget has a name, `max_num_batched_tokens`. Per the docs, smaller values give a better gap between tokens, because fewer prefill tokens slow the decodes. Larger values give a better time to first token. In version 1 of vLLM, the docs say chunked prefill is on by default whenever it is possible.
+The fix is **chunked prefill**: cut the prompt into chunks and run one chunk per iteration, next to the decode tokens. The vLLM docs describe the policy. The scheduler first adds every decode request to the iteration. Then it fills the rest of a per-iteration token budget with prefill chunks. A prompt that does not fit is cut. The budget has a name, `max_num_batched_tokens`. Per the docs, smaller values give a better gap between tokens, because fewer prefill tokens slow the decodes. Larger values give a better time to first token. In version 1 of vLLM, the docs say chunked prefill is on by default whenever it is possible. The **Chunked prefill** scene above shows the same long prompt under such a budget.
 
 The [Prefill and Decode Disaggregation](/learn/ai/e3-inference-deep/disaggregation/) lesson goes further: it covers chunked prefill and putting prefill and decode on separate machines.
 
 ## How the two schedulers behave under load
 
-Here is a small model of the whole idea. It is not a benchmark. We chose the numbers to show the mechanism: a decode step has a fixed floor plus a small cost per request, and most requests are short while a few are long. The same random traffic goes to a request-level scheduler and to an iteration-level scheduler.
-The model shows three things.
+Now send the same random traffic to both schedulers: many short requests and a few long ones. An iteration has a fixed cost, plus a small cost for each request in it. Then raise the number of requests per second. Three things follow from the mechanism.
 
 1. **At low load the two look alike.** With little traffic there is almost nothing to batch. A request-level scheduler with one or two requests wastes little. This matches the Databricks note that dynamic batching can win at low QPS (queries per second).
 2. **The request-level scheduler saturates early.** A long request holds the batch while its short neighbours wait. The time per output token climbs into seconds. The throughput curve goes flat at a low load.
 3. **The iteration-level scheduler follows the load.** It finishes about as many requests as arrive, until the batch is full all the time. Then the queue grows, and latency turns sharply upward. That turn is the knee.
 
-The size of the gap comes from our assumed spread of output lengths. A wider spread gives a bigger gap. If all outputs had the same length, the gap would be small.
+The size of the gap depends on the spread of output lengths. A wider spread gives a bigger gap. If all outputs had the same length, the gap would be small.
 
 ## What the published numbers measure
 
