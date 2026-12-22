@@ -1,6 +1,7 @@
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
 import { Cube, type CubeTarget, type Vec3 } from '../three/blocks';
+import { Runner } from '../three/extras';
 import { usePalette } from '../three/theme';
 
 /** Toy cluster (illustrative): 6 layers, 3 pipeline stages, 2 tensor halves, 2 data copies = 12 GPUs. */
@@ -62,12 +63,12 @@ export default function AiE2ParCube3D() {
   const p = usePalette();
   return (
     <AnimFrame title="The GPU cube: three ways to cut one model" steps={steps} interval={5200}>
-      {(_, s) => <Scene step={s} p={p} />}
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: ReturnType<typeof usePalette> }) {
   const stageColor = [p.accent, p.ok, p.warn];
   const cubes: { key: string; t: CubeTarget }[] = [];
 
@@ -104,6 +105,17 @@ function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
     }
   }
 
+  // What moves in each cut: work along the stages, results between the halves, learning between the copies.
+  const stageX = [-1, 0, 1].map((s) => s * (2 * LAYER_PITCH + STAGE_GAP));
+  const flows: Vec3[][] =
+    index === 1
+      ? [[[stageX[0] - 1.6, 0, 1.1], ...stageX.map((x): Vec3 => [x, 0, 1.1]), [stageX[2] + 1.6, 0, 1.1]]]
+      : index === 2
+        ? stageX.map((x): Vec3[] => [[x, 0.7, 1.1], [x, -0.7, 1.1], [x, 0.7, 1.1]])
+        : index === 3
+          ? stageX.map((x): Vec3[] => [[x, 1.3, -COPY_OFFSET / 2], [x, 1.3, COPY_OFFSET / 2], [x, 1.3, -COPY_OFFSET / 2]])
+          : [];
+
   const legend = [
     ...(step.cuts >= 1
       ? [
@@ -115,6 +127,7 @@ function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
       : []),
     ...(step.cuts >= 2 ? [{ label: 'Top to bottom: tensor halves' }] : []),
     ...(step.cuts >= 3 ? [{ label: 'Front to back: data copies' }] : []),
+    ...(flows.length ? [{ label: ['', 'Work moving through the stages', 'Halves sharing results', 'Copies agreeing on what they learned'][index], color: p.fg }] : []),
     ...(step.pick ? [{ label: 'Solid block: the one GPU we picked', color: p.fg }] : []),
   ];
 
@@ -122,6 +135,9 @@ function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
     <Stage3D label="A cube of GPUs. One model is cut into stages, halves and copies, and each small block runs on its own GPU." distance={step.distance} legend={legend} angle={[0.5, -0.6]}>
       {cubes.map((c) => (
         <Cube key={c.key} {...c.t} />
+      ))}
+      {flows.map((points, k) => (
+        <Runner key={`${index}-${k}`} points={points} run={index} color={p.fg} r={0.13} seconds={index === 1 ? 3 : 1.8} repeat={2} stops={index === 1} vanish />
       ))}
     </Stage3D>
   );

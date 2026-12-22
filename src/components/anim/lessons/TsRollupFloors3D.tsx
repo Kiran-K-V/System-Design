@@ -17,7 +17,7 @@ const SPIKE = { row: 0, t: 21 };
 const DX = 0.17;
 const tx = (t: number) => (t - (N - 1) / 2) * DX;
 const rz = (r: number) => (r - (SERIES.length - 1) / 2) * 0.75;
-const ROLL_Y = 2.3;
+const ROLL_Y = 2.5;
 const VALUE_SCALE = 0.9;
 
 /** Small fixed noise so the toy looks like real traffic and is the same on every load. */
@@ -60,8 +60,8 @@ const steps: Step[] = [
     spike: false,
     rawFrom: 0,
     focus: [0, 0.4, 0],
-    distance: 11,
-    view: [0.35, -0.25],
+    distance: 10.5,
+    view: [0.35, -0.2],
   },
   {
     caption: 'Change one tag value and you have a new series. Five endpoints give five rows. Now the data is a block: series front to back, time left to right, value up.',
@@ -104,8 +104,8 @@ const steps: Step[] = [
     spike: true,
     rawFrom: 0,
     focus: [tx(SPIKE.t) + 0.6, 1.3, rz(SPIKE.row)],
-    distance: 11.5,
-    view: [0.32, -0.4],
+    distance: 12.5,
+    view: [0.25, -0.3],
   },
   {
     caption: 'Old raw samples are deleted, and the rollup floor keeps the long history. A typical policy is raw data for a few weeks and rolled-up data for a year. The exact windows are your choice.',
@@ -194,8 +194,8 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
               pos={[cx, (lo + hi) / 2, rz(r)]}
               size={[WIN * DX * 0.82, hi - lo, 0.45]}
               color={spikeBlock ? p.bad : p.warn}
-              face={on ? 0.35 : 0}
-              edge={on ? 0.6 : 0}
+              face={on ? 0.3 : 0}
+              edge={on ? 0.45 : 0}
               edgeColor={spikeBlock ? p.bad : p.warn}
               pop={spikeBlock}
               hint={`Rollup point for ${SERIES[r]}: count ${WIN}, min ${b.min.toFixed(2)}, max ${b.max.toFixed(2)}, average ${b.avg.toFixed(2)}.`}
@@ -203,10 +203,10 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
             <Cube
               key={`a${r}-${k}`}
               pos={[cx, ROLL_Y + b.avg * VALUE_SCALE, rz(r)]}
-              size={[WIN * DX * 0.95, 0.035, 0.55]}
+              size={[WIN * DX * 0.82, 0.07, 0.47]}
               color={p.ok}
               face={on ? 0.95 : 0}
-              edge={on ? 0.9 : 0}
+              edge={0}
               edgeColor={p.ok}
               hint={`Average ${b.avg.toFixed(2)}. On its own it hides spikes.`}
             />,

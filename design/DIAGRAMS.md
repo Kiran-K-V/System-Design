@@ -58,6 +58,9 @@ Use 3D only when a third direction carries the idea (a score cube, a grid of GPU
 ### 3D house style
 The 3D look matches the hand-drawn 2D diagrams. The shared parts already draw it; do not build your own materials.
 - **Fill and ink.** `Cube` and `Dot` use a three-band toon fill and pen outlines with small corner ticks. Do not use lit or glossy materials. For graph edges and pointers use `Links` (one call for many lines; `sketch` adds the faint second stroke).
+- **Solid by default.** A `Cube` with `face` 0.4 or more is drawn as solid card and hides what is behind it. Use a lighter `face` only for ghosts, sheets and limits. Many see-through boxes turn into a tangle of edges.
+- **Show movement.** When a step is about a lookup, a request or a copy, send a `Runner` along the path. Do not only show the finished line. Keep it to a few seconds, so the scene can rest.
+- **Globe.** `Globe` draws real coastlines from `three/land.ts`. Put dots at true coordinates, because a wrong one now shows.
 - **Floor.** Give box scenes a `ground` (its height) and `groundSize`. Globes get no floor.
 - **One idea per step, camera included.** Set `view` (tilt, turn) and `focus` (a point) per step to show the part the caption talks about. The scene turns around `focus`, so zooming to one tower works after any drag. Pull back on the last step to show the whole picture.
 - **Hover notes.** Give every object a reader might wonder about a `hint` (one or two short sentences). The stage shows it on hover or tap.

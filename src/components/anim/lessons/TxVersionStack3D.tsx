@@ -1,7 +1,7 @@
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
-import { Cube, type CubeTarget } from '../three/blocks';
-import { Tag } from '../three/extras';
+import { Cube, type CubeTarget, type Vec3 } from '../three/blocks';
+import { Links, Runner, Tag } from '../three/extras';
 import { usePalette, type Palette } from '../three/theme';
 
 type Row = 'A' | 'B' | 'C';
@@ -106,12 +106,12 @@ export default function TxVersionStack3D() {
   const p = usePalette();
   return (
     <AnimFrame title="MVCC in 3D: piles of versions and snapshot sheets" steps={steps} interval={4800}>
-      {(_, s) => <Scene step={s} p={p} />}
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: Palette }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: Palette }) {
   const legend = step.legend.map((l) => ({ label: l.label, color: l.color ? p[l.color] : undefined }));
 
   const cubes = VERSIONS.map((v) => {
@@ -136,22 +136,35 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
       <Tag
         key={`${v.key}-tag`}
         position={[ROW_X[v.row] + 1.25, yOf(v.time), 0]}
-        text={tone === 'bad' ? 'nobody can read this' : `time ${v.time}`}
+        text={tone === 'bad' ? 'no reader' : `time ${v.time}`}
         show={tone !== 'hidden'}
       />
     );
   });
 
+  // A new snapshot looks straight down from its sheet to the newest version under it in each row.
+  const opened = index === 1 ? T1_TIME : index === 3 ? T2_TIME : null;
+  const looks = opened === null ? [] : ROWS.map((r) => ({ row: r, seen: VERSIONS.filter((v) => v.row === r && v.time < opened).at(-1)! }));
+  const top = yOf(6.2);
+  const posts = ROWS.map((r): [Vec3, Vec3] => [[ROW_X[r], yOf(0), 0], [ROW_X[r], top, 0]]);
+  const axis: [Vec3, Vec3][] = [[[-4.6, yOf(0), 1.3], [-4.6, top, 1.3]]];
+
   return (
-    <Stage3D label="Three rows, each a stack of versions over time, with flat sheets marking what each transaction can read." distance={13} legend={legend} angle={[0.35, -0.5]} ground={yOf(0)} groundSize={13} focus={[0, step.t2 ? 0.6 : step.t1 ? 0.2 : 0, 0]} view={step.t1 || step.t2 ? [0.2, -0.45] : [0.4, -0.55]}>
+    <Stage3D label="Three rows, each a stack of versions over time, with flat sheets marking what each transaction can read." distance={12} legend={legend} angle={[0.35, -0.5]} ground={yOf(0)} groundSize={13} focus={[0, 0.1, 0]} view={step.t1 || step.t2 ? [0.22, -0.3] : [0.35, -0.35]}>
+      <Links segments={posts} color={p.fg} opacity={0.3} width={1.2} />
+      <Links segments={axis} color={p.fg} opacity={0.5} width={1.6} />
       {cubes}
       {versionTags}
       <Cube key="t1-sheet" {...sheet(T1_TIME, p.accent, step.t1)} />
       <Cube key="t2-sheet" {...sheet(T2_TIME, p.ok, step.t2)} />
-      <Tag key="t1-name" position={[-4.7, yOf(T1_TIME), 0]} text="T1 snapshot" show={step.t1} />
-      <Tag key="t2-name" position={[-4.7, yOf(T2_TIME), 0]} text="T2 snapshot" show={step.t2} />
+      {looks.map(({ row, seen }) => (
+        <Runner key={row} points={[[ROW_X[row], yOf(opened!), 0.95], [ROW_X[row], yOf(seen.time), 0.95]]} run={index} color={p.fg} r={0.13} seconds={1.1} delay={0.7} stops />
+      ))}
+      <Tag position={[-4.6, top + 0.35, 1.3]} text="time ↑" />
+      <Tag key="t1-name" position={[-4.6, yOf(T1_TIME), 1.3]} text="T1 snapshot" show={step.t1} />
+      <Tag key="t2-name" position={[-4.6, yOf(T2_TIME), 1.3]} text="T2 snapshot" show={step.t2} />
       {ROWS.map((r) => (
-        <Tag key={`row-${r}`} position={[ROW_X[r], -2.6, 0]} text={`row ${r}`} />
+        <Tag key={`row-${r}`} position={[ROW_X[r], yOf(0), 0.9]} text={`row ${r}`} />
       ))}
     </Stage3D>
   );

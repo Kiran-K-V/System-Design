@@ -21,9 +21,16 @@ export interface CubeTarget {
   hint?: string;
   /** Draws the eye: the box lifts a little and its outline turns bold. */
   pop?: boolean;
-  /** Fills the box like cut card: things behind it are hidden. Use it for floors that stack. */
+  /**
+   * Fills the box like cut card, so things behind it are hidden. On by default from `face` 0.4 up.
+   * A lighter face stays see-through: use that for ghosts, sheets and limits.
+   */
   solid?: boolean;
 }
+
+/** From this fill on, a box is drawn as solid card unless it says otherwise. */
+const SOLID_FROM = 0.4;
+const isSolid = (t: CubeTarget) => t.solid ?? t.face >= SOLID_FROM;
 
 type Spring = { x: number; v: number };
 const springs = (v: Vec3): Spring[] => v.map((x) => ({ x, v: 0 }));
@@ -102,8 +109,10 @@ export function Cube(t: CubeTarget) {
     const [sx, sy, sz] = [st.size[0].x, st.size[1].x, st.size[2].x];
     const d = drawnSize.current;
     if (Math.abs(d[0] - sx) + Math.abs(d[1] - sy) + Math.abs(d[2] - sz) > 1e-4) {
-      setBoxStrokes(stroke.line.geometry, sx, sy, sz, 0.07, 0);
-      setBoxStrokes(sketch.line.geometry, sx, sy, sz, 0.11, 0.022);
+      // Tiny boxes get smaller corner ticks, or the ticks hide the box.
+      const pen = Math.min(1, Math.max(sx, sy, sz) / 0.5);
+      setBoxStrokes(stroke.line.geometry, sx, sy, sz, 0.07 * pen, 0);
+      setBoxStrokes(sketch.line.geometry, sx, sy, sz, 0.11 * pen, 0.022 * pen);
       drawnSize.current = [sx, sy, sz];
     }
 
@@ -111,10 +120,12 @@ export function Cube(t: CubeTarget) {
     st.hover += ((hovered.current ? 1 : 0) - st.hover) * k;
     const bold = Math.max(now.pop ? 1 : 0, st.hover);
     f.color.lerp(color, k);
-    f.opacity += (now.face + bold * 0.12 * Math.sign(now.face) - f.opacity) * k;
-    f.depthWrite = !!now.solid && f.opacity > 0.6;
+    const solid = isSolid(now);
+    const fill = solid && now.face > 0 ? 1 : now.face + bold * 0.12 * Math.sign(now.face);
+    f.opacity += (fill - f.opacity) * k;
+    f.depthWrite = solid && f.opacity > 0.6;
     // Card keeps close to its paper color; toon light alone turns a white floor grey.
-    if (now.solid) f.emissive.copy(f.color).multiplyScalar(0.4);
+    f.emissive.copy(f.color).multiplyScalar(solid ? 0.3 : 0);
     stroke.material.color.lerp(edgeColor, k);
     sketch.material.color.lerp(edgeColor, k);
     const edge = now.edge > 0 ? Math.min(1, now.edge + bold * 0.4) : 0;
@@ -128,7 +139,7 @@ export function Cube(t: CubeTarget) {
   return (
     <>
       <group ref={group} position={init.pos} scale={init.size}>
-        <mesh geometry={BOX} renderOrder={t.solid ? -1 : 0} {...handlers}>
+        <mesh geometry={BOX} renderOrder={isSolid(t) ? -1 : 0} {...handlers}>
           <meshToonMaterial ref={faceMat} color={init.color} gradientMap={TOON_GRADIENT} transparent opacity={init.face} depthWrite={false} />
         </mesh>
       </group>
@@ -183,6 +194,7 @@ export function CellField({ cells, size, opacity }: { cells: GridCell[]; size: V
     if (!mat.current) return;
     born.current = reduced ? 1 : Math.min(1, born.current + Math.min(dt, MAX_DT) * 3);
     mat.current.opacity = opacity * born.current;
+    mat.current.depthWrite = opacity >= 0.6;
   });
 
   if (!cells.length) return null;

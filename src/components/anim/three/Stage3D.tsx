@@ -191,17 +191,21 @@ function CameraRig({ distance }: { distance: number }) {
   return null;
 }
 
-/** Soft light so toon fills show three bands: top faces brightest, sides darker. */
-function Lights() {
+/**
+ * Soft light so toon fills show three bands: top faces brightest, sides darker.
+ * The dark theme uses pale colors, so its light is weaker. Full light would wash them out to white.
+ */
+function Lights({ bg }: { bg: string }) {
+  const power = new THREE.Color(bg).getHSL({ h: 0, s: 0, l: 0 }).l < 0.5 ? 0.5 : 1;
   return (
     <>
-      <ambientLight intensity={1.5} />
-      <directionalLight position={[-3, 6, 4]} intensity={2.2} />
+      <ambientLight intensity={1.5 * power} />
+      <directionalLight position={[-3, 6, 4]} intensity={2.2 * power} />
     </>
   );
 }
 
-/** A dotted paper floor that fades out at its rim, plus a soft dark pool under the scene. Grounds it in space. */
+/** A dotted paper floor that fades out at its rim, plus a faint shade under the scene. Grounds it in space without a dark blot. */
 function Ground({ y, size, ink }: { y: number; size: number; ink: string }) {
   const tex = useMemo(() => {
     const n = 512;
@@ -210,9 +214,9 @@ function Ground({ y, size, ink }: { y: number; size: number; ink: string }) {
     const g = c.getContext('2d')!;
     // Soft pool of shade in the middle.
     const pool = g.createRadialGradient(n / 2, n / 2, 0, n / 2, n / 2, n / 2);
-    pool.addColorStop(0, 'rgba(0,0,0,0.55)');
-    pool.addColorStop(0.45, 'rgba(0,0,0,0.25)');
-    pool.addColorStop(1, 'rgba(0,0,0,0)');
+    pool.addColorStop(0, 'rgba(255,255,255,0.1)');
+    pool.addColorStop(0.45, 'rgba(255,255,255,0.05)');
+    pool.addColorStop(1, 'rgba(255,255,255,0)');
     g.fillStyle = pool;
     g.fillRect(0, 0, n, n);
     // Dot grid, fading toward the rim.
@@ -391,7 +395,7 @@ export default function Stage3D({ label, distance, legend, angle = [0.45, -0.55]
                 <HintContext.Provider value={hint}>
                 <LabelContext.Provider value={labelApi}>
                   <Ticker wakeAt={wakeAt} swayUntil={reduced ? 0 : swayUntil} />
-                  <Lights />
+                  <Lights bg={p.bg} />
                   <CameraRig distance={distance} />
                   <Rig angle={angle} view={view} focus={focus} onTouched={() => setTouched(true)}>
                     {ground !== undefined && <Ground y={ground} size={groundSize} ink={p.fg} />}

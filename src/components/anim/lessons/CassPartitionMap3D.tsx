@@ -1,7 +1,7 @@
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
 import { Cube, type Vec3 } from '../three/blocks';
-import { Dot, Links, Tag } from '../three/extras';
+import { Dot, Links, Runner, Tag } from '../three/extras';
 import { usePalette, type Palette } from '../three/theme';
 
 /**
@@ -78,7 +78,7 @@ const steps: Step[] = [
     scan: false,
     focus: [tower[0], 1.4, tower[2]],
     distance: 7.5,
-    view: [0.3, -1.6],
+    view: [0.25, -0.35],
   },
   {
     caption: '"Latest 100 readings for sensor X" names the partition key. Cassandra goes to one node, opens one partition, and reads a contiguous slice from the top. One place, in order, no searching.',
@@ -89,7 +89,7 @@ const steps: Step[] = [
     scan: false,
     focus: [tower[0], 1.6, tower[2]],
     distance: 7.5,
-    view: [0.35, -1.75],
+    view: [0.25, -0.35],
   },
   {
     caption: '"All readings above 50 across all sensors" names no partition key. The matches are scattered over every tower on every node. This table does not support that query. You model a second table for it, and copy the data.',
@@ -108,12 +108,12 @@ export default function CassPartitionMap3D() {
   const p = usePalette();
   return (
     <AnimFrame title="Partitions on the ring, rows sorted inside" steps={steps} interval={5400}>
-      {(_, s) => <Scene step={s} p={p} />}
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: Palette }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: Palette }) {
   const ringLinks: [Vec3, Vec3][] = Array.from({ length: NODES }, (_, n) => [nodePos(n), nodePos((n + 1) % NODES)]);
   const keyAt: Vec3 = [0, 2.6, 0];
   const hashLinks: [Vec3, Vec3][] = step.hash ? SENSORS.map((s) => [keyAt, [nodePos(s.node)[0], 0.3, nodePos(s.node)[2]]]) : [];
@@ -139,11 +139,13 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
     >
       <Links segments={ringLinks} color={p.fg} opacity={0.4} width={1.4} sketch />
       {Array.from({ length: NODES }, (_, n) => (
-        <Cube key={n} pos={nodePos(n)} size={[1.3, 0.2, 1.3]} color={p.fg} face={0.12} edge={0.7} edgeColor={p.fg} hint={`Node ${n + 1}. Owns one range of hash values on the ring.`} />
+        <Cube key={n} pos={nodePos(n)} size={[1.3, 0.2, 1.3]} color={p.fg} face={0.12} edge={0.5} edgeColor={p.fg} hint={`Node ${n + 1}. Owns one range of hash values on the ring.`} />
       ))}
 
       <Links segments={hashLinks} color={p.warn} opacity={step.hash ? 0.85 : 0} width={1.8} />
       <Dot pos={keyAt} color={p.warn} r={0.14} opacity={step.hash ? 1 : 0} hint="hash(sensor_id) picks the node." />
+      {step.hash && hashLinks.map((points, k) => <Runner key={k} points={points} run={index} color={p.warn} r={0.13} seconds={1.1} delay={0.5 + k * 0.7} />)}
+      {step.latest && <Runner points={Array.from({ length: LATEST }, (_, k): Vec3 => [tower[0], rowY(k), tower[2] + 0.5])} run={index} color={p.fg} r={0.09} seconds={2.4} delay={1} stops />}
       <Tag position={[keyAt[0], keyAt[1] + 0.45, 0]} text="hash(sensor_id)" color="var(--warn)" show={step.hash} />
 
       {SENSORS.map((s, si) => {
@@ -156,7 +158,7 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
               const inSlice = step.latest && si === X && k < LATEST;
               const hit = step.scan && v > 50;
               const show = step.towers;
-              const dim = step.zoom && si !== X ? 0.15 : 1;
+              const dim = step.zoom && si !== X ? 0.12 : 1;
               return (
                 <group key={k}>
                   <Cube
@@ -187,10 +189,10 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
 
       <Tag position={[tower[0] - 0.85, rowY(0), tower[2]]} text="newest" show={step.zoom} />
       <Tag position={[tower[0] - 0.85, rowY(ROWS - 1), tower[2]]} text="oldest" show={step.zoom} />
-      <Tag position={[tower[0] - 0.24, rowY(ROWS - 1) - 0.32, tower[2] + 0.4]} text="read_at" show={step.zoom} />
-      <Tag position={[tower[0] + 0.3, rowY(ROWS - 1) - 0.32, tower[2] + 0.4]} text="value" color="var(--ok)" show={step.zoom} />
-      <Tag position={[tower[0] + 1.25, rowY(LATEST / 2 - 0.5), tower[2]]} text="one contiguous slice" color="var(--accent)" show={step.latest} />
-      <Tag position={[0, 3.3, 0]} text="no partition key: not supported" color="var(--bad)" show={step.scan} />
+      <Tag position={[tower[0] - 0.4, rowY(ROWS - 1) - 0.32, tower[2] + 0.9]} text="read_at" show={step.zoom} />
+      <Tag position={[tower[0] + 0.4, rowY(ROWS - 1) - 0.32, tower[2] + 0.9]} text="value" color="var(--ok)" show={step.zoom} />
+      <Tag position={[tower[0] + 1.35, rowY(LATEST / 2 - 0.5), tower[2]]} text="one contiguous slice" color="var(--accent)" show={step.latest} />
+      <Tag position={[0, 3.9, 0]} text="no partition key: not supported" color="var(--bad)" show={step.scan} />
     </Stage3D>
   );
 }

@@ -1,7 +1,7 @@
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
 import { Cube, type CubeTarget, type Vec3 } from '../three/blocks';
-import { Tag } from '../three/extras';
+import { Runner, Tag } from '../three/extras';
 import { usePalette } from '../three/theme';
 
 /** An LSM tree drawn as a building: a small memory floor on top, bigger disk floors below. */
@@ -15,6 +15,10 @@ interface Step {
   merging: boolean;
   /** True when floor 1 holds the bigger merged file. */
   bigF1: boolean;
+  /** True when the read ball checks memory, then each file from newest to oldest. */
+  read?: boolean;
+  /** True when the floor 1 file sinks into floor 2 and a new file lands on floor 0. */
+  sink?: boolean;
 }
 
 const steps: Step[] = [
@@ -41,6 +45,7 @@ const steps: Step[] = [
     fresh: 3,
     merging: false,
     bigF1: false,
+    read: true,
   },
   {
     caption:
@@ -52,20 +57,25 @@ const steps: Step[] = [
   },
   {
     caption:
-      'Each floor is about 10 times bigger than the one above it. Old data sinks down floor by floor. Writes stay fast because they only add. The price is reads that may check several floors, and disk work spent merging.',
+      'Each floor is about 10 times bigger than the one above it. Old data sinks down floor by floor, as the file from floor 1 does here. Writes stay fast because they only add. The price is reads that may check several floors, and disk work spent merging.',
     keys: 3,
     fresh: 3,
     merging: true,
     bigF1: true,
+    sink: true,
   },
 ];
 
 const EDGE = 0.6;
 const FLOOR0_X = [-1.5, 0, 1.5];
 const MERGE_POS: Vec3 = [0, -0.38, 0];
+const RAM_POS: Vec3 = [0, 2.85, 0];
+const OLD_POS: Vec3 = [0, -1.93, 0];
+/** A read checks memory, then the floor 0 files from newest to oldest, then floor 1. */
+const READ_PATH: Vec3[] = [[-0.5, 3, 0.75], [FLOOR0_X[2], 1.35, 0.8], [FLOOR0_X[1], 1.35, 0.8], [FLOOR0_X[0], 1.35, 0.8], [0, -0.25, 1]];
 
 const TAGS: { text: string; pos: Vec3 }[] = [
-  { text: 'memory (RAM)', pos: [-2.2, 2.6, 0] },
+  { text: 'memory (RAM)', pos: [-2.7, 2.6, 0] },
   { text: 'disk floor 0', pos: [-3.3, 1.0, 0] },
   { text: 'disk floor 1', pos: [-4.0, -0.6, 0] },
   { text: 'disk floor 2', pos: [-4.8, -2.2, 0] },
@@ -74,13 +84,13 @@ const TAGS: { text: string; pos: Vec3 }[] = [
 export default function StorageLsmFloors3D() {
   const p = usePalette();
   return (
-    <AnimFrame title="An LSM tree as floors of a building" steps={steps} interval={4800}>
-      {(_, s) => <Scene step={s} p={p} />}
+    <AnimFrame title="An LSM tree as floors of a building" steps={steps} interval={6000}>
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: ReturnType<typeof usePalette> }) {
   const cubes: { key: string; t: CubeTarget }[] = [];
 
   // A hidden box keeps its place and fades out: face 0 and edge 0.
@@ -103,36 +113,41 @@ function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
   ['f0a', 'f0b', 'f0c'].forEach((key, i) => {
     const home: Vec3 = [FLOOR0_X[i], 1.2, 0];
     const on = !step.merging && i < step.fresh;
-    add(key, step.merging ? MERGE_POS : home, [1.1, 0.35, 1.0], p.ok, fade(on, 0.6), 'A sorted file flushed from memory. Never edited again.');
+    // A file that does not exist yet waits, unseen, in memory. So a flush shows it coming down from there.
+    add(key, step.merging ? MERGE_POS : on ? home : RAM_POS, [1.1, 0.35, 1.0], p.ok, fade(on, 0.6), 'A sorted file flushed from memory. Never edited again.');
   });
+
+  add('f0d', step.sink ? [FLOOR0_X[0], 1.2, 0] : RAM_POS, [1.1, 0.35, 1.0], p.ok, fade(!!step.sink, 0.6), 'The next sorted file from memory.');
 
   // Merged file on floor 1.
   const f1Size: Vec3 = step.bigF1 ? [5.2, 0.4, 1.4] : [4.2, 0.4, 1.3];
-  add('f1', MERGE_POS, f1Size, p.warn, fade(true, 0.6), 'Floor 1: files merged by compaction. Only the newest copy of each key is kept.');
+  add('f1', step.sink ? OLD_POS : MERGE_POS, f1Size, p.warn, fade(!step.sink, 0.6), 'Floor 1: files merged by compaction. Only the newest copy of each key is kept.');
 
   // Older data on floor 2.
-  add('f2', [0, -1.95, 0], [6.6, 0.45, 1.8], p.muted, fade(true, 0.45), 'Floor 2: older data, about 10 times bigger than floor 1.');
+  add('f2', OLD_POS, step.sink ? [7.2, 0.55, 2.1] : [6.4, 0.45, 1.8], p.muted, fade(true, 0.45), 'Floor 2: older data, about 10 times bigger than floor 1.');
 
   const legend = [
     { label: 'New writes in memory', color: p.accent },
     { label: 'Fresh files on floor 0', color: p.ok },
     { label: 'Merged file on floor 1', color: p.warn },
     { label: 'Older data on floor 2', color: p.muted },
+    ...(step.read ? [{ label: 'A read, looking for one key', color: p.fg }] : []),
   ];
 
   return (
     <Stage3D
       label="An LSM tree drawn as floors: a small memory floor on top and bigger disk floors below, with files moving down as they merge."
-      distance={14}
+      distance={14.5}
       legend={legend}
-      angle={[0.35, -0.55]}
+      angle={[0.35, -0.4]}
       ground={-2.5}
       groundSize={16}
-      focus={[0, step.merging ? -0.2 : step.fresh ? 1.2 : 1.8, 0]}
+      focus={[-0.4, 0.2, 0]}
     >
       {cubes.map((c) => (
         <Cube key={c.key} {...c.t} />
       ))}
+      {step.read && <Runner points={READ_PATH} run={index} color={p.fg} r={0.16} seconds={4} stops />}
       {TAGS.map((t) => (
         <Tag key={t.text} position={t.pos} text={t.text} />
       ))}

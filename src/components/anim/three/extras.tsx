@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { Vec3 } from './blocks';
+import { LAND } from './land';
 import { MAX_DT, springStep, useReducedMotion } from './theme';
 import { LabelContext, TOON_GRADIENT, inkStrokes, makeInk, useHint, useWake, type LabelEntry } from './ink';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
@@ -285,39 +286,143 @@ export function Arc({ points, color, progress = 1, opacity = 1, width = 0.03 }: 
   );
 }
 
-/** A see-through globe with latitude and longitude lines. Its fill hides lines on the far side. */
+/** The land drawn flat, one pixel column per slice of longitude, for the globe's skin. */
+function landSkin(land: string, sea: string): THREE.CanvasTexture {
+  const w = 2048;
+  const h = 1024;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d')!;
+  g.fillStyle = sea;
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = land;
+  g.beginPath();
+  for (const ring of LAND) {
+    // Some land crosses the date line. Its longitudes are made continuous, and it is drawn once per side of the map.
+    let shift = 0;
+    const path = ring.map(([lon, lat], i) => {
+      const step = i ? lon - ring[i - 1][0] : 0;
+      if (Math.abs(step) > 180) shift -= Math.sign(step) * 360;
+      return [((lon + shift + 180) / 360) * w, ((90 - lat) / 180) * h];
+    });
+    for (const side of [-w, 0, w]) {
+      path.forEach(([x, y], i) => (i ? g.lineTo(x + side, y) : g.moveTo(x + side, y)));
+      g.closePath();
+    }
+  }
+  g.fill('nonzero');
+  // Antarctica runs all the way round, so the part next to the pole is filled by hand.
+  g.fillRect(0, (174 / 180) * h, w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+
+const BALL = new THREE.SphereGeometry(1, 96, 64);
+
+/** A globe with tinted land, inked coastlines and a faint grid. Its fill hides lines on the far side. */
 export function Globe({ r, line, fill }: { r: number; line: string; fill: string }) {
-  const grid = useMemo(() => {
-    const pts: number[] = [];
-    const seg = 64;
-    for (let lat = -60; lat <= 60; lat += 30) {
-      for (let i = 0; i < seg; i++) {
-        const a = latLon(lat, (i / seg) * 360 - 180, r * 1.003);
-        const b = latLon(lat, ((i + 1) / seg) * 360 - 180, r * 1.003);
-        pts.push(...a, ...b);
-      }
-    }
-    for (let lon = -180; lon < 180; lon += 30) {
-      for (let i = 0; i < seg; i++) {
-        const a = latLon((i / seg) * 180 - 90, lon, r * 1.003);
-        const b = latLon(((i + 1) / seg) * 180 - 90, lon, r * 1.003);
-        pts.push(...a, ...b);
-      }
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-    return g;
+  const { grid, coast } = useMemo(() => {
+    const make = (paths: [number, number][][], lift: number) => {
+      const pts = paths.flatMap((path) => path.slice(1).flatMap(([lon, lat], i) => [...latLon(path[i][1], path[i][0], r * lift), ...latLon(lat, lon, r * lift)]));
+      return new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    };
+    const steps = (n: number, at: (t: number) => [number, number]) => Array.from({ length: n + 1 }, (_, i) => at(i / n));
+    const parallels = [-60, -30, 0, 30, 60].map((lat) => steps(64, (t) => [t * 360 - 180, lat]));
+    const meridians = Array.from({ length: 12 }, (_, i) => steps(64, (t) => [i * 30 - 180, t * 180 - 90]));
+    // The outline data closes some shapes along the date line. Those edges are cuts in the map, not coasts.
+    const shores = LAND.flatMap((ring) => ring.slice(1).map((b, i): [number, number][] => [ring[i], b])).filter(([a, b]) => Math.abs(a[0] - b[0]) < 180 && !(Math.abs(a[0]) > 179.5 && Math.abs(b[0]) > 179.5) && a[1] > -89 && b[1] > -89);
+    return { grid: make([...parallels, ...meridians], 1.002), coast: make(shores, 1.003) };
   }, [r]);
-  useEffect(() => () => grid.dispose(), [grid]);
+  const skin = useMemo(() => {
+    const mix = (share: number) => `#${new THREE.Color(fill).lerp(new THREE.Color(line), share).getHexString()}`;
+    return landSkin(mix(0.17), mix(0.025));
+  }, [line, fill]);
+  useEffect(
+    () => () => {
+      grid.dispose();
+      coast.dispose();
+    },
+    [grid, coast],
+  );
+  useEffect(() => () => skin.dispose(), [skin]);
 
   return (
     <group>
-      <mesh geometry={SPHERE} scale={[r, r, r]}>
-        <meshBasicMaterial color={fill} transparent opacity={0.92} />
+      <mesh geometry={BALL} scale={[r, r, r]}>
+        <meshBasicMaterial map={skin} toneMapped={false} />
+      </mesh>
+      {/* A slightly larger ball seen from inside: only its rim shows, as an ink outline. */}
+      <mesh geometry={BALL} scale={r * 1.006}>
+        <meshBasicMaterial color={line} side={THREE.BackSide} transparent opacity={0.6} />
       </mesh>
       <lineSegments geometry={grid}>
-        <lineBasicMaterial color={line} transparent opacity={0.28} />
+        <lineBasicMaterial color={line} transparent opacity={0.1} />
       </lineSegments>
+      <lineSegments geometry={coast}>
+        <lineBasicMaterial color={line} transparent opacity={0.55} />
+      </lineSegments>
+    </group>
+  );
+}
+
+/**
+ * A ball that travels along `points`: a lookup, a request, a log entry. It starts when it appears or when `run` changes,
+ * so pass the step index as `run`. `stops` holds it a moment at every point, for a path of separate reads.
+ * It rests at the end unless `vanish` is set. With less motion it simply sits at the end.
+ */
+export function Runner({
+  points,
+  run,
+  color,
+  r = 0.1,
+  seconds = 1.6,
+  delay = 0.5,
+  repeat = 1,
+  stops = false,
+  vanish = false,
+}: {
+  points: Vec3[];
+  run: number;
+  color: string;
+  r?: number;
+  seconds?: number;
+  delay?: number;
+  repeat?: number;
+  stops?: boolean;
+  vanish?: boolean;
+}) {
+  const reduced = useReducedMotion();
+  const wake = useWake();
+  const ball = useRef<THREE.Group>(null);
+  const clock = useRef({ run: NaN, time: 0 }).current;
+
+  useFrame((_, rawDt) => {
+    const g = ball.current;
+    if (!g) return;
+    if (clock.run !== run) Object.assign(clock, { run, time: 0 });
+    clock.time += Math.min(rawDt, MAX_DT);
+    const end = delay + seconds * repeat;
+    const done = reduced || clock.time >= end;
+    if (!done) wake();
+    g.visible = done ? !vanish : clock.time >= delay;
+    const share = done ? 1 : (Math.max(0, clock.time - delay) / seconds) % 1;
+    const along = share * (points.length - 1);
+    const leg = Math.min(points.length - 2, Math.floor(along));
+    const part = along - leg;
+    // With stops, the first part of each leg is the wait and the rest is an eased move.
+    const t = stops ? THREE.MathUtils.smoothstep(part, 0.35, 1) : part;
+    const [a, b] = [points[leg], points[leg + 1]];
+    g.position.set(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
+  });
+
+  return (
+    <group ref={ball} visible={false} scale={r}>
+      <mesh geometry={SPHERE}>
+        <meshToonMaterial color={color} gradientMap={TOON_GRADIENT} />
+      </mesh>
     </group>
   );
 }

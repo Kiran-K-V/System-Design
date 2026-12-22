@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
 import { Cube, type Vec3 } from '../three/blocks';
-import { Arc, Dot, Globe, Tag, globeArc, latLon } from '../three/extras';
+import { Arc, Dot, Globe, Runner, Tag, globeArc, latLon } from '../three/extras';
 import { usePalette, type Palette } from '../three/theme';
 
 /**
@@ -75,12 +75,12 @@ export default function LiveEdgeGlobe3D() {
   const p = usePalette();
   return (
     <AnimFrame title="One live segment, every edge, the same second" steps={steps} interval={5600}>
-      {(_, s) => <Scene step={s} p={p} />}
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: Palette }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: Palette }) {
   const geo = useMemo(() => {
     const origin = latLon(ORIGIN.lat, ORIGIN.lon, SURF);
     const edges = EDGES.map((e) => latLon(e.lat, e.lon, SURF));
@@ -147,7 +147,6 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
             face={inWindow ? 0.75 : 0}
             edge={inWindow ? 0.8 : 0}
             edgeColor={fresh ? p.accent : p.warn}
-            pop={fresh && ph === 'late'}
             hint={`Segment ${n}, a few seconds of the match.${n === step.newest ? ' The live edge.' : ''}`}
           />
         );
@@ -160,10 +159,11 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
 
       {EDGES.map((e, i) => (
         <group key={e.name}>
-          <Dot pos={geo.edges[i]} color={missing ? p.bad : ph === 'serve' || ph === 'late' ? p.ok : p.fg} r={0.038} pop={ph === 'miss'} hint={`Edge server in ${e.name}. Serves the viewers around it.`} />
+          <Dot pos={geo.edges[i]} color={missing ? p.bad : ph === 'serve' || ph === 'late' ? p.ok : p.fg} r={0.038} hint={`Edge server in ${e.name}. Serves the viewers around it.`} />
           <Tag position={latLon(e.lat + e.lab[0], e.lon + e.lab[1], LABEL)} text={e.name} hideBehind />
           <Arc points={geo.up[i]} color={p.accent} progress={ph === 'coalesce' ? 1 : 0} opacity={ph === 'coalesce' ? 1 : 0} width={0.009} />
           <Arc points={geo.down[i]} color={p.ok} progress={ph === 'serve' ? 1 : 0} opacity={ph === 'serve' ? 0.8 : 0} width={0.009} />
+          {(ph === 'coalesce' || ph === 'serve') && <Runner points={ph === 'serve' ? geo.down[i] : geo.up[i]} run={index} color={p.fg} r={0.024} seconds={1.4} repeat={ph === 'serve' ? 1 : 2} vanish />}
           {geo.viewers[i].map((v, k) => (
             <group key={k}>
               <Dot pos={v} color={missing ? p.bad : ph === 'serve' || ph === 'late' ? p.ok : p.muted} r={0.016} opacity={ph === 'coalesce' ? 0.45 : 1} />

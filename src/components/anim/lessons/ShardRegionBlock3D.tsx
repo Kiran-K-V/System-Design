@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import AnimFrame from '../AnimFrame';
 import Stage3D, { type LegendItem } from '../three/Stage3D';
 import { Cube, type CubeTarget, type Vec3 } from '../three/blocks';
-import { Arc, Tag, liftArc } from '../three/extras';
+import { Arc, Runner, Tag, liftArc } from '../three/extras';
 import { usePalette } from '../three/theme';
 
 /** Shards (left to right) and regions (front to back). Shard 0 = A to H, 1 = I to P, 2 = Q to Z. Region 0 = US-East, 1 = Europe, 2 = Asia. */
@@ -120,21 +120,30 @@ function Scene({ index, step, p }: { index: number; step: Step; p: ReturnType<ty
   if (index >= 3) legend.push({ label: 'Change sent to copies', color: p.ok });
 
   return (
-    <Stage3D label="Nine servers: three shards side by side, each copied into three regions front to back." distance={13} legend={legend} angle={[0.45, -0.5]} view={index === 0 ? [0.3, -0.2] : index === 1 ? [0.35, -0.15] : [0.5, -0.7]} ground={-0.75} groundSize={13}>
+    <Stage3D label="Nine servers: three shards side by side, each copied into three regions front to back." distance={12} legend={legend} angle={[0.45, -0.5]} view={index === 0 ? [0.35, -0.25] : index === 1 ? [0.4, -0.25] : [0.6, -0.55]} focus={[0, 0, index < 2 ? 1.4 : 0]} ground={-0.75} groundSize={13}>
       {cubes.map((c) => (
         <Cube key={c.key} {...c.t} />
       ))}
       <Arc key="arc-a" points={arcs[0]} color={p.ok} width={0.03} progress={step.arcProgress} opacity={step.arcOpacity} />
       <Arc key="arc-b" points={arcs[1]} color={p.ok} width={0.03} progress={step.arcProgress} opacity={step.arcOpacity} />
+      {index === 3 && (
+        <>
+          <Runner points={[[0, 2.6, 1.8], [0, 0.75, 1.8]]} run={index} color={p.fg} r={0.14} seconds={0.8} delay={0.4} />
+          {arcs.map((points, k) => (
+            <Runner key={k} points={points} run={index} color={p.fg} r={0.12} seconds={1 + k * 0.5} delay={1.5} />
+          ))}
+        </>
+      )}
+      {index === 4 && <Runner points={[[0, 2.4, 0], [0, 0.75, 0], [0, 2.4, 0]]} run={index} color={p.fg} r={0.14} seconds={2} stops vanish />}
       <Tag key="tag-all" position={[0, 1.0, 1.8]} text="all rows, A to Z" show={has('all')} />
       {SHARD_ROWS.map((text, s) => (
         <Tag key={`tag-shard-${s}`} position={[SHARD_X[s], 1.0, 1.8]} text={text} show={has('shards')} />
       ))}
       {REGION_NAME.map((text, r) => (
-        <Tag key={`tag-region-${r}`} position={[-3.9, 0, REGION_Z[r]]} text={text} show={has('regions')} />
+        <Tag key={`tag-region-${r}`} position={[4.2, 0, REGION_Z[r]]} text={text} show={has('regions')} />
       ))}
-      <Tag key="tag-write" position={[0, 1.1, 1.8]} text="write: key M" show={has('write')} />
-      <Tag key="tag-read" position={[0, 1.1, 0]} text="read: key M (may lag)" show={has('read')} />
+      <Tag key="tag-write" position={[-1.6, 1.3, 1.8]} text="write: key M" show={has('write')} />
+      <Tag key="tag-read" position={[0, 1.5, 0]} text="read: key M (may lag)" show={has('read')} />
     </Stage3D>
   );
 }

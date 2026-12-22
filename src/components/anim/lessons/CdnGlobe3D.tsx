@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
-import { Arc, Dot, Globe, Tag, globeArc, latLon } from '../three/extras';
+import { Arc, Dot, Globe, Runner, Tag, globeArc, latLon } from '../three/extras';
 import { usePalette } from '../three/theme';
 
 interface Glide {
@@ -60,27 +60,27 @@ const R = 2.2;
 const SURFACE = R * 1.01;
 const LABEL_HEIGHT = R * 1.15;
 const ORIGIN = { lat: 40.7, lon: -74.0 };
+/** `edge` is a real city close to each user: Amsterdam, Abuja, Monterrey and Belo Horizonte. */
 const USERS = [
-  { name: 'London', lat: 51.5, lon: -0.1 },
-  { name: 'Lagos', lat: 6.5, lon: 3.4 },
-  { name: 'Mexico City', lat: 19.4, lon: -99.1 },
-  { name: 'Sao Paulo', lat: -23.5, lon: -46.6 },
+  { name: 'London', lat: 51.5, lon: -0.1, edge: [52.4, 4.9] },
+  { name: 'Lagos', lat: 6.5, lon: 3.4, edge: [9.1, 7.4] },
+  { name: 'Mexico City', lat: 19.4, lon: -99.1, edge: [25.7, -100.3] },
+  { name: 'Sao Paulo', lat: -23.5, lon: -46.6, edge: [-19.9, -43.9] },
 ];
-const EDGE_OFFSET = { lat: 5, lon: 6 };
 
 export default function CdnGlobe3D() {
   const p = usePalette();
   return (
     <AnimFrame title="A CDN on a globe: from one far origin to nearby edges" steps={steps} interval={5000}>
-      {(_, s) => <Scene step={s} p={p} />}
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: ReturnType<typeof usePalette> }) {
   const geo = useMemo(() => {
     const origin = latLon(ORIGIN.lat, ORIGIN.lon, SURFACE);
-    const edges = USERS.map((u) => latLon(u.lat + EDGE_OFFSET.lat, u.lon + EDGE_OFFSET.lon, SURFACE));
+    const edges = USERS.map((u) => latLon(u.edge[0], u.edge[1], SURFACE));
     const users = USERS.map((u, i) => {
       const user = latLon(u.lat, u.lon, SURFACE);
       return {
@@ -91,8 +91,8 @@ function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
         toEdge: globeArc(user, edges[i], SURFACE, 1.2),
       };
     });
-    const sydneyEdge = edges[USERS.findIndex((u) => u.name === 'Lagos')];
-    return { origin, users, fill: globeArc(sydneyEdge, origin, SURFACE, 0.25) };
+    const lagosEdge = edges[USERS.findIndex((u) => u.name === 'Lagos')];
+    return { origin, users, fill: globeArc(lagosEdge, origin, SURFACE, 0.25) };
   }, []);
 
   const legend = [
@@ -105,9 +105,9 @@ function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
   return (
     <Stage3D
       label="A globe with users in four cities, an origin server in New York, and edge servers near each user."
-      distance={9}
+      distance={8}
       legend={legend}
-      angle={[0.44, -1.05]}
+      angle={[0.3, -1.05]}
     >
       <Globe r={R} line={p.fg} fill={p.bg} />
       <Dot pos={geo.origin} color={p.warn} r={0.1} hint="Origin server in New York. It holds the master copy of every file." />
@@ -121,10 +121,14 @@ function Scene({ step, p }: { step: Step; p: ReturnType<typeof usePalette> }) {
             <Dot pos={g.edge} color={p.ok} r={0.08} opacity={step.edges ? 1 : 0} hint={`Edge server near ${u.name}. Keeps copies of popular files.`} pop={step.fill.progress > 0 && u.name === 'Lagos'} />
             <Arc points={g.toOrigin} color={p.accent} progress={step.toOrigin.progress} opacity={step.toOrigin.opacity} width={0.025} />
             <Arc points={g.toEdge} color={p.ok} progress={step.toEdge.progress} opacity={step.toEdge.opacity} width={0.025} />
+            {/* The same request, there and back: long to the origin, short to the edge. */}
+            {index === 0 && <Runner points={[...g.toOrigin, ...[...g.toOrigin].reverse()]} run={index} color={p.fg} r={0.06} seconds={3.6} repeat={2} vanish />}
+            {index === 2 && <Runner points={[...g.toEdge, ...[...g.toEdge].reverse()]} run={index} color={p.fg} r={0.05} seconds={0.8} repeat={5} vanish />}
           </group>
         );
       })}
       <Arc points={geo.fill} color={p.warn} progress={step.fill.progress} opacity={step.fill.opacity} width={0.025} />
+      {index === 3 && <Runner points={[...geo.fill, ...[...geo.fill].reverse()]} run={index} color={p.fg} r={0.06} seconds={3.4} vanish />}
     </Stage3D>
   );
 }

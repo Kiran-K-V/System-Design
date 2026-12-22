@@ -1,7 +1,7 @@
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
 import { Cube, type Vec3 } from '../three/blocks';
-import { Dot, Links, Tag } from '../three/extras';
+import { Dot, Links, Runner, Tag } from '../three/extras';
 import { usePalette, type Palette } from '../three/theme';
 
 /**
@@ -33,36 +33,36 @@ const steps: Step[] = [
   {
     caption: 'A table is split into partitions. Each one is designed to deliver at most 1,000 write units and 3,000 read units a second. The glass lid on each partition marks its write ceiling.',
     mode: 'empty',
-    view: [0.4, -0.45],
-    distance: 15,
+    view: [0.4, -0.25],
+    distance: 13.5,
     focusY: 1,
   },
   {
     caption: 'With a good partition key, such as a user ID, the hash spreads writes over all partitions. Every bar stays well under its lid. The table can use its full quota.',
     mode: 'even',
-    view: [0.35, -0.5],
-    distance: 15,
+    view: [0.4, -0.25],
+    distance: 13.5,
     focusY: 1,
   },
   {
     caption: `Now one post goes viral. Suppose it gets ${DEMAND.toLocaleString('en-US')} writes a second, all with the key post#17. One key hashes to one partition, so all of it lands here. Anything above the lid is throttled: rejected with an error, to retry later. The other partitions sit idle.`,
     mode: 'hot',
-    view: [0.25, -0.3],
+    view: [0.3, -0.25],
     distance: 14,
     focusY: 2,
   },
   {
     caption: `The fix for a key that must stay hot: a write-shard suffix. Each write adds a random number from 0 to 9, such as post#17#3. Now ten keys hash to ten partitions, and each gets about ${(DEMAND / PARTS).toLocaleString('en-US')} units. Everything fits under the lids.`,
     mode: 'sharded',
-    view: [0.4, -0.55],
-    distance: 15,
+    view: [0.4, -0.25],
+    distance: 13.5,
     focusY: 1,
   },
   {
     caption: 'The price is paid on reads. To read post#17 you must query all ten keys, post#17#0 to post#17#9, and merge the results. Writes got cheap. Reads got ten times the work.',
     mode: 'read',
-    view: [0.55, -0.4],
-    distance: 15,
+    view: [0.4, -0.25],
+    distance: 14,
     focusY: 2,
   },
 ];
@@ -71,12 +71,12 @@ export default function DdbHotPartition3D() {
   const p = usePalette();
   return (
     <AnimFrame title="A hot partition, then a write-shard suffix" steps={steps} interval={5600}>
-      {(_, s) => <Scene step={s} p={p} />}
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: Palette }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: Palette }) {
   const m = step.mode;
   const hotLoad = (i: number) => (m === 'hot' && i === HOT ? DEMAND : m === 'sharded' || m === 'read' ? DEMAND / PARTS : 0);
   const base = (i: number) => (m === 'empty' ? 0 : m === 'hot' ? BASE[i] * 0.25 : BASE[i]);
@@ -111,9 +111,9 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
         return (
           <group key={i}>
             {/* Partition slab. */}
-            <Cube pos={[px(i), 0, 0]} size={[0.9, 0.16, 0.9]} color={isHot ? p.bad : p.fg} face={0.25} edge={0.7} edgeColor={isHot ? p.bad : p.fg} hint={`Partition ${i + 1}. Up to 1,000 write units and 3,000 read units a second.`} />
+            <Cube pos={[px(i), 0, 0]} size={[0.9, 0.16, 0.9]} color={isHot ? p.bad : p.surface} face={0.5} edge={0.6} edgeColor={isHot ? p.bad : p.fg} hint={`Partition ${i + 1}. Up to 1,000 write units and 3,000 read units a second.`} />
             {/* Glass lid at the write ceiling. */}
-            <Cube pos={[px(i), H + 0.08, 0]} size={[0.86, 0.03, 0.86]} color={p.fg} face={0.08} edge={0.55} edgeColor={p.fg} hint="The write ceiling: 1,000 write units a second." />
+            <Cube pos={[px(i), H + 0.08, 0]} size={[0.86, 0.03, 0.86]} color={p.fg} face={0.1} edge={0.35} edgeColor={p.fg} hint="The write ceiling: 1,000 write units a second." />
             {/* Ordinary writes. */}
             <Cube pos={[px(i), 0.08 + hOf(b) / 2, 0]} size={[0.5, Math.max(hOf(b), 0.001), 0.5]} color={p.muted} face={b ? 0.55 : 0} edge={b ? 0.5 : 0} edgeColor={p.fg} hint={`Ordinary writes: about ${Math.round(b)} units a second.`} />
             {/* Writes for the hot post, up to the lid. */}
@@ -143,6 +143,7 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
       })}
 
       <Links segments={readLinks} color={p.accent} opacity={m === 'read' ? 0.9 : 0} width={1.8} />
+      {m === 'read' && readLinks.map((points, i) => <Runner key={i} points={points} run={index} color={p.accent} r={0.1} seconds={1.6} delay={0.6 + i * 0.08} vanish />)}
       <Dot pos={merge} color={p.accent} r={0.16} opacity={m === 'read' ? 1 : 0} pop={m === 'read'} hint="The app merges ten query results into one answer." />
       <Tag position={[merge[0] + 1.4, merge[1], 0]} text="merge 10 results" color="var(--accent)" show={m === 'read'} />
       <Tag position={[px(HOT) + 1.3, H + 0.7, 0]} text="throttled" color="var(--bad)" show={m === 'hot'} />

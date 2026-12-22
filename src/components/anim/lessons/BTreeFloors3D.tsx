@@ -1,7 +1,7 @@
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
 import { Cube, type Vec3 } from '../three/blocks';
-import { Dot, Links, Tag } from '../three/extras';
+import { Links, Runner, Tag } from '../three/extras';
 import { usePalette, type Palette } from '../three/theme';
 
 /**
@@ -47,9 +47,9 @@ const steps: Step[] = [
     look: 0,
     memory: false,
     range: false,
-    focusY: 1.6,
-    distance: 13,
-    view: [0.45, -0.5],
+    focusY: 2.2,
+    distance: 9,
+    view: [0.45, -0.35],
   },
   {
     caption: 'Each pointer leads to a child page that covers one range of keys. Five are drawn. A real page has about 500 children, so this floor holds about 500 pages.',
@@ -58,9 +58,9 @@ const steps: Step[] = [
     look: 0,
     memory: false,
     range: false,
-    focusY: 1,
-    distance: 15,
-    view: [0.45, -0.55],
+    focusY: 1.4,
+    distance: 13.5,
+    view: [0.45, -0.25],
   },
   {
     caption: 'One more floor: the leaves. In a real tree it holds about 500 × 500 = 250,000 pages and reaches over 100 million keys. Look at the shape: the leaves are almost the whole tree. PostgreSQL says over 99% of index pages are leaves.',
@@ -70,8 +70,8 @@ const steps: Step[] = [
     memory: false,
     range: false,
     focusY: 0,
-    distance: 17,
-    view: [0.5, -0.65],
+    distance: 15,
+    view: [0.45, -0.25],
   },
   {
     caption: `Find key ${KEY}. Read the root and pick the child for 100 to 199. Read that page and pick the leaf for 125 to 149. Read the leaf, which points at the row's table page. One page read per floor: the tree's height is the cost.`,
@@ -80,9 +80,9 @@ const steps: Step[] = [
     look: 4,
     memory: false,
     range: false,
-    focusY: -0.3,
-    distance: 15,
-    view: [0.35, -0.3],
+    focusY: 0,
+    distance: 14,
+    view: [0.35, -0.2],
   },
   {
     caption: 'Now color the floors by where they live. The root and inner floor are small, so every server keeps them in RAM. Only the leaf and the table page come from the SSD: two reads, well under a millisecond.',
@@ -92,8 +92,8 @@ const steps: Step[] = [
     memory: true,
     range: false,
     focusY: 0,
-    distance: 16,
-    view: [0.3, -0.85],
+    distance: 14,
+    view: [0.35, -0.4],
   },
   {
     caption: 'A range query, BETWEEN 100 AND 199, finds the first leaf the same way. Then it walks sideways along the chain of leaves, with no trip back up the tree. That chain is what the "+" in B+tree adds.',
@@ -103,21 +103,21 @@ const steps: Step[] = [
     memory: false,
     range: true,
     focusY: -0.6,
-    distance: 13,
-    view: [0.75, -0.2],
+    distance: 13.5,
+    view: [0.6, -0.15],
   },
 ];
 
 export default function BTreeFloors3D() {
   const p = usePalette();
   return (
-    <AnimFrame title="A B+tree as floors: one page read per floor" steps={steps} interval={5200}>
-      {(_, s) => <Scene step={s} p={p} />}
+    <AnimFrame title="A B+tree as floors: one page read per floor" steps={steps} interval={6000}>
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: Palette }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: Palette }) {
   const ram = step.memory ? p.ok : null;
   const ssd = step.memory ? p.warn : null;
 
@@ -144,10 +144,13 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
   const rangeChain = chain.filter((_, j) => RANGE.includes(j) && RANGE.includes(j + 1));
 
   // The lookup path, drawn down to the floor it has reached.
-  const stops: Vec3[] = [rootPos, innerPos(HIT_INNER), leafPos(HIT_LEAF), tablePos(HIT_TABLE)];
+  const firstLeaf = step.range ? RANGE[0] : HIT_LEAF;
+  const stops: Vec3[] = [rootPos, innerPos(HIT_INNER), leafPos(firstLeaf), tablePos(HIT_TABLE)];
   const reached = Math.max(0, Math.min(step.look, 4));
   const path: [Vec3, Vec3][] = stops.slice(1, reached).map((s, k) => [stops[k], s]);
-  const ball = reached > 0 ? stops[reached - 1] : rootPos;
+  // The ball rides in front of the pages it reads. In a range query it goes on along the leaf chain.
+  const visits = [...stops.slice(0, reached), ...(step.range ? RANGE.slice(1).map(leafPos) : [])].map(([x, y]): Vec3 => [x, y + 0.2, 0.75]);
+  const end = visits[visits.length - 1] ?? rootPos;
   const lit = (floor: number) => step.look >= floor + 1;
 
   const page = (color: string, on: boolean, floorColor: string | null) => ({
@@ -182,7 +185,7 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
       legend={legend}
       angle={[0.45, -0.5]}
       ground={-3}
-      groundSize={18}
+      groundSize={20}
     >
       <Cube pos={rootPos} size={[2.4, 0.32, 1.1]} {...page(p.muted, lit(0), ram)} hint="Root page: one 8 KB page. Every lookup reads it, so it is always in RAM." />
       {Array.from({ length: INNER }, (_, i) => (
@@ -235,13 +238,13 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
       <Links segments={chain} color={p.fg} opacity={step.leaves ? 0.35 : 0} width={1.2} />
       <Links segments={rangeChain} color={p.accent} opacity={step.range ? 1 : 0} width={3.2} />
       <Links segments={path} color={p.warn} opacity={path.length ? 1 : 0} width={3.2} />
-      <Dot pos={[ball[0], ball[1] + 0.32, ball[2]]} color={p.warn} r={0.13} opacity={step.look > 0 ? 1 : 0} pop={step.look > 0} hint={`Looking for key ${KEY}.`} />
+      {visits.length > 1 && <Runner points={visits} run={index} color={p.fg} r={0.15} seconds={visits.length * 0.75} stops />}
 
       <Tag position={[-3.6, Y.root, 0]} text="root · 1 page" color={step.memory ? 'var(--ok)' : undefined} />
       <Tag position={[-6.9, Y.inner, 0]} text="inner · ~500 pages" color={step.memory ? 'var(--ok)' : undefined} show={step.inner} />
       <Tag position={[-6.9, Y.leaf, 0]} text={step.memory ? 'leaves · on SSD' : 'leaves · ~250,000 pages'} show={step.leaves} />
       <Tag position={[-6.9, Y.table, 0]} text="table pages" show={step.leaves} />
-      <Tag position={[ball[0] + 0.9, ball[1] + 0.6, 0]} text={`key ${KEY}`} color="var(--warn)" show={step.look > 0 && !step.range} />
+      <Tag position={[end[0], end[1] - 0.75, 0.9]} text={`key ${KEY}`} color="var(--warn)" show={step.look > 0 && !step.range} />
       <Tag position={[leafX(5.5), Y.leaf + 0.75, 0.3]} text="100 … 199" color="var(--accent)" show={step.range} />
     </Stage3D>
   );

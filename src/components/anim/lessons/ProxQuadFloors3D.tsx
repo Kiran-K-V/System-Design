@@ -1,13 +1,16 @@
+import { useMemo } from 'react';
+import * as THREE from 'three';
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
-import { CellField, Cube, type GridCell, type Vec3 } from '../three/blocks';
+import { Cube, type Vec3 } from '../three/blocks';
 import { Dot, Links, Tag } from '../three/extras';
 import { usePalette, type Palette } from '../three/theme';
 
 /**
- * A quadtree drawn as floors, one per depth. The root square is on top. Each floor below shows the cells at that
- * depth. A dense cluster keeps splitting; sparse corners stop early. A radius search then descends only into cells
- * that touch the circle. The tree is built for real from the points below, with a capacity of 4.
+ * A quadtree drawn as terraces. The root square is the ground slab, and the four children of a cell stand on top of it.
+ * So a crowded place grows into a tower of small cells and an empty corner stays low, with every leaf in plain view.
+ * A radius search climbs only into cells that touch the circle. The tree is built for real from the points below,
+ * with a capacity of 4.
  */
 
 type P2 = [number, number];
@@ -77,20 +80,21 @@ const near = (k: number) => Math.hypot(POINTS[k][0] - Q[0], POINTS[k][1] - Q[1])
 const HITS = [...CANDIDATES].filter(near);
 /** Depth of the leaf cell that holds each place. */
 const LEAF_DEPTH = POINTS.map((_, k) => CELLS.find((c) => c.leaf && c.pts.includes(k))!.depth);
-/** Floors that hold at least one leaf the search reached. The circle is drawn on each. */
-const SEARCH_FLOORS = [...new Set(CELLS.filter((c) => c.leaf && OPENED.has(c.path)).map((c) => c.depth))];
+/** Depths where the search reaches a leaf. The circle is drawn on the roof of each. */
+const SEARCH_DEPTHS = [...new Set(CELLS.filter((c) => c.leaf && OPENED.has(c.path)).map((c) => c.depth))];
 
-const FLOOR_GAP = 1.15;
-const fy = (depth: number) => 2.2 - depth * FLOOR_GAP;
-const at = (p: P2, depth: number, lift = 0.05): Vec3 => [p[0], fy(depth) + lift, -p[1]];
+const LEVEL = 0.5; // height of one terrace
+/** Height of the roof of a cell at this depth. */
+const roof = (depth: number) => (depth + 1) * LEVEL;
+const at = ([x, y]: P2, height: number): Vec3 => [x, height, -y];
 
 interface Step {
   caption: string;
-  /** Deepest floor shown. */
+  /** Deepest level shown. */
   shown: number;
   search: boolean;
   filter: boolean;
-  focusY: number;
+  focus: Vec3;
   distance: number;
   view: [number, number];
 }
@@ -101,136 +105,127 @@ const steps: Step[] = [
     shown: 0,
     search: false,
     filter: false,
-    focusY: fy(0),
+    focus: [0, 0.2, 0],
+    distance: 12,
+    view: [0.8, -0.45],
+  },
+  {
+    caption: `It splits into four equal quadrants, drawn one step up. A quadrant with ${CAP} places or fewer is done: it becomes a leaf and stops. The quadrant with the downtown is still too full.`,
+    shown: 1,
+    search: false,
+    filter: false,
+    focus: [0, 0.4, 0],
     distance: 12,
     view: [0.75, -0.45],
   },
   {
-    caption: `It splits into four equal quadrants, one floor down. A quadrant with ${CAP} places or fewer is done: it turns green and stops. The quadrant with the downtown is still too full.`,
-    shown: 1,
+    caption: `Only full cells keep splitting, and each split adds a step. The downtown grows into a tower ${DEPTH} splits high, made of small cells. The empty corners stay low and wide. The cells follow the data, which a fixed geohash grid cannot do.`,
+    shown: DEPTH,
     search: false,
     filter: false,
-    focusY: fy(0.5),
-    distance: 13,
+    focus: [0, 0.8, 0],
+    distance: 12,
     view: [0.6, -0.5],
   },
   {
-    caption: `Only full cells keep splitting. The downtown goes ${DEPTH} floors deep. The empty corners stay as big cells. The cells follow the data, which a fixed geohash grid cannot do.`,
-    shown: DEPTH,
-    search: false,
-    filter: false,
-    focusY: fy(DEPTH / 2),
-    distance: 15,
-    view: [0.35, -0.65],
-  },
-  {
-    caption: `A search for places within the circle. Start at the root and open only the cells that touch the circle. Every other branch is skipped, with its places never read. ${OPENED.size} of ${CELLS.length} cells are opened.`,
+    caption: `A search for places within the circle. Start at the bottom cell and open only the cells that touch the circle. Every other branch is skipped, with its places never read. ${OPENED.size} of ${CELLS.length} cells are opened.`,
     shown: DEPTH,
     search: true,
     filter: false,
-    focusY: fy(DEPTH / 2),
-    distance: 14,
-    view: [0.45, -0.3],
+    focus: [0.5, 1, 0.4],
+    distance: 10,
+    view: [0.75, -0.45],
   },
   {
     caption: `The leaf cells reached hold ${CANDIDATES.size} candidate places. The cells are squares and the search is a circle, so check the true distance of each. ${HITS.length} are inside. The rest are dropped.`,
     shown: DEPTH,
     search: true,
     filter: true,
-    focusY: fy(DEPTH * 0.6),
-    distance: 15,
-    view: [0.7, -0.4],
+    focus: [Q[0], 1.8, -Q[1]],
+    distance: 7,
+    view: [1.55, 0],
   },
 ];
 
 export default function ProxQuadFloors3D() {
   const p = usePalette();
   return (
-    <AnimFrame title="A quadtree as floors: split where it is crowded" steps={steps} interval={5400}>
+    <AnimFrame title="A quadtree as terraces: split where it is crowded" steps={steps} interval={6000}>
       {(_, s) => <Scene step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function ring(depth: number): [Vec3, Vec3][] {
-  const n = 48;
-  return Array.from({ length: n }, (_, i) => {
-    const a = (i / n) * Math.PI * 2;
-    const b = ((i + 1) / n) * Math.PI * 2;
-    return [at([Q[0] + Math.cos(a) * RADIUS, Q[1] + Math.sin(a) * RADIUS], depth, 0.07), at([Q[0] + Math.cos(b) * RADIUS, Q[1] + Math.sin(b) * RADIUS], depth, 0.07)];
-  });
+function ring(height: number): [Vec3, Vec3][] {
+  const n = 64;
+  const on = (i: number) => at([Q[0] + Math.cos((i / n) * Math.PI * 2) * RADIUS, Q[1] + Math.sin((i / n) * Math.PI * 2) * RADIUS], height);
+  return Array.from({ length: n }, (_, i) => [on(i), on(i + 1)]);
 }
+const RINGS = SEARCH_DEPTHS.map((d) => ring(roof(d) + 0.03));
 
 function Scene({ step, p }: { step: Step; p: Palette }) {
-  const bottom = step.shown;
-  // Each place sits on the floor of its own leaf cell, or on the deepest floor shown so far.
-  const pts: GridCell[] = POINTS.map((pt, k) => {
-    const [x, y, z] = at(pt, Math.min(LEAF_DEPTH[k], bottom), 0.02);
-    const color = step.filter ? (CANDIDATES.has(k) ? (near(k) ? p.ok : p.bad) : p.muted) : step.search && CANDIDATES.has(k) ? p.accent : p.fg;
-    return { x, y, z, color, h: 1 };
-  });
-  // Each cell drops a faint line to its children, so the tree reads as one structure.
-  const parentLinks: [Vec3, Vec3][] = CELLS.filter((c) => c.depth > 0 && c.depth <= step.shown).map((c) => {
-    const parent = CELLS.find((a) => a.path === c.path.slice(0, -1))!;
-    return [at([parent.x, parent.y], parent.depth, -0.02), at([c.x, c.y], c.depth, 0.04)];
-  });
+  const tones = useMemo(() => {
+    const mix = (color: string, share: number) => `#${new THREE.Color(p.surface).lerp(new THREE.Color(color), share).getHexString()}`;
+    return { full: mix(p.fg, 0.1), leaf: mix(p.ok, 0.7), opened: mix(p.accent, 0.6), skipped: mix(p.fg, 0.04) };
+  }, [p]);
 
   const legend = [
-    { label: 'Cell still splitting', color: p.muted },
-    { label: `Leaf cell (≤ ${CAP} places)`, color: p.ok },
-    ...(step.search ? [{ label: 'Opened by the search', color: p.accent }] : []),
-    ...(step.filter ? [{ label: 'Outside the circle', color: p.bad }] : []),
+    ...(step.search ? [{ label: 'Opened by the search', color: p.accent }, { label: 'Skipped cell' }] : [{ label: 'Cell too full: it splits', color: p.muted }, { label: `Leaf cell (${CAP} places or fewer)`, color: p.ok }]),
+    ...(step.filter ? [{ label: 'Inside the circle', color: p.ok }, { label: 'Outside the circle', color: p.bad }] : [{ label: 'Place', color: p.fg }]),
   ];
 
   return (
     <Stage3D
-      label="Stacked floors, one per quadtree depth. The top floor is one square; lower floors show smaller squares where places are crowded. A circle marks a radius search."
+      label="Terraces of square cells. Each split stands one step higher than its parent, so the crowded downtown is a tower of small cells and the empty corners are low and wide. A circle marks a radius search."
       distance={step.distance}
-      focus={[0.4, step.focusY, 0.4]}
+      focus={step.focus}
       view={step.view}
       legend={legend}
-      angle={[0.75, -0.45]}
-      ground={fy(DEPTH) - 0.6}
+      angle={steps[0].view}
+      ground={-0.05}
       groundSize={14}
     >
       {CELLS.map((c) => {
         const on = c.depth <= step.shown;
         const opened = step.search && OPENED.has(c.path);
-        const color = opened ? p.accent : c.leaf ? p.ok : p.muted;
+        // A hidden cell waits as a thin sheet on its parent's roof, so a split rises out of it.
+        const height = on ? LEVEL : 0.001;
         return (
           <Cube
             key={c.path}
-            pos={[c.x, fy(c.depth), -c.y]}
-            size={[c.size * 0.97, 0.04, c.size * 0.97]}
-            color={color}
-            face={on ? (opened ? 0.3 : c.leaf ? 0.18 : 0.06) : 0}
-            edge={on ? (step.search && !opened ? 0.25 : 0.7) : 0}
-            edgeColor={opened ? p.accent : c.leaf ? p.ok : p.fg}
+            pos={[c.x, c.depth * LEVEL + height / 2, -c.y]}
+            size={[c.size - 0.05, height, c.size - 0.05]}
+            color={step.search ? (opened ? tones.opened : tones.skipped) : c.leaf ? tones.leaf : tones.full}
+            face={on ? 1 : 0}
+            edge={on ? 0.55 : 0}
+            edgeColor={p.fg}
             hint={`Depth ${c.depth}: ${c.pts.length} place${c.pts.length === 1 ? '' : 's'}${c.leaf ? '. Leaf: no split needed.' : `, over capacity ${CAP}, so it split.`}`}
           />
         );
       })}
-      <Links segments={parentLinks} color={p.fg} opacity={0.18} width={1} />
-      <CellField key={`pts-${bottom}`} cells={pts} size={[0.09, 0.09, 0.09]} opacity={0.95} />
 
-      {step.search && (
-        <>
-          {SEARCH_FLOORS.map((d) => (
-            <Links key={d} segments={ring(d)} color={p.accent} opacity={1} width={2.4} />
-          ))}
-          <Links segments={ring(0)} color={p.accent} opacity={0.5} width={1.4} />
-          <Links segments={[[at(Q, 0, 0.6), at(Q, DEPTH, 0)]]} color={p.accent} opacity={0.5} width={1.2} />
-        </>
-      )}
-      <Dot pos={at(Q, DEPTH, 0.12)} color={p.accent} r={0.1} opacity={step.search ? 1 : 0} pop={step.filter} hint="The query point. Find places inside the circle." />
-      {HITS.map((k) => (
-        <Dot key={k} pos={at(POINTS[k], LEAF_DEPTH[k], 0.1)} color={p.ok} r={0.07} opacity={step.filter ? 1 : 0} pop={step.filter} hint="Inside the circle: a result." />
-      ))}
+      {POINTS.map((pt, k) => {
+        const inside = near(k);
+        const candidate = CANDIDATES.has(k);
+        const color = step.filter && candidate ? (inside ? p.ok : p.bad) : step.search && !candidate ? p.muted : p.fg;
+        return (
+          <Dot
+            key={k}
+            pos={at(pt, roof(Math.min(LEAF_DEPTH[k], step.shown)) + 0.06)}
+            color={color}
+            r={step.filter && candidate ? 0.075 : 0.06}
+            hint={!step.filter || !candidate ? 'A place.' : inside ? 'Inside the circle: a result.' : 'In an opened cell, but outside the circle: dropped.'}
+          />
+        );
+      })}
 
-      {Array.from({ length: DEPTH + 1 }, (_, d) => (
-        <Tag key={d} position={[-3.9, fy(d), 2.9]} text={d === 0 ? 'depth 0 · one cell' : `depth ${d}`} show={d <= step.shown} />
+      {RINGS.map((segments, i) => (
+        <Links key={i} segments={segments} color={p.fg} opacity={step.search ? 1 : 0} width={3} />
       ))}
-      <Tag position={[1.1, fy(0) + 0.4, 0.9]} text="downtown" show={step.shown === 0} />
+      <Links segments={[[at(Q, roof(0)), at(Q, roof(DEPTH) + 0.7)]]} color={p.fg} opacity={step.search && !step.filter ? 0.9 : 0} width={2} />
+      <Tag position={at(Q, roof(DEPTH) + 0.85)} text="search here" show={step.search && !step.filter} />
+      <Tag position={at([1.1, -0.9], roof(Math.min(step.shown, DEPTH)) + 0.6)} text="downtown" show={!step.search} />
+      <Tag position={at([-1.5, 1.5], roof(1) + 0.4)} text="almost empty: stays low" show={step.shown === DEPTH && !step.search} />
     </Stage3D>
   );
 }

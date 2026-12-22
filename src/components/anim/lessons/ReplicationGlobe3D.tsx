@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import AnimFrame from '../AnimFrame';
 import Stage3D from '../three/Stage3D';
 import type { Vec3 } from '../three/blocks';
-import { Arc, Dot, Globe, Tag, globeArc, latLon } from '../three/extras';
+import { Arc, Dot, Globe, Runner, Tag, globeArc, latLon } from '../three/extras';
 import { usePalette, type Palette } from '../three/theme';
 
 /**
@@ -118,12 +118,12 @@ export default function ReplicationGlobe3D() {
   const p = usePalette();
   return (
     <AnimFrame title="Replication across regions: lag, failover, fencing" steps={steps} interval={5600}>
-      {(_, s) => <Scene step={s} p={p} />}
+      {(i, s) => <Scene index={i} step={s} p={p} />}
     </AnimFrame>
   );
 }
 
-function Scene({ step, p }: { step: Step; p: Palette }) {
+function Scene({ index, step, p }: { index: number; step: Step; p: Palette }) {
   const arcs = useMemo(() => {
     const pairs: [Region, Region][] = [
       ['virginia', 'oregon'],
@@ -205,6 +205,12 @@ function Scene({ step, p }: { step: Step; p: Palette }) {
         const v = step.log[k];
         return <Arc key={k} points={pts} color={v !== undefined && v < 1 ? p.warn : k.startsWith('frankfurt') ? p.accent : p.warn} progress={v ?? 0} opacity={v === undefined ? 0 : v >= 1 ? 0.55 : 1} width={0.028} />;
       })}
+
+      {/* The log entry itself. It rests where it has got to, so an entry still on its way stops short of the follower. */}
+      {Object.entries(step.log).map(([k, v]) => (
+        <Runner key={`run-${k}`} points={arcs.log[k].slice(0, Math.max(2, Math.round(arcs.log[k].length * v!)))} run={index} color={p.warn} r={0.065} seconds={k === 'virginia>oregon' ? 0.9 : 2.2} vanish={v! >= 1} />
+      ))}
+      {step.read !== 'none' && <Runner points={[...arcs.read, ...[...arcs.read].reverse()]} run={index} color={step.read === 'stale' ? p.bad : p.ok} r={0.05} seconds={1.6} delay={0.8} repeat={2} vanish />}
 
       <Dot pos={arcs.user} color={p.fg} r={0.06} opacity={step.read === 'none' ? 0 : 1} hint="A user in Bengaluru. Reads go to the nearest copy, in Mumbai." />
       <Arc points={arcs.read} color={step.read === 'stale' ? p.bad : p.ok} progress={step.read === 'none' ? 0 : 1} opacity={step.read === 'none' ? 0 : 1} width={0.02} />
