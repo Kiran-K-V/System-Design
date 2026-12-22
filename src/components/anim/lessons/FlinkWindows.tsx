@@ -13,7 +13,7 @@ interface Seen {
   late: boolean;
 }
 
-/** Pure replay of the first n arrivals: watermark = max timestamp seen minus 5 s. A window fires when the watermark reaches its last second. */
+/** Pure replay of the first n arrivals: watermark = max timestamp seen minus 5 s. A window closes when the watermark reaches its end. */
 function replay(n: number) {
   const events: Seen[] = [];
   const fired = new Set<number>();
@@ -25,7 +25,7 @@ function replay(n: number) {
     events.push({ ts, win, late: fired.has(win) });
     max = Math.max(max, ts);
     wm = max - OUT_OF_ORDER;
-    for (let w = 0; w < 3; w++) if (wm >= (w + 1) * SIZE - 1) fired.add(w);
+    for (let w = 0; w < 3; w++) if (wm >= (w + 1) * SIZE) fired.add(w);
   }
   return { events, fired, wm };
 }
@@ -34,11 +34,11 @@ const captions = [
   'Each event carries the time it happened: its event time. We count events in tumbling windows of 10 seconds: [0,10), [10,20), [20,30). The watermark says how far event time has come. Here it is the largest timestamp seen minus 5 seconds, so we accept events up to 5 seconds out of order. The bottom row is the order in which events arrive.',
   'The first event has timestamp 3. It goes into window [0,10). The watermark is 3 − 5 = −2. Nothing is complete yet.',
   'Timestamp 7 arrives. Same window. The watermark is 7 − 5 = 2.',
-  'Timestamp 12 arrives and opens window [10,20). The watermark is 12 − 5 = 7. That is below the last second of window [0,10), which is 9. The first window stays open because earlier events may still come.',
+  'Timestamp 12 arrives and opens window [10,20). The watermark is 12 − 5 = 7. That has not reached 10, the end of window [0,10). The first window stays open because earlier events may still come.',
   'Timestamp 9 arrives after 12. It is out of order, but window [0,10) is still open, so it counts. The watermark does not move back. It stays at 7, because the largest timestamp is still 12.',
-  'Timestamp 16 arrives. The watermark becomes 16 − 5 = 11. It has passed the end of window [0,10), so that window fires: count 3 (events 3, 7, 9). Flink says "no more events with timestamp 9 or less" and trusts that promise.',
-  'Timestamp 8 arrives now. Its window already fired. Allowed lateness is 0 by default, so Flink drops the late event. You can keep late events by setting allowed lateness, at the cost of holding window state longer.',
-  'Timestamp 25 arrives. The watermark becomes 20. Window [10,20) fires with count 2 (events 12 and 16). Window [20,30) holds 25 and waits. Results depend on event times and the watermark, not on how fast the machine ran.',
+  'Timestamp 16 arrives. The watermark becomes 16 − 5 = 11. It has reached 10, the end of window [0,10), so that window closes: count 3 (events 3, 7, 9). The job now trusts that no more events from before second 10 will come.',
+  'Timestamp 8 arrives now. Its window already closed. Allowed lateness is 0 by default, so Flink drops the late event. You can keep late events by setting allowed lateness, at the cost of holding window state longer.',
+  'Timestamp 25 arrives. The watermark becomes 20. The watermark has reached 20, so window [10,20) closes with count 2 (events 12 and 16). Window [20,30) holds 25 and waits. Results depend on event times and the watermark, not on how fast the machine ran.',
 ].map((caption) => ({ caption }));
 
 const x = (ts: number) => 80 + ts * 18;
@@ -69,7 +69,7 @@ export default function FlinkWindows() {
                   <SketchBox cx={cx} cy={145} w={170} h={90} r={8} seed={seedOf(`fw${w}`)} stroke={done ? 'var(--ok)' : 'var(--fg)'} dashed={!done} fill={done ? 'var(--ok)' : undefined} fillStyle="solid" />
                   <HandText x={cx} y={116} size={TEXT_SIZES.note} color="var(--muted)">{`[${w * 10}, ${w * 10 + 10})`}</HandText>
                   {done && (
-                    <HandText x={cx} y={176} size={TEXT_SIZES.label} color="var(--ok)">{`fired: count ${counts[w]}`}</HandText>
+                    <HandText x={cx} y={176} size={TEXT_SIZES.label} color="var(--ok)">{`closed: count ${counts[w]}`}</HandText>
                   )}
                 </g>
               );
@@ -84,7 +84,7 @@ export default function FlinkWindows() {
               <g>
                 <Cell cx={dotX(last.ts)} cy={66} w={30} h={30} label={String(last.ts)} tone="bad" dashed sk="fe-late" />
                 <HandText x={dotX(last.ts) + 24} y={66} size={TEXT_SIZES.note} anchor="start" color="var(--bad)">
-                  late: window already fired, dropped
+                  late: window already closed, dropped
                 </HandText>
               </g>
             )}

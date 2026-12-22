@@ -125,7 +125,7 @@ export default function SimPlayer<S extends { t: number }, A>({ title, model, ms
     let raf = 0;
     let last = performance.now();
     let visible = true;
-    const watcher = new IntersectionObserver(([e]) => (visible = e.isIntersecting));
+    const watcher = new IntersectionObserver((entries) => (visible = entries[entries.length - 1].isIntersecting));
     if (frame.current) watcher.observe(frame.current);
     const loop = (t: number) => {
       const ms = (Math.min(100, t - last) / 1000) * msPerSec * speed;
