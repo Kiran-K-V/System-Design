@@ -23,7 +23,7 @@ const I: Cell[] = ['idle', 'idle', 'idle', 'idle'];
 const P: Cell[] = ['pass', 'pass', 'pass', 'pass'];
 
 const steps: Step[] = [
-  { caption: 'Shadow: each live request is also sent to the new version. Its answer is graded and thrown away, so no user sees it. All four gates pass. Quality, latency, cost, and refusals are the four gates defined above.', cells: [P, I, I], active: 0 },
+  { caption: 'Shadow: each live request is also sent to the new version. Its answer is graded and thrown away, so no user sees it. All four gates pass. Quality, latency, cost, and refusals are four of the gates defined above.', cells: [P, I, I], active: 0 },
   { caption: 'Canary 1%: real users now get the new version. Latency, cost, and refusals pass within minutes. Quality shows "wait". To see a 4-point drop in pass rate it needs about 490 graded requests, and 1% of 100,000 requests a day is only 1,000 a day.', cells: [P, ['wait', 'pass', 'pass', 'pass'], I], active: 1 },
   { caption: 'About 12 hours later, 490 requests are graded. The quality gate reads 86.0% against 90.0% for the old version, and it fails. The other gates still pass. The rule says: no gate may fail.', cells: [P, ['fail', 'pass', 'pass', 'pass'], I], active: 1 },
   { caption: 'Rollback: one switch points the config back to the previous release. Canary traffic drops to 0% and the full rollout never starts. Only about 490 requests got the worse answers.', cells: [P, ['fail', 'pass', 'pass', 'pass'], I], active: 1, stopped: true, bottom: 'status' },

@@ -9,12 +9,12 @@ interface Row {
   t: number;
 }
 
-/** Illustrative counts per 1,000 suggestions shown in each arm. */
+/** Illustrative counts per 1,000 chats started in each arm. */
 const ROWS: Row[] = [
-  { key: 'shown', label: 'Shown', denom: 'the denominator', c: 1000, t: 1000 },
-  { key: 'acc', label: 'Accepted', denom: 'per shown', c: 250, t: 300 },
-  { key: 'edit', label: 'Edited after', denom: 'per accepted', c: 50, t: 120 },
-  { key: 'kept', label: 'Kept at 24 h', denom: 'per shown', c: 225, t: 210 },
+  { key: 'shown', label: 'Chats started', denom: 'the denominator', c: 1000, t: 1000 },
+  { key: 'acc', label: 'Closed by bot', denom: 'per chat', c: 600, t: 720 },
+  { key: 'edit', label: 'Came back', denom: 'per closed chat', c: 60, t: 216 },
+  { key: 'kept', label: 'Stayed solved', denom: 'per chat', c: 540, t: 504 },
 ];
 
 interface Step {
@@ -25,11 +25,11 @@ interface Step {
 }
 
 const steps: Step[] = [
-  { caption: 'Every answer or suggestion starts as one "shown" event. Count it first. It is the denominator for acceptance, and you need it to rebuild any rate later. Numbers here are illustrative, per 1,000 shown in each arm.', rows: 1 },
-  { caption: 'Accepted: control 250 (25%), new variant 300 (30%). A dashboard that stops here reports a 20% relative lift (30 / 25 = 1.2). Most teams would ship.', rows: 2 },
-  { caption: 'Edited after accepting: control 50 of 250 accepted (20%), new variant 120 of 300 (40%). Edits per accepted suggestion doubled. Each edit is work the user did to fix what the model wrote.', rows: 3 },
-  { caption: 'Kept at 24 hours: control 225 (250 x 90%), new variant 210 (300 x 70%). Per 1,000 shown, the new variant leaves 15 fewer suggestions in the code. That is 15 / 225 = 6.7% fewer.', rows: 4 },
-  { caption: 'Verdict: the headline signal rose 20% and the end result fell 6.7%. The variant makes users accept longer suggestions that they then repair or delete. Judge acceptance together with edits and survival, never alone.', rows: 4, verdict: true },
+  { caption: 'Every conversation starts as one "chat started" event. Count it first. The bot cannot change this number by behaving differently, so it is a safe thing to divide by. Numbers are illustrative, per 1,000 chats in each arm.', rows: 1 },
+  { caption: 'Closed by the bot with no human: 600 on the control, 720 on the new variant. A dashboard that stops here reports a 20% win. Most teams would ship.', rows: 2 },
+  { caption: 'Came back within 7 days with the same problem: 60 on the control, 216 on the new variant. The new bot ends chats faster, but the customers return.', rows: 3 },
+  { caption: 'Stayed solved: closed by the bot and no return. The control has 540. The new variant has 504. The new bot solves fewer problems than the old one.', rows: 4 },
+  { caption: 'Verdict: the first signal rose 20% and the real outcome fell. The bot learned to end conversations, not to solve problems. Choose the signal closest to what the customer needs.', rows: 4, verdict: true },
 ];
 
 const X0 = 29;
@@ -40,11 +40,11 @@ const Y0 = 70;
 
 export default function Ai8OnlineFunnel() {
   return (
-    <AnimFrame title="One answer, four signals: where the lift goes" steps={steps} interval={5200}>
+    <AnimFrame title="One chat, four signals: where the win goes" steps={steps} interval={5200}>
       {(_, s) => {
         const last = s.rows - 1;
         return (
-          <SketchSvg width={720} height={330} label="Funnel of signals for two arms: shown, accepted, edited, kept at 24 hours.">
+          <SketchSvg width={720} height={330} label="Funnel of signals for two arms: chats started, closed by the bot, came back within 7 days, stayed solved.">
             <SketchBox cx={BAR_X + 7} cy={20} w={14} h={14} r={3} seed={seedOf('f-lc')} stroke="var(--muted)" fill="var(--muted)" />
             <HandText x={BAR_X + 20} y={22} anchor="start" size={TEXT_SIZES.note} color="var(--muted)">
               control
@@ -89,7 +89,7 @@ export default function Ai8OnlineFunnel() {
             )}
             {s.rows >= 3 && (
               <HandText x={690} y={Y0 + 2 * PITCH + 2} anchor="end" size={TEXT_SIZES.note} color="var(--bad)" mono>
-                rate x2
+                rate x3
               </HandText>
             )}
             {s.rows >= 4 && (
@@ -99,7 +99,7 @@ export default function Ai8OnlineFunnel() {
             )}
             {s.verdict && (
               <HandText x={360} y={308} size={TEXT_SIZES.label} color="var(--bad)">
-                Acceptance up, outcome down: do not ship
+                More chats closed, fewer problems solved: do not ship
               </HandText>
             )}
           </SketchSvg>

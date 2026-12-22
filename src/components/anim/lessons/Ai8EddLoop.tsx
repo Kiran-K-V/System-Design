@@ -35,7 +35,7 @@ const steps: Step[] = [
     stage: 1, fail: FAIL_V2, diff: false, total: 40, version: 'v2', lines: ['prompt v2', '33 of 40 pass', 'pass rate 82.5%'],
   },
   {
-    caption: 'Compare case by case. Squares with a thick outline changed since v1. Five were failing and now pass (green). Two were passing and now fail (red). A hand test of three examples would have found only the good news. The two broken cases are the price of this change.',
+    caption: 'Compare case by case. Squares with a thick outline changed since v1. Five were failing and now pass (green). Two were passing and now fail (red). A hand test of three examples would have found only the good news. The team reruns the two broken cases and they fail again, so this is real breakage and not chance.',
     stage: 2, fail: FAIL_V2, diff: true, total: 40, version: 'v2', lines: ['fixed 5', 'broken 2', 'do not ship v2'],
   },
   {

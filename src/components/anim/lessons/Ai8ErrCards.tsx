@@ -5,7 +5,7 @@ import { HandText, SketchBox, SketchSvg, TEXT_SIZES, seedOf } from '../sketch';
 type Group = 'doc' | 'invent' | 'refuse' | 'order';
 const CARDS: { note: string; group: Group }[] = [
   { note: 'old refund page', group: 'doc' },
-  { note: 'invented 30 days', group: 'invent' },
+  { note: 'invented 60 days', group: 'invent' },
   { note: 'said "cannot help"', group: 'refuse' },
   { note: 'wrong order used', group: 'order' },
   { note: 'EU page for US', group: 'doc' },
@@ -36,9 +36,9 @@ interface Step {
 const steps: Step[] = [
   { caption: 'Twelve of the 40 failed traces. For each one, a reviewer read the whole conversation and wrote a short note on the first thing that went wrong. No categories exist yet. The notes are the raw material.', phase: 'raw' },
   { caption: 'Group notes that look alike. Seven notes about wrong or made-up policy fall into one pile. Three refusals form a second pile. Two order mix-ups form a third. This first grouping is rough.', phase: 'coarse' },
-  { caption: 'Look inside the big pile. "Old refund page" means the system fetched the wrong document. "Invented 30 days" means the answer contained a rule that no document had. These two need different fixes, so split the pile. Now there are four groups.', phase: 'fine' },
+  { caption: 'Look inside the big pile. "Old refund page" means the system fetched the wrong document. "Invented 60 days" means the answer contained a rule that no document had. These two need different fixes, so split the pile. Now there are four groups.', phase: 'fine' },
   { caption: 'Label all 40 failed traces the same way and count each group. The counts are illustrative: 14, 10, 9, and 7 failures. Now you can see that the biggest single group is wrong documents, not the refusals people talked about most.', phase: 'bars' },
-  { caption: 'Each count turns into an action. The largest group gets a fix first. A group that a program can check, such as the order id, gets a code check. A fuzzy group, such as over-refusal, gets a judge, which the Code Checks and LLM Judges lesson teaches.', phase: 'act' },
+  { caption: 'Each count turns into an action. Invented rules come first, although they are not the largest group, because a false promise does the most harm. Deleting the old page is quick. A wrong order can be caught by a code check. Over-refusal needs a reader, so it gets a judge.', phase: 'act' },
 ];
 
 const coarseKey = (g: Group) => (g === 'doc' || g === 'invent' ? 'policy' : g);
@@ -97,7 +97,7 @@ export default function Ai8ErrCards() {
                 {[...ORDER].sort((a, b) => COUNTS[b] - COUNTS[a]).map((g, n) => {
                   const y = 90 + n * 56;
                   const w = (COUNTS[g] / max) * 360;
-                  const top = g === 'doc';
+                  const top = g === (s.phase === 'act' ? 'invent' : 'doc');
                   const tone = s.phase === 'act' && top ? 'var(--accent)' : 'var(--muted)';
                   return (
                     <g key={g}>
@@ -106,7 +106,7 @@ export default function Ai8ErrCards() {
                       <HandText x={190 + w + 12} y={y} anchor="start" size={TEXT_SIZES.label} mono>{String(COUNTS[g])}</HandText>
                       {s.phase === 'act' && (
                         <HandText x={600} y={y} anchor="start" size={TEXT_SIZES.note} color="var(--fg)">
-                          {g === 'doc' ? 'fix first' : g === 'invent' ? 'add a judge' : g === 'refuse' ? 'add a judge' : 'code check'}
+                          {g === 'doc' ? 'delete page' : g === 'invent' ? 'stop first' : g === 'refuse' ? 'add a judge' : 'code check'}
                         </HandText>
                       )}
                     </g>

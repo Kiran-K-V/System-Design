@@ -1,201 +1,226 @@
 ---
-summary: 'A model change is a release you cannot read. Pin the whole bundle, try the new version in shadow, then on a small canary behind gates, and keep a one-switch rollback.'
+summary: 'A model change is a release with no readable diff. Version the whole bundle, try it in shadow, then on a small canary against an equal control, stop at written gates, and rehearse the way back, including the conversations and data the new version has already touched.'
 requires: ['ai/a8-evals/online-evals-ab', '07-reliability/circuit-breaker']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
+import Decide from '../../../../components/lesson/Decide.tsx';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai8RollGates from '../../../../components/anim/lessons/Ai8RollGates.tsx';
 
 ## The problem
 
-In August 2025, some Claude users started to say that answers were worse. Anthropic's [postmortem of three recent issues](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues) explains why it took weeks to find the cause. Three separate infrastructure bugs overlapped. One of them sent some requests to servers set up for the wrong context length. It began on August 5 with 0.8% of Sonnet 4 requests. A load-balancing change on August 29 made it worse, and in the worst hour (August 31) 16% of Sonnet 4 requests were hit. Anthropic says about 30% of Claude Code users who sent requests in that period had at least one message misrouted. The first fix shipped on September 4.
+In August 2025, people began to say that Claude had become worse. The model name had not changed. There was no outage. The dashboards showed nothing clear.
 
-Why so slow? The postmortem says the early reports "were difficult to distinguish from normal variation in user feedback". It also says the evaluations "simply didn't capture the degradation users were reporting".
+Anthropic's [postmortem](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues) explains what happened. Three separate bugs in the serving systems overlapped. One sent some requests to servers that were set up for a different kind of request. It started on August 5 with 0.8% of the requests to one model. The first fix went out on September 4.
 
-The same week, nothing in the model's name had changed. This is the core problem. In normal software, a release comes with a diff you can read. A model change comes with no diff. The weights are a file of numbers. The only way to know what changed is to measure behavior. So a model release needs a process that measures behavior while limiting how many users get hurt if the measurement fails.
+Thirty days, at a company that builds the model. The reports "were difficult to distinguish from normal variation in user feedback", and the evaluations "simply didn't capture the degradation users were reporting".
 
-This lesson answers five questions, in order:
+That is the special difficulty of an AI release. When normal code breaks, something throws an error. When a model gets worse, **every request still succeeds**. The answers arrive on time, in good grammar, and slightly more wrong than before.
 
-1. What exactly are we releasing?
-2. How long does a version live?
-3. How do we try a new version without hurting users?
-4. How many requests does a small trial need before it can tell?
-5. How do we undo it?
+So how do you release something when you cannot read the change, and it does not crash when it fails?
 
-## Question 1: what exactly are we releasing?
+## What exactly are you releasing?
 
-Think of a recipe card. If a restaurant says "we changed the soup", you want to know: the recipe, the ingredients, the oven setting, and who cooks it. Any of these can change the taste.
+"We only changed the prompt." A recipe is also only text, and it matters who cooks it and in which oven. The behavior of the refund bot comes from the whole bundle, so the bundle is the release:
 
-An LLM (large language model, the kind of AI model that reads and writes text) feature is the same. The **release** is the whole bundle that decides behavior:
+```yaml
+release: 42
+model: claude-sonnet-5-5      # a fixed version, not "latest"
+prompt: refund-bot v18
+tools: refund-tools v6
+settings: { max_tokens: 800 }
+previous: 41                  # where rollback goes
+```
 
-- the **model ID**: the string you send to the API to pick a model,
-- the prompt and its version (see [prompts as code](/learn/ai/a4-context/prompts-as-code/)),
-- the tool list and the settings around the model, such as the maximum thinking effort,
-- the provider's serving system: the routers, safety checks, and sampling code that run the model.
+One number stands for all of it. Write that number on every logged request. Later, someone will ask "did it get worse when 42 started?", and the answer will take a minute and not a week.
 
-You control the first three. The provider controls the last one. Now, what does the model ID promise?
+### A fixed name fixes less than you think
 
-Anthropic's [model ID guide](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions) separates two things.
+Some model names are **aliases**: they point to the newest version, and the provider may move them. Then your behavior changes on a day when you released nothing. Use the exact version name instead. This is called **pinning**.
 
-A **snapshot** is one fixed copy of a model. For the current naming, the ID with no date in it, such as `claude-sonnet-4-6`, is the snapshot. The guide says: "Anthropic does not update the weights or configuration of an existing model ID. When an updated version is available, it ships under a new model ID."
+Now a question that catches many senior engineers. You pin the exact version. Can the behavior still change?
 
-An **alias** is a name that points to a snapshot, and the provider can repoint it. Older Claude models have aliases such as `claude-sonnet-4-5`. The guide says they point "to the most recent dated snapshot for that minor version". Think of the difference between a package version `1.4.2` in a lock file and the tag `latest`. A lock file gives the same code every time. `latest` can change under you.
+<details>
+<summary>Decide, then open</summary>
 
-**Pinning** means using the snapshot ID, not the alias, so the same weights answer your requests until you decide otherwise.
+Yes. Pinning fixes the weights, the numbers inside the model. It does not fix the machines around them. Anthropic's guide says that "the serving infrastructure around the model can change over time", and it names the request router, the safety classifiers, and the sampling logic. The August bugs lived exactly there.
 
-Here is the catch. The same guide says: "the serving infrastructure around the model can change over time". It lists the "request router, safety classifiers, and sampling logic". And it adds: "If you notice unexpected behavioral differences on a previously stable model ID, an infrastructure update is the most likely cause." So a pinned ID does not freeze behavior. It freezes the weights only. That is exactly the gap that the August 2025 bugs used.
+So run a small fixed set of test prompts against production **every day**, also on days when you change nothing. It is the only alarm that rings when somebody else changes something.
 
-The rule for the rest of this lesson: treat the bundle as the release. Give it one version number. Store the model ID, prompt version, tool list, and settings together as one config. Tag every logged request with that release number, so you can later ask "did the answers change when release 42 started?"
+</details>
 
-## Question 2: how long does a version live?
+## The naive way: change the string and deploy
 
-A model is not permanent. Providers retire old models to make room for new ones. Think of a lease on an apartment. You have a notice period before you must leave. The date is on the contract, and moving takes work.
+Change the model name, try ten prompts, deploy to everyone, watch the error rate. The error rate stays perfect. That is the trap.
 
-Anthropic's [deprecation page](https://platform.claude.com/docs/en/about-claude/model-deprecations) names four states: **active**, **legacy**, **deprecated** (still works, but a retirement date is set), and **retired** ("Requests to retired models will fail"). It promises "at least 60 days' notice before model retirement for publicly released models". It also warns that "Deprecated models are likely to be less reliable than active models."
+The real way is a ladder. Each step shows the new version a little more of the real world, and each step can stop it.
 
-Here is a live example, as of 2026-10-16. Anthropic announced on September 30, 2026 that `claude-sonnet-4-5-20250929` would retire on November 30, 2026. That is about two months of notice, and the clock is already running. The page's recommended replacement is `claude-sonnet-5-5`.
+## The ladder
 
-OpenAI states its own rule on its [deprecations page](https://developers.openai.com/api/docs/deprecations). Generally available models get "at least 6 months". Specialized variants get "at least 3 months". Preview models "may be retired with much shorter notice, such as 2 weeks". But read each row, not only the headline. A set of GPT-4 family snapshots was announced on 2026-10-14 with a shutdown on January 14, 2027. That is only about 3 months.
+**1. Offline.** Run the golden set. It costs little and stops the obvious failures.
 
-Why does this matter for rollout? Because a forced migration is a model change you did not choose, on a date you did not pick. If your only way to ship a new model is a big, rare, scary event, you will do it badly under a deadline. If you have a routine, tested path for model changes, a retirement notice is just another change.
+**2. Shadow.** Copy real requests to the new version, grade its answers, and throw them away. Customers see only the old version. It is the understudy who performs the whole play backstage. Shadow shows how the new version handles real questions. It cannot show how people react, because nobody sees it.
 
-## Question 3: how do we try a new version without hurting users?
+Shadow has one dangerous detail. If the agent has tools, the shadow copy uses them too. **Without protection, every refund is paid twice.** Replace each tool that writes with a stub that records the call and does nothing. Those records are useful: compare what the new version *would* have done with what the old one did.
 
-We want to see how the new release behaves on real traffic. But we do not want a bad release to reach everyone. Four ideas do this, in a ladder. Each idea has the same four parts: what it is, an everyday picture, why it exists, and a number.
+**3. Canary.** Give the new version to a small share of real customers, such as 1%. Miners carried a canary because it noticed the bad air first. A few people take the risk, so that most people do not.
 
-### Idea 1: shadow traffic
+**4. Ramp.** Go to 5%, 25%, and 100%, and stop to check at each step.
 
-**Shadow** means copying live requests to the new version, grading the answers, and throwing them away. The user only ever sees the old version's answer.
+At every step stand the same **gates**, which are limits written down before the release:
 
-Think of an understudy who stands in the wings and performs every line of the show, while the audience watches the lead.
+| Gate | Example limit | What it catches |
+|---|---|---|
+| Quality | Pass rate at most 2 points below the control | Answers that got worse |
+| Speed | The slow end (95th percentile) at most 10% slower | A larger or slower model |
+| Cost | At most 20% more per chat | Longer answers, more tool calls |
+| Refusals | At most 1 point more | A model that became too careful |
+| Forbidden actions | Zero | The failure you cannot take back |
 
-Why it exists: it is the only way to test the new version on real inputs with zero risk to users. It will not show you how users react, because no user sees the answer.
-
-The cost: shadow costs money, because you pay for every extra call. Shadowing a slice of traffic on the same model adds that slice to your bill. Shadowing a bigger model costs more per call. This is why teams shadow a sample, not all traffic.
-
-### Idea 2: a canary with a small share
-
-A **canary** is a trial where a small share of real users, say 1%, get the new version.
-
-The name comes from coal mines. Miners carried a canary because it showed the bad air before the miners felt it. The few are hurt first, so the many are not.
-
-Why: only real users can show real reactions, such as retries and complaints. A small share limits the harm.
-
-The catch: a small share means few requests, and that limits how fast you can learn. Question 4 explains why.
-
-### Idea 3: gates
-
-A **gate** is a written rule that the new version must pass before it moves up the ladder. If any gate fails, the rollout stops.
-
-Think of the checks before an airplane takes off. Each item has a yes or no. One "no" stops the flight.
-
-Why: when a person makes the call by feel, they miss slow decline and talk themselves into a launch. Gates are agreed first, when no one is under pressure. Four gates cover an LLM feature:
-
-- **Quality**: the pass rate on graded answers (see [judges](/learn/ai/a8-evals/judges/)) is not below the old version's by more than a set margin.
-- **Latency**: the p95 is not too much above the old version. The **p95** is the time that 95% of requests beat. A few slow answers hide in an average, but p95 shows them.
-- **Cost**: cost per request is not too far above the old version's.
-- **Refusals**: the share of answers where the model declines to help is not above the old version's by more than a point.
-
-The thresholds: an example set is quality close to the old rate, p95 only slightly above the old, cost only modestly above, and refusals not rising. These are team choices. Write them down before the canary starts.
-
-Step through a rollout where the new version is clearly worse on quality.
+Three gates pass within minutes in the next animation. One does not. Guess which one, and why it takes so long.
 
 <Ai8RollGates client:visible />
 
-### Idea 4: rollback with one switch
+Speed is measured on every request, and it shows at once. Quality must be graded, and small differences hide in noise. **The gate you care about most is always the slowest one.** This is where rollouts go wrong. After an hour everything is green, somebody is in a hurry, and "quality: waiting" gets read as "quality: fine".
 
-**Rollback** means going back to the last good release fast. It should be one change, not a new deploy.
+### Compare the canary with a twin
 
-Think of a light switch compared with rewiring the room.
+Do not compare the 1% with the other 99%. Suppose the canary customers start with a cold cache, or the canary began this morning and the main group contains last night's traffic. Now two things differ.
 
-Why: when a gate fails, every minute costs real users. If undoing takes an hour of work, people will hesitate. The next question shows how to build the switch.
+Choose a **control** group of the same size, at the same time, in the same way, and keep it on the old version. Then compare twins. Also keep each customer in one group, so that nobody meets two different bots in one conversation.
 
-## Question 4: how many requests does a small trial need before it can tell?
+### No failures is not zero failures
 
-A canary that sees nothing wrong has not shown that nothing is wrong. It may just have seen too few requests. This is the same sample-size problem as in the [A/B lesson](/learn/ai/a8-evals/online-evals-ab/). It matters more here, because the canary is small on purpose.
+The canary answered 300 requests with no illegal refund. Is it safe? A handy rule says: after zero failures in n tries, the true rate could still be as high as about 3 in n. Here that is 1 in 100. For a shop with thousands of refunds, that is a disaster you have not met yet.
 
-Think of a pass rate. A big quality drop shows up after a few hundred graded canary requests. A small drop needs far more, because it hides in the noise. At a 1% canary on a busy service, a big drop shows in hours and a small one takes days. So the canary share and the size of the drop you care about decide how long you wait.
+So for rare and expensive failures, do not wait to observe them. Make them impossible. Put the 30-day limit inside the refund tool, where no model version can break it.
 
-There is a second useful rule for failures that are simple counts, such as crashes. If you see zero failures in a batch of requests, the true failure rate is still not zero. The **rule of three** says that zero failures in n requests means the true rate could still be about 3 divided by n. A short clean run proves little. A long clean run proves more.
+## The way back
 
-The trade is plain. A bigger canary finds problems sooner and hurts more users if the new version is bad. A smaller canary hurts fewer and waits longer. Pick the share from the harm of one bad answer.
-
-## Question 5: how do we undo it?
-
-Rollback needs three things to be true before the day you need it.
-
-**The bundle is one object.** If the model ID is in one file, the prompt in another, and the tool list in a third, then "go back" means three changes. Keep one release config with a version. Rollback moves a pointer from release 42 to release 41.
-
-**The old release still works.** Rollback to a retired model fails ("Requests to retired models will fail"). So the rollback target must be on a snapshot that is not due for retirement soon.
-
-**You know the cost of the switch.** Prompt caching ([the Prompt Caching: Mechanics and Economics lesson](/learn/ai/a2-inference-cost/prompt-caching/)) stores a computed copy of a prompt prefix. A new prompt or model starts with a cold cache, so the first requests cost more and run slower. Rolling back also starts cold. Plan for that spike, and do not read it as a new failure.
-
-The automatic version of rollback is a circuit breaker. A quality gate is its failure signal.
+Going back should be one change: point from release 42 to release 41. Because the bundle is one object, the model, prompt, and tools return together.
 
 <CrossTrackLink id="07-reliability/circuit-breaker">
-A circuit breaker watches calls to a dependency. When too many fail, it opens and stops calls for a while, then lets one test call through. In a release, the same idea applies with one change: the failure it counts is not a timeout, it is a bad answer, measured by a grader. That makes it slower to trip, because a bad answer is only visible after grading.
+A circuit breaker counts failures and stops calling a service that is broken. Automatic rollback is the same idea with a different failure signal: a bad answer and not a timeout. It reacts more slowly, because somebody or something must grade the answer first.
 </CrossTrackLink>
 
-## The naive way: swap the string and deploy
+That is the easy half. Now think about what release 42 has already touched.
 
-The naive release: change the model name in config, run ten test prompts by hand, deploy to everyone, and watch the dashboard.
+- **Open conversations.** Yesterday the new bot promised a customer a callback. Today the old bot answers, and it has never heard of callbacks. Let open chats finish on the version they started with, unless that version does harm.
+- **Saved data.** If 42 wrote summaries or memories in a new format, can 41 read them? Teach the old version to accept the new format *before* the release. It is the same rule as for a database change.
+- **Actions.** A rollback does not take back an email or a refund. The list of affected customers comes from the release number on each request. That is the day you will be glad you logged it.
+- **The old model.** Providers retire models. If release 41 uses a model that is switched off next week, you have no way back.
+- **The cold start.** Going back changes the prompt, so the [prompt cache](/learn/ai/a2-inference-cost/prompt-caching/) starts empty. The first minutes are slower and cost more. Expect it, or somebody will "fix" the rollback.
 
-It fails in four ways, all from this lesson. An alias can move without any deploy on your side. Pinned weights can still see changed behavior from infrastructure. Ten hand checks have no power: a 4-point drop needs hundreds of graded requests. And with no switch, the fix is a rushed deploy. Anthropic's postmortem shows the cost: a bug that began on August 5 had its first fix on September 4, 30 days later.
+A way back that nobody has tried is a hope. Practice it on a quiet Tuesday.
 
-## The real fix: one ladder, always the same
+## Releases you did not choose
 
-Put the ideas together into a routine that every change follows, whether the change is a model, a prompt, or a tool.
+Sometimes the change comes to you. On September 30, 2026, Anthropic announced that Claude Sonnet 4.5 would retire on November 30. That is two months to move, test, and release.
 
-1. **Version the bundle.** One release config. Tag every logged request with it.
-2. **Pre-check offline.** Run the eval set from [eval-driven design](/learn/ai/a8-evals/eval-driven-design/). It is cheap and catches the big failures.
-3. **Shadow.** Copy 5 to 10% of traffic. Grade the answers with the judge. Disable any tool that writes (see the field notes).
-4. **Canary.** Start at 1%. Wait for the sample size from Question 4. Check all four gates.
-5. **Ramp.** 5%, 25%, then 100%. Hold at each step for a set time, and check the gates again.
-6. **Keep watching.** After full rollout, keep grading a sample of live traffic. Anthropic's postmortem says it will run quality evaluations continuously "on true production systems", not only before launch.
+Notice periods differ. Anthropic promises at least 60 days for public models. OpenAI states 6 months for its general models, but one group announced in October 2026 got about three. Read the date for *your* model, not the headline.
 
-## Numbers
-
-| Question | Answer for a typical assistant |
-|---|---|
-| Quality bar | Pass rate within 2 points of the old release, graded by a judge checked against human labels. |
-| How measured | Judge on every canary request, then a 5% sample after full rollout. |
-| Sample size | Hundreds of graded requests for a big drop. Thousands for a small one. |
-| Time to detect | Hours for a big drop, days for a small one, at a 1% canary. |
-| Latency budget | Gate: p95 at most 1.1 x old. Shadow adds 0 ms for users, because it runs off the request path. |
-| Cost per request | The normal cost. Shadow adds the cost of every shadowed call. |
-| Rollback time | One config change. Expect a cold prompt cache for the first requests. |
+For a team with a ladder, this is a normal week. For a team without one, it is a rewrite with a deadline. That may be the best argument for building the ladder now.
 
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
+| Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Pin the snapshot | Same weights, no surprises | You must migrate before retirement | Always for production |
-| Track an alias | New versions arrive for free | Silent behavior change | Only in a dev environment |
-| Shadow | Real inputs, zero user risk | Extra inference cost, and no user reaction | Before any big change |
-| Canary 1% | Few users hurt | Slow to see small drops | Default first live step |
-| Canary 25% | Fast signal | Many users hurt if it is bad | Low-risk changes, after a clean 1% |
-| Auto rollback | Minutes, not hours | A noisy gate can roll back a good release | When a bad answer is costly |
+| Pin the version | Change happens when you decide | You must move before it retires | Always in production |
+| Shadow | Real questions, no risk to customers | You pay for each request twice, and see no reactions | A new model, or an agent with new tools |
+| Small canary | Few people are hurt | Slow to see small problems | The first live step |
+| Large canary | A quick answer | Many people are hurt if it is bad | The harm is small and easy to undo |
+| Automatic rollback | Minutes and not hours, also at night | A noisy gate can stop a good release | The harm is high and the gate is reliable |
+
+## Make the call
+
+Use the table on a real requirement. Read the limits first. Then pick.
+
+<Decide
+  client:visible
+  id="ai8-roll-insurance-agent"
+  title="A new model for a claims agent"
+  scenario="An insurance company wants to move its claims agent to a new model. The agent reads claims and approves small payments by itself. The new model passed the golden set. A wrong payment cannot be taken back."
+  limits={[
+    { id: 'l1', kind: 'must', text: 'The new model meets real claims before it can move any money.' },
+    { id: 'l2', kind: 'must', text: 'The team can compare its decisions with those of the current model.' },
+    { id: 'l3', kind: 'nice', text: 'Testing adds little to the monthly model bill.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'What should the next step be?',
+      decidingLimit: 'l1',
+      answer: 2,
+      options: [
+        {
+          text: 'Give the new model 1% of the claims and watch the quality gate closely',
+          why: 'The share is small. But the model can already pay out money on those claims, and a wrong payment is final.',
+          rightWhen: 'Mistakes are cheap to repair, or the shadow step already looked good.',
+        },
+        {
+          text: 'Run the golden set five more times and release if the score is stable',
+          why: 'No money is at risk. But these are the same known cases, and real claims are what the model has not seen.',
+          rightWhen: 'The first score was close to the bar and could have been luck.',
+        },
+        {
+          text: 'Copy live claims to it, with the payment tool replaced by a recorder',
+          why: 'It sees real claims, and it cannot pay. The record shows each decision next to the one that the current model made.',
+        },
+        {
+          text: 'Copy live claims to it with the same tools, so that the test is fully realistic and complete',
+          why: 'It sees real claims. But the copy would call the real payment tool, so claims would be paid twice.',
+          rightWhen: 'Every tool only reads data and changes nothing.',
+        },
+      ],
+    },
+    {
+      kind: 'ai-check',
+      prompt: 'The shadow step looked good. An AI agent proposed this canary plan. What is the most serious problem?',
+      code: 'canary: 1% of claims, new model\ncompare_with: average of last month, all claims\ngates:\n  speed:   max +10%\n  quality: max -2 points\non_fail: route to previous release',
+      decidingLimit: 'l2',
+      answer: 1,
+      options: [
+        {
+          text: 'The canary is too small and should start at a quarter of all claims',
+          why: 'A larger share answers sooner, but it puts more money at risk. When mistakes are final, a small start is right.',
+          rightWhen: 'Mistakes are harmless and a fast answer matters most.',
+        },
+        {
+          text: 'It compares with last month and not with a control group today',
+          why: 'After a storm, this week has harder claims than last month. The gate would react to the weather. An equal group on the old model at the same time removes that.',
+        },
+        {
+          text: 'The speed gate allows the new model to be slower than the old one',
+          why: 'A small allowance is a normal product decision. A slightly slower claim harms nobody.',
+          rightWhen: 'A person waits for each reply and speed is already at the limit.',
+        },
+        {
+          text: 'The rollback sends traffic to an older release',
+          why: 'That is what a rollback should do: return to a known good bundle with one change.',
+          rightWhen: 'The older release uses a model that is about to be retired.',
+        },
+      ],
+    },
+  ]}
+/>
 
 ## What experienced teams know
 
-1. **A pinned model ID does not pin behavior.** Anthropic's guide says infrastructure changes are the most likely cause when a stable ID acts differently ([Anthropic model IDs](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions)). So run a fixed set of canary prompts against production every day, and alert when the pass rate moves, even if the ID did not.
-2. **A small share of requests can hurt a large share of users.** The August 2025 routing bug touched 0.8% of requests at first and 16% at the worst hour, yet about 30% of Claude Code users saw at least one bad message. Routing was "sticky", so a user who landed on a bad server tended to land there again ([Anthropic postmortem](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues)). Measure the share of users with a bad answer, not only the share of requests.
-3. **Zero failures is not zero risk.** A short clean run still leaves room for a real failure rate (the rule of three, above). Write "no failures in this many requests, so the rate is probably below this bound" in the rollout note, not "it is safe".
-4. **Read the notice period on each row.** OpenAI's headline is 6 months for generally available models, but one row announced on 2026-10-14 has 92 days ([OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)). Anthropic's dates in its table are "Not sooner than", and its notice is at least 60 days ([Anthropic deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)). Subscribe to the notices and put each retirement date in the team calendar.
-5. **A behavior regression needs a human veto.** OpenAI's offline evals "generally looked good" while expert testers felt the model was off, and it launched anyway. Its conclusion: "We need to treat model behavior issues as launch-blocking like we do other safety risks" ([OpenAI, quoted by Simon Willison](https://simonwillison.net/2025/May/2/what-we-missed-with-sycophancy/)). Give one named person the right to stop a rollout.
-6. **Shadow runs must not have side effects.** A shadow copy of an agent that calls tools would send the real email or issue the real refund a second time. This follows from how shadow works: the copy runs the same steps. Run shadow with write tools replaced by stubs that record the call and return a canned result, and compare the recorded calls with the live ones.
+1. **Count people, not only requests.** At its worst hour, the August bug hit 16% of the requests to one model. But about 30% of Claude Code users who were active in that period had at least one bad message. Some users were sent to the bad servers again and again. A small request rate can be a large number of angry people.
+2. **"Waiting" is a result.** Show it on the release page in its own color, and name who may override it. Most bad releases had a gate that was still waiting.
+3. **Prompt changes take the ladder too.** Teams respect a new model and slip in a "small prompt fix" on Friday. Both can change every answer. Same bundle, same number, same gates.
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "I treat the model ID, prompt, tools, and settings as one versioned release, pinned to a snapshot. A change goes offline eval, then shadow at 5 to 10%, then a 1% canary with gates on quality, p95 latency, cost, and refusals. I size the canary so it has enough graded requests to see the drop I care about. Rollback is one config pointer, and I keep the old snapshot until its retirement date." This names the unit, the ladder, the sizing, and the undo.
+Say: "The release is the bundle: pinned model, prompt, tools, and settings under one number that is logged on every request. It climbs offline, shadow with write tools stubbed, a 1% canary against an equal control group, then a ramp. Quality is the slowest gate, so I size the canary for it. Rollback is one pointer, and I plan for open conversations and data the new version wrote." Most candidates stop at "roll back". The last sentence sets you apart.
 </Callout>
 
 <Callout type="mistake">
-Do not say "we will test it for a few days and then switch". It has no gates, no sample size, and no switch back. Do not call a pinned model "frozen". Do not say a canary with no errors proves the release is safe.
+Do not say "we pin the model, so it cannot change". Do not watch only the error rate: a worse model returns no errors. Do not run a shadow agent with live tools.
 </Callout>
 
 ## Check yourself
@@ -205,103 +230,89 @@ Do not say "we will test it for a few days and then switch". It has no gates, no
   questions={[
     {
       id: 'ai8-roll-dateless-id',
-      q: 'You call claude-sonnet-4-6 and nothing in your code changed. Per Anthropic documentation, when can the weights behind that ID change?',
+      q: 'A team pins the exact model version and releases nothing for a month. The quality of the answers drops. What is a possible cause?',
       options: [
-        'Whenever a new Sonnet minor version is released by Anthropic',
-        'Each time Anthropic improves the model, since the ID points to the latest',
-        'Never: updates get a new ID, but the serving system can change',
-        'Only on the first day of each month, with email notice to users',
+        'Nothing, since a pinned model always behaves the same',
+        'The model slowly forgets what it learned in training',
+        'The provider changed the systems that serve the model',
+        'The golden set became easier during the month',
       ],
       answer: 2,
-      explain: 'The guide says Anthropic does not update the weights or configuration of an existing ID. The tempting answer is the pointer idea, which applies to older aliases. Behavior can still shift because routers, safety checks, and sampling code are not frozen.',
+      explain: 'Pinning fixes the weights but not the routers, the safety checks, and the sampling code around them. Weights do not fade with time. A small daily test set is the alarm for this case.',
     },
     {
-      id: 'ai8-roll-canary-hours',
-      q: 'Your canary gets 1% of traffic. You now want to catch a much smaller quality drop than before. What is the trade?',
+      id: 'ai8-roll-slow-gate',
+      q: 'One hour into a canary, speed, cost, and refusals pass, and quality still says "waiting". A manager wants to continue. What is the best reply?',
       options: [
-        'The canary needs more graded requests, so it runs longer',
-        'The canary needs fewer graded requests, since small drops are easy to see',
-        'The canary needs no change, since the share sets the result',
-        'The canary can stop after one clean hour, since small drops do not matter',
+        'Wait, since too few answers are graded to see a drop',
+        'Continue, since three of the four gates have passed',
+        'Continue, since a quality problem would cause errors',
+        'Roll back, since a gate that waits has failed',
       ],
       answer: 0,
-      explain: 'A small drop hides in the noise, so you need many more graded requests. At a small share, that means waiting longer or raising the share. A small drop is harder to see, not easier.',
-    },
-    {
-      id: 'ai8-roll-rule-of-three',
-      q: 'A canary served a short run of requests with zero failures. What does the rule of three say about the true failure rate?',
-      options: [
-        'It is exactly zero, since nothing failed in the trial',
-        'It is tiny, since any clean run proves the release is safe',
-        'It is the same as the old release, since both were clean',
-        'It could still be well above zero, so a clean run is weak proof',
-      ],
-      answer: 3,
-      explain: 'Zero failures in a short run only caps the rate at a loose upper bound. A real failure can still hide. A longer clean run tightens the bound. A clean run never proves zero risk.',
+      explain: 'Quality needs graded answers, and a small drop needs many of them. A worse model does not throw errors. Waiting is not a failure, but it is not a pass either.',
     },
     {
       id: 'ai8-roll-shadow-tools',
-      q: 'You shadow a new version of a support agent that can issue refunds. What must be true of the shadow copy?',
+      q: 'A new version of the refund agent runs in shadow. What must be different from the live version?',
       options: [
-        'Its write tools are stubbed so that no refund is issued twice',
-        'It runs with the same live credentials, so the test is realistic',
-        'It must run at 100% of traffic for the result to count',
-        'Its answers are shown to users next to the old ones',
+        'It should see invented requests and not real ones',
+        'It should answer the customers who complain the most',
+        'It should use a smaller model to save money',
+        'Its write tools should only record calls',
       ],
-      answer: 0,
-      explain: 'A shadow copy runs the same steps as the live one. With live tools, every refund would happen twice. Stub the writes, record the calls, and compare them with the live calls.',
+      answer: 3,
+      explain: 'The copy performs the same steps, so a live tool would pay each refund a second time. Real requests are the reason to run a shadow at all, and another model would test the wrong release.',
     },
     {
-      id: 'ai8-roll-retirement-days',
-      q: 'A provider announces a retirement date for the model snapshot you use. Why is a routine rollout ladder useful here?',
+      id: 'ai8-roll-open-chats',
+      q: 'Release 42 is rolled back after one day. It gave friendly but slightly worse answers. What should happen to the chats that are still open?',
       options: [
-        'It lets you ignore the notice until the last day',
-        'It turns a forced migration into one more routine, tested change',
-        'It stops the provider from retiring the model',
-        'It makes the new model cheaper than the old one',
+        'Close them all, so that every customer starts again',
+        'Let them finish on 42, since the harm is small',
+        'Move them to 41 at once, in the middle of a sentence',
+        'Delete them from the logs, since 42 was withdrawn',
       ],
       answer: 1,
-      explain: 'With a tested path for model changes, a retirement notice is just another change, made on your schedule. Without one, the migration is a rushed event under a deadline. The ladder does not change the provider\'s date or the price.',
+      explain: 'A switch in the middle of a chat can lose promises and context, which may hurt more than a slightly worse answer. If 42 were doing real harm, the answer would change. The logs are the evidence, so keep them.',
     },
   ]}
 />
-
-## Prove it
 
 <Diagnose
   client:visible
   id="ai8-roll-alias-drop"
   title="The overnight drop"
-  scenario="A team calls its model through an alias, a name the provider can repoint to a newer snapshot. Their nightly eval set shows the pass rate fell from 91% to 85% overnight. No deploy happened on the team's side."
+  scenario="The refund bot calls its model through an alias, a name that the provider can point to a newer version. The daily test set drops overnight. Nobody released anything."
   facts={[
-    'prompt version: v17 (unchanged)',
-    'tool list: unchanged',
-    'response log, yesterday: model = snap-0312',
-    'response log, today:     model = snap-0419',
-    'provider status page: all systems operational',
+    'daily test set: 91% yesterday, 85% today',
+    'our release number: 41 on both days',
+    'model reported in the log, yesterday: snap-0312',
+    'model reported in the log, today:     snap-0419',
+    'provider status page: all systems normal',
   ]}
   steps={[
     {
-      prompt: 'What is the best first check?',
+      prompt: 'What should the team do first?',
       options: [
-        'Wait for the provider status page to show an incident later today',
-        'Diff the model ID in the logs, then replay on the old one',
-        'Rewrite the prompt for better results',
-        'Raise the pass-rate threshold in the alert',
+        'Rewrite the prompt until the test set passes again',
+        'Run the same test set on snap-0312 and compare the results',
+        'Wait for the provider to report an incident on its status page',
+        'Lower the alarm level, since the drop is only a few points',
       ],
       answer: 1,
-      explain: 'The logs show the resolved snapshot changed. A replay on the old snapshot confirms it is the cause. A status page shows outages, not quality drift. Rewriting the prompt guesses before you know the cause.',
+      explain: 'The log shows a different model version. Running the old one confirms or clears the suspect in minutes. A status page reports outages, and here every request succeeded.',
     },
     {
-      prompt: 'What is the lasting fix?',
+      prompt: 'The old version still scores 91%. What is the lasting fix?',
       options: [
-        'Pin the snapshot ID, and test new ones on the ladder',
-        'Switch to another provider and call it through its own alias',
-        'Lower the temperature so that the outputs vary less',
-        'Ask users to report bad answers',
+        'Ask the provider to announce changes by email from now on',
+        'Move to another provider and use its alias in the same way',
+        'Run the test set each hour and not each day',
+        'Pin the exact version and send new ones up the ladder',
       ],
-      answer: 0,
-      explain: 'Pinning makes the change happen when you choose. The ladder then tests the new snapshot before users see it. Another alias has the same problem. Temperature does not change which weights answer.',
+      answer: 3,
+      explain: 'Pinning turns a surprise into a decision. A more frequent test finds the surprise sooner but does not prevent it. Another alias has the same weakness.',
     },
   ]}
 />
@@ -309,7 +320,6 @@ Do not say "we will test it for a few days and then switch". It has no gates, no
 ## Further reading
 
 - [Anthropic: a postmortem of three recent issues](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues)
-- [Anthropic: model IDs and versioning](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions)
+- [Anthropic: model IDs and versions](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions)
 - [Anthropic: model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)
 - [OpenAI: deprecations](https://developers.openai.com/api/docs/deprecations)
-- [Simon Willison: what OpenAI missed with sycophancy](https://simonwillison.net/2025/May/2/what-we-missed-with-sycophancy/)
