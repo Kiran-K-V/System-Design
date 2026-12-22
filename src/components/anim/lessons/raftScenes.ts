@@ -1,19 +1,5 @@
+import type { Scene } from '../sim.ts';
 import { act, calm, leaders, nameOf, newCluster, QUORUM, run, SERVERS, type Action, type Cluster, type Server } from './raftSim.ts';
-
-/** One guided moment: do something, run until `done`, then stop and explain. `start` is the cluster before `act`. */
-export interface Beat {
-  watch: (start: Cluster) => string;
-  act?: (start: Cluster) => Action[];
-  done: (c: Cluster, start: Cluster) => boolean;
-  saw: (c: Cluster, start: Cluster) => string;
-}
-
-export interface Scene {
-  id: string;
-  label: string;
-  setup: () => Cluster;
-  beats: Beat[];
-}
 
 /** No scene beat may need more simulated time than this. scripts/test-raft-sim.mjs checks it. */
 export const BEAT_LIMIT_MS = 1500;
@@ -40,7 +26,7 @@ function tiedTimers(): Cluster {
 }
 const SPLIT_SEED = 2;
 
-export const SCENES: Scene[] = [
+export const SCENES: Scene<Cluster, Action>[] = [
   {
     id: 'elect',
     label: 'Elect a leader',

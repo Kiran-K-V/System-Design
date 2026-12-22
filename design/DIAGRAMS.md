@@ -67,3 +67,10 @@ The 3D look matches the hand-drawn 2D diagrams. The shared parts already draw it
 - **Cost.** The stage draws only while something moves. Use `CellField` (one draw call) for more than about 60 equal boxes, with `h` for bars of different heights.
 - **Globe turn.** Longitude L faces the camera at turn = −(L + 90)° in radians. Tilt about 0.65 centers the northern mid-latitudes.
 
+## Live simulations (rare)
+Use one only when time, failure and reaction carry the idea, and a stepper cannot show it. Most topics need only `AnimFrame`.
+- Build with `src/components/anim/SimPlayer.tsx`. It owns the tabs, clock, Back, captions and free play. Examples: `RaftLive` and `RetryLive`.
+- Put the rules in a pure, seeded `.ts` engine that fits `Sim` in `src/components/anim/sim.ts`. The drawing holds no state.
+- Guided scenes come first and are data (`Scene`). Each beat runs to a condition, then stops and explains. Read names and numbers in captions from the state.
+- Add `scripts/test-<name>-sim.mjs`. It checks the claims the lesson makes over many seeds, and that every beat ends.
+- Supply a narrow layout about 380 wide, so a phone shows the whole picture.
