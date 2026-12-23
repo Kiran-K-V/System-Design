@@ -1,135 +1,88 @@
 ---
-summary: 'Kafka is a replicated commit log. Producers append to partitions, followers copy the leader, and each consumer group keeps its own offset.'
+summary: 'Kafka is a log that is copied to several machines. A producer chooses how many copies must confirm a write, and a consumer chooses when to save its place. These two choices decide whether a crash loses data or repeats work.'
 requires: ['04-data/replication', '04-data/consensus', '06-async/pubsub-logs']
 ---
 
 import Callout from '../../../components/lesson/Callout.astro';
 import Quiz from '../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../components/lesson/Diagnose.tsx';
+import Decide from '../../../components/lesson/Decide.tsx';
 import KafkaIsr from '../../../components/anim/lessons/KafkaIsr.tsx';
 import KafkaOffsets from '../../../components/anim/lessons/KafkaOffsets.tsx';
-import Decide from '../../../components/lesson/Decide.tsx';
 
 ## What it is
 
-Kafka is a system that stores streams of records and lets many programs read them. It is a **distributed commit log**. The [Pub/Sub and Logs](/learn/backend/06-async/pubsub-logs/) lesson explained the log idea in general. This lesson shows how Kafka builds it.
+A shop sends every order through Kafka. One night a server dies, and 40 orders are gone. The producer had received "ok" for each of them. How can that happen? And which setting prevents it?
 
-Four words carry most of the model.
+**Kafka** is a system that keeps streams of records in a log. [Pub/Sub and Logs](/learn/backend/06-async/pubsub-logs/) teaches the idea: a **topic** is a named stream, split into **partitions**. Records with the same key go to the same partition, and order holds only inside a partition. A **consumer group** shares the partitions among its members, and keeps its place in each one as an **offset**. Records stay until a time limit, 7 days by default, so anyone can read them again.
 
-- A **broker** is one Kafka server.
-- A **topic** is a named stream, such as `orders`.
-- A **partition** is one ordered, append-only log that holds part of a topic. Every record in it gets an **offset**: its position, counted from 0.
-- A **consumer group** is a set of consumers that share the work of reading a topic.
+This lesson is about what Kafka adds: how it keeps a record safe, and how it tracks your place. A Kafka server is called a **broker**.
 
-A queue (the [Queues](/learn/backend/06-async/queues/) lesson) deletes a message once a worker finishes it. Kafka does not. It keeps records until the **retention** rule removes them. Retention is a time or size limit on how long old records stay on disk, like a mailbox that deletes mail after a week. By default that is 7 days (`log.retention.hours` is 168) with no size limit (`log.retention.bytes` is -1). Any consumer can read again from any offset inside that window. That one choice gives you replay, many independent readers, and a buffer between fast producers and slow consumers.
+## How a write stays safe
 
-## Internal model
+Each partition has one **leader** and some **followers** on other brokers. The producer writes to the leader, and the followers copy from it. The number of copies is the **replication factor**. With 3, there is a leader and two followers.
 
-### Partitions give scale and set the order
-
-One log on one machine has a ceiling. So Kafka splits a topic into partitions and spreads them over brokers. The producer picks the partition. When a record has a **key**, the producer runs the key through a hash function, which turns the key into a number, and uses that number to pick a partition. So the same key always lands in the same partition.
-
-Order is kept **inside one partition only**. Kafka's docs say so directly: a topic is divided into totally ordered partitions. Two records in different partitions have no agreed order. If you need all events of one user in order, key by user id. If you need one order for the whole topic, you need one partition, and one partition caps your throughput.
-
-This is sharding (the [Sharding](/learn/backend/04-data/sharding/) lesson) with one extra rule: the shard key decides what stays ordered.
-
-### Replication and the ISR
-
-Each partition has one **leader** and some **followers** on other brokers. This is leader-follower replication (the [Replication](/learn/backend/04-data/replication/) lesson). Producers write to the leader. Followers **pull** new records from the leader. They ask for them with a fetch request, the same request a consumer uses. The **replication factor** is how many copies of a partition exist, leader included. A factor of 3 means one leader and two followers.
-
-The leader tracks the **in-sync replicas** (ISR): itself plus every follower that is close enough behind. Think of the ISR as the students who are keeping up with the teacher's notes. A follower that cannot catch up within `replica.lag.time.max.ms` (default 30 seconds) leaves the ISR. Only an ISR member may become leader.
+Some followers keep up, and some fall behind. The leader keeps a list of the copies that are up to date, the **in-sync replicas** (ISR). A follower that stays behind for 30 seconds leaves the list. When a leader dies, only a member of the list may take its place.
 
 The producer chooses how long to wait, with `acks`:
 
-- `acks=0`: do not wait.
-- `acks=1`: wait for the leader only. A leader crash right after the ack can lose the record.
-- `acks=all`: wait for the whole current ISR. The producer docs say the record is not lost as long as one in-sync replica stays alive.
+- **`acks=0`**: do not wait.
+- **`acks=1`**: wait for the leader only. If the leader dies right after "ok", the record is lost. This is what happened to the 40 orders.
+- **`acks=all`**: wait for every copy on the list.
 
-`acks=all` has a gap. If the ISR shrinks to just the leader, "all" means one machine. The setting `min.insync.replicas` closes it. With `acks=all`, the partition accepts writes only while the ISR is at least that size. Step through a write, a slow follower, and two failures.
+`acks=all` has a gap. If the list shrinks to the leader alone, "all" means one machine. The setting `min.insync.replicas` closes the gap. It says how many copies must be on the list before the partition accepts such a write.
 
 <KafkaIsr client:visible />
 
-Look at steps 5 to 8. With replication factor 3 and `min.insync.replicas=2`, Kafka survives one broker failure and keeps writing. At two failures it **stops writes** instead of keeping a record on one machine. That is the choice from the [CAP and PACELC](/learn/backend/04-data/cap-pacelc/) lesson: consistency over availability. If every ISR member dies, the default `unclean.leader.election.enable=false` keeps the partition offline until one returns. Turning it on restores availability and can lose acknowledged records.
+With 3 copies and a minimum of 2, Kafka survives the loss of one broker and keeps writing. After a second loss, it refuses writes. It prefers an error to a record on one machine. This is [consistency over availability](/learn/backend/04-data/cap-pacelc/).
 
-The **broker** defaults are `min.insync.replicas=1` and `default.replication.factor=1`. Those give no fault tolerance, so real clusters set them.
+The two settings work only together. The minimum is not checked for a producer with `acks=1`. And the broker defaults are 1 copy and a minimum of 1, so you must set them.
 
-### The controller uses consensus
+### Who picks the leader
 
-Who is the leader of partition 7? Someone must decide, and that decision needs agreement (the [Consensus](/learn/backend/04-data/consensus/) lesson). A group of brokers called the **controller** makes this decision. Metadata is the data about the data here, such as which broker leads which partition. Kafka stores it with its own agreement protocol called Raft. A **quorum** is the majority of voters that must agree before a change counts. Kafka calls its Raft setup KRaft. Kafka 4.0 supports only KRaft. ZooKeeper mode was removed. ZooKeeper is an older, separate service that Kafka used for this job. The [ZooKeeper / etcd](/learn/backend/08-technologies/zookeeper/) lesson covers it. Record data does not go through that quorum. It uses the leader-follower path above.
+Some brokers act as the **controller**. They agree on which broker leads which partition, with a [consensus](/learn/backend/04-data/consensus/) protocol called Raft. Older Kafka used a separate system for this, ZooKeeper. Kafka 4.0 removed it. The records themselves do not go through consensus. They use the leader and followers, which is faster.
 
-### Consumers, groups, and offsets
+## How a reader keeps its place
 
-A consumer **group** splits a topic's partitions among its members. The design doc says each partition is consumed by exactly one consumer within each subscribing group at any time. Another group reads the same partitions on its own. So the number of partitions is the ceiling on parallel consumers in one group.
-
-A consumer's place in a partition is one number: the offset of the next record to read. The consumer **commits** that number, which means it tells Kafka "I have finished up to here", like a bookmark. Kafka stores the commit as a record in a hidden topic of its own (`__consumer_offsets`). Not on the consumer, and not in ZooKeeper. After a crash, the new owner of the partition starts from the last committed offset.
+A consumer's place is one number, the offset of the next record. The consumer **commits** it, like a bookmark. Kafka stores the bookmark in a topic of its own. After a crash, the next consumer starts there.
 
 <KafkaOffsets client:visible />
 
-The commit timing sets the delivery guarantee (the [Delivery Semantics](/learn/backend/06-async/delivery-semantics/) lesson).
+The moment of the commit decides what a crash does:
 
-- Commit **after** processing: a crash in between repeats work. That is at-least-once, and Kafka's default.
-- Commit **before** processing: a crash in between loses work. That is at-most-once.
+- **Commit after the work.** A crash in between repeats the work. Nothing is lost.
+- **Commit before the work.** A crash in between loses it.
 
-The **idempotent producer** (default on, `enable.idempotence=true`) stops duplicates from producer retries. Idempotent means that doing the same thing twice has the same result as doing it once. The broker drops a resend by its producer id and sequence number. It does not cover the consumer side. Kafka offers exactly-once processing inside Kafka with transactions and Kafka Streams. Writing to an outside database still needs an idempotent write (the [Idempotency](/learn/backend/03-api-design/idempotency/) lesson).
+Most systems commit after, and make the work safe to repeat. [Delivery Semantics](/learn/backend/06-async/delivery-semantics/) covers this choice.
+
+The producer has the same problem when it sends a record again after a timeout. Kafka handles that one: the broker recognizes the repeat and drops it. This is on by default. It does not cover your consumer or your database.
 
 ## When to use it
 
-- **An event backbone.** Many services publish and many read. Each group has its own offset, so a new consumer can join later and replay.
-- **Buffering a spike.** The log absorbs a burst. Consumers catch up later. Lag (how many records a group has not read yet) is the signal (the [Backpressure and Dead-letter Queues](/learn/backend/06-async/backpressure-dlq/) lesson).
-- **Change data capture.** Every insert, update, and delete in a database is copied as an event into a topic (the [Change Data Capture](/learn/backend/06-async/cdc/) lesson).
-- **Stream processing.** A job such as Flink (the [Flink](/learn/backend/08-technologies/flink/) lesson) reads a topic and writes another.
+- **Many services need the same events.** Each group reads at its own speed, and a new one can start from old records.
+- **Work arrives in bursts.** The log absorbs the burst. Watch the **lag**, the number of records that a group has not read yet.
+- **Copying database changes** to other systems, as in [Change Data Capture](/learn/backend/06-async/cdc/).
+- **Stream processing**, with a tool such as [Flink](/learn/backend/08-technologies/flink/).
 
 ## When not to use it
 
-- **Per-message work with retries, delays, or priorities.** A queue fits better. In Kafka one slow record blocks the rest of its partition.
-- **Big payloads.** The broker default `message.max.bytes` is 1,048,588 bytes, about 1 MiB. Store the file in blob storage (the [Blob Storage and CDN](/learn/backend/08-technologies/blob-storage/) lesson) and send the link.
-- **Request and response.** A caller that waits for an answer does not want a log.
-- **Lookup by key.** It is a log, not a database. Compaction is a cleanup mode that keeps only the latest record for each key. You still read by offset.
-- **A tiny, low-volume system.** A managed queue is simpler to run.
-
-## Numbers
-
-| Setting | Default | Where |
-|---|---|---|
-| `acks` | `all` | Producer config |
-| `enable.idempotence` | `true` | Producer config |
-| `delivery.timeout.ms` | 120,000 (2 minutes) | Producer config |
-| `retries` | 2,147,483,647 | Producer config |
-| `max.request.size` | 1,048,576 bytes | Producer config |
-| `min.insync.replicas` | 1 | Broker config |
-| `default.replication.factor` | 1 | Broker config |
-| `replica.lag.time.max.ms` | 30,000 | Broker config |
-| `message.max.bytes` | 1,048,588 | Broker config |
-| `log.retention.hours` | 168 (7 days) | Broker config |
-| `unclean.leader.election.enable` | `false` | Broker config |
-
-These are Kafka 4.3 defaults from the official configuration pages. There is no single throughput figure per broker. It depends on hardware, record size, and settings. In an interview, ask for the load and size the partitions from it. The rule of thumb: you need at least as many partitions as consumers you want running in parallel, so the consumer side sets the floor.
+- **Tasks with their own retries, delays, or priorities.** One slow record blocks the ones behind it in the partition. A [queue](/learn/backend/06-async/queues/) fits better.
+- **Large files.** A record can be about 1 MB by default. Put the file in [blob storage](/learn/backend/08-technologies/blob-storage/), and send the link.
+- **A caller that waits for an answer.** Use a normal request.
+- **Finding a record by key.** It is a log, not a database.
+- **A small system.** A managed queue is easier to run.
 
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
+| Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| `acks=all`, RF 3, `min.insync.replicas=2` | Survives one broker loss with no lost acks | Latency of the slowest ISR member. Writes stop at two losses | Orders, payments, anything you cannot lose |
-| `acks=1` | Lower latency | A leader crash can lose acked records | Metrics, logs |
-| More partitions | More parallel consumers and write throughput | Weaker ordering scope. More files and more metadata | Throughput is the limit |
-| One partition | One total order | One consumer at a time. One broker's throughput | Small, ordered streams |
-| Long retention | Replay far back | Disk cost | Reprocessing and audit matter |
-
-<Callout type="tip">
-Say what the key is and why. Say: "I key by user id, so one user's events stay in order, and different users spread over partitions." Then give the durability setting as one phrase. The phrase is "replication factor 3, `acks=all`, `min.insync.replicas=2`". Then state what happens on failure. Say: "it survives one broker and refuses writes at two." Then add the consumer side. The line is: "commit after processing, make the handler idempotent."
-</Callout>
-
-<Callout type="mistake">
-Do not say "Kafka is ordered". It is ordered per partition. Do not say "Kafka never loses data". `acks=1`, unclean election, or a short retention can lose it. Do not say "exactly-once by default". The idempotent producer covers producer retries into one partition. Do not say offsets live in ZooKeeper. They live in an internal topic, and Kafka 4.0 has no ZooKeeper mode.
-</Callout>
-
-<Callout type="deep" title="Why min.insync.replicas needs acks=all">
-`min.insync.replicas` is checked only for producers that use `acks=all`. A producer with `acks=1` is acknowledged by the leader alone, so the ISR size does not matter to it. This is why the two settings are always named together. One sets how many copies must exist. The other makes the producer wait for them.
-</Callout>
+| `acks=all`, 3 copies, minimum 2 | One broker can die with no loss | You wait for the slowest copy. Writes stop after two losses | Orders, payments |
+| `acks=1` | A faster write | A crash can lose confirmed records | Metrics, logs |
+| More partitions | More consumers at the same time | Order over a smaller part, more to manage | You need more throughput |
+| One partition | One order for everything | One consumer, one broker's speed | A small stream that must stay in order |
+| Long retention | You can read far back | Disk | Audits, and work that you may repeat |
 
 ## Make the call
-
-Use the table on a real requirement. Read the limits first. Then pick.
 
 <Decide
   client:visible
@@ -194,6 +147,16 @@ Use the table on a real requirement. Read the limits first. Then pick.
     },
   ]}
 />
+
+## Interview lens
+
+<Callout type="tip">
+Say the key, the safety, and the commit: "I key by user id, so each user's events stay in order. Three copies, `acks=all`, and a minimum of two, so it survives one broker and refuses writes after two. Consumers commit after the work, and the work is safe to repeat."
+</Callout>
+
+<Callout type="mistake">
+Do not say "Kafka is ordered". It is ordered inside a partition. And do not say "Kafka never loses data". With `acks=1` or a short retention, it can.
+</Callout>
 
 ## Check yourself
 
@@ -292,7 +255,6 @@ Use the table on a real requirement. Read the limits first. Then pick.
 
 ## Further reading
 
-- [Apache Kafka: Design](https://kafka.apache.org/43/design/design/) (partitions, replication, ISR, consumer groups, offsets, delivery semantics)
-- [Apache Kafka: Producer configs](https://kafka.apache.org/43/configuration/producer-configs/) (`acks`, idempotence, timeouts)
-- [Apache Kafka: Broker configs](https://kafka.apache.org/43/configuration/broker-configs/) (replication, retention, message size)
-- [Apache Kafka: Upgrade notes](https://kafka.apache.org/43/getting-started/upgrade/) (ZooKeeper mode removed in 4.0)
+- [Apache Kafka: design](https://kafka.apache.org/43/design/design/): copies, the in-sync list, and offsets
+- [Apache Kafka: producer configs](https://kafka.apache.org/43/configuration/producer-configs/)
+- [Apache Kafka: broker configs](https://kafka.apache.org/43/configuration/broker-configs/)

@@ -1,200 +1,188 @@
 ---
-summary: 'Blob storage keeps big files as whole objects under keys. Clients upload to it directly with pre-signed URLs and multipart parts, and a CDN serves reads.'
-requires: ['02-networking/cdn-proxies', '04-data/replication', '08-technologies/api-gateway']
+summary: 'Big files live in a blob store, and facts about them live in a database. The bytes never pass through the app servers: the server signs a short-lived URL, the client uploads parts straight to the store, and an event from the store marks the file as ready.'
+requires: ['08-technologies/api-gateway', '06-async/queues', '03-api-design/idempotency']
 ---
 
 import Callout from '../../../components/lesson/Callout.astro';
 import Quiz from '../../../components/lesson/Quiz.tsx';
-import BlobUpload from '../../../components/anim/lessons/BlobUpload.tsx';
 import Decide from '../../../components/lesson/Decide.tsx';
+import LargeBlobsDirect from '../../../components/anim/lessons/LargeBlobsDirect.tsx';
 
-## What it is
+## The problem
 
-Your app stores photos, videos, backups, and logs. Each file is megabytes to terabytes. (A megabyte, MB, is a million bytes. A terabyte, TB, is a million megabytes.) Where do the bytes go?
+Users upload videos. The obvious design is `POST /videos` with the file in the body. The API server receives the file and saves it.
 
-- **In the database, as a column.** The database grows huge, backups slow down, and every read of a big value fights with your small, hot queries.
-- **On a server's disk.** One disk fills up. One machine dies. You must copy files between machines yourself.
+Now take a 2 GB video and a slow home connection. The upload takes many minutes, and the server holds a connection open the whole time. It does nothing useful. It only passes the bytes on. Hundreds of users do this at once, and the server runs out of connections and bandwidth.
 
-**Blob storage**, also called **object storage**, is built for this. You keep data as **objects** in a flat namespace called a **bucket**. An object has a **key** (its name), the bytes, and some metadata, which is extra facts about the object such as its type and upload time. You put a whole object, get a whole object, or delete it. You do not edit the middle of it. This lesson uses **Amazon S3**, the best-known example. Other clouds have the same model.
+It gets worse. The [API gateway](/learn/backend/08-technologies/api-gateway/) may refuse a large body. And when the connection drops at 99%, the user starts again from zero.
 
-There are no real folders. A key like `videos/2026/cat.mp4` is one string. The part before a slash is called a **prefix**, and tools show it as a folder.
+## Where the bytes should live
 
-A good split is: **bytes in the blob store, facts about them in a database**. The database row holds the owner, the size, the upload time, and the object key. A query finds the row. The key finds the bytes.
+Two places look easy, and both fail.
 
-## Internal model
+- **A column in the database.** The database grows huge, backups slow down, and each big read fights with small, important queries.
+- **A disk on one server.** The disk fills up. The machine dies. You must copy files between machines yourself.
 
-### Durability, consistency, and speed
+**Blob storage**, also called **object storage**, is made for this. Amazon S3 is the best-known example. You store a whole **object** in a **bucket**, under a **key**, which is its name. You can put, get, or delete the object. You cannot edit the middle of it.
 
-S3 stores each object redundantly. The storage-class page says S3 Intelligent-Tiering is designed for 99.999999999% durability, which is eleven nines. AWS lists the same figure for most classes. Durability is the chance that data is not lost. Eleven nines means that if you store 10 million objects, you can expect to lose about one every 10,000 years. Compare that with one disk, which fails far more often (the [Replication](/learn/backend/04-data/replication/) lesson on why copies matter).
+There are no real folders. A key such as `videos/2026/cat.mp4` is one string, and the part before a slash is a **prefix**.
 
-On 1 December 2020, AWS made S3 **strongly consistent**. GET (read an object), PUT (write an object), and LIST (show keys) are strongly consistent. That means that after a successful write, the next read or list shows it. A reader never sees an old copy. Older advice that said "S3 is eventually consistent" is out of date (the [Consistency Models](/learn/backend/04-data/consistency-models/) lesson).
+Three facts about S3 matter in a design:
 
-Speed is moderate. AWS says latency-sensitive applications can get small-object latency of roughly 100 to 200 milliseconds. That is far slower than memory or a local disk (the [Latency Numbers](/learn/backend/01-one-machine/latency-numbers/) lesson). Blob storage is for capacity and durability, not for tiny fast reads.
+- **It almost never loses data.** It keeps copies in several places. AWS designs most classes for 99.999999999% durability.
+- **It is strongly consistent.** After a successful write, the next read or list shows it. Older advice says otherwise. It changed in December 2020.
+- **It is not fast.** A small object takes about 100 to 200 ms. A cache or a database is far faster.
 
-### Prefixes and request rates
+So split the work. **Bytes go in the blob store. Facts go in the database**: the owner, the size, the status, and the object key. A query finds the row, and the key finds the bytes.
 
-S3 scales request rates per **prefix**. AWS says an application can achieve at least 3,500 PUT, COPY, POST, or DELETE requests per second per prefix. An application can also achieve at least 5,500 GET or HEAD requests per second per prefix. A bucket can hold any number of prefixes. AWS gives the arithmetic: 10 prefixes can scale reads to 55,000 per second.
+## The mechanism: the server only signs
 
-Scaling is gradual, not instant. During scale-up you may see `503 Slow Down` errors. That is the store telling your client to send fewer requests for now. So a design that writes 20,000 objects per second under one prefix will be throttled. Spread keys over many prefixes. This is sharding (the [Sharding](/learn/backend/04-data/sharding/) lesson): you split data into groups so that no single group carries all the load. The prefix acts as the shard key. Adding more buckets does not help: the limit is per prefix, not per bucket.
+The API decides who may upload. The client sends the bytes straight to the store.
 
-### Large uploads: pre-signed URLs and multipart
+But the store does not know your users. So the server gives the client a **pre-signed URL**: a URL with a signature that the store can check. It allows one action on one key, for a short time.
 
-Sending a big file through your own API has two problems. The gateway may cap the body (10 MB on Amazon API Gateway, a managed gateway, the [API Gateway](/learn/backend/08-technologies/api-gateway/) lesson). And every upload ties up app server connections and bandwidth. So the client uploads **directly** to the store. But the client has no credentials. A **pre-signed URL** solves that. Your server signs a URL, which means it adds a secret-based stamp that S3 can check. The URL allows one action, such as PUT of one key. The URL is valid for a limited time. Signing is local math. It needs no call to S3.
+<LargeBlobsDirect client:visible />
 
-A single PUT can carry at most 5 GB. Beyond that, and for anything above about 100 MB, AWS recommends **multipart upload**. You split the file into numbered **parts**, upload them in any order and in parallel, then call **complete**. Each part's response carries an **ETag**, a short fingerprint of that part's bytes. It lets S3 check later that the part you name is the part it stored. The complete call lists every part number and ETag, and S3 joins the parts in order. Step through it.
+In order:
 
-<BlobUpload client:visible />
+1. The client asks to upload, and gives the name, size, and a checksum. A **checksum** is a short fingerprint of the bytes.
+2. The API checks the user and the quota. It adds a row with status `PENDING`.
+3. The API returns the signed URLs.
+4. The client sends the bytes to the store.
+5. The store sends an event, and a handler sets the row to `READY`.
 
-Multipart has three benefits. Parts go in parallel, so throughput rises. A failed part is retried alone. And you can start before you know the final size.
+The API handles a few small calls, and that does not grow with the file.
 
-The limits come from the S3 documentation. A MiB is 1,048,576 bytes and a GiB is 1,024 MiB. They are close to a megabyte and a gigabyte. Parts are numbered 1 to 10,000. Each part is 5 MiB to 5 GiB, except the last, which may be smaller. So the biggest object is about 48.8 TiB. AWS pages round this to 50 TB. The multipart limits table says 48.8 TiB, and some older pages say 5 TB. Use the table.
+### Parts, retries, and resume
 
-Two things to remember. Uploaded parts are billed until you complete or stop the upload, so an abandoned upload costs money. And a pre-signed URL is a **bearer token**. That means whoever holds it can use it, like cash: no one checks who you are. It works until it expires. With the AWS CLI or SDKs the expiry can be up to 7 days. With the console it is 1 minute to 12 hours. If you sign with temporary credentials, the URL dies when those credentials do. S3 checks the expiry when the request starts. So a download that began before expiry finishes, but a restart after expiry fails. Keep expiry short and sign one key, not a whole bucket.
+One request can carry at most 5 GB to S3. Long before that, a dropped connection hurts. So the client uses a **multipart upload**: it cuts the file into numbered parts, sends several at once, and the store joins them at the end.
 
-### Storage classes
+A part that fails is sent again alone. After a crash, the client asks the store which parts it has, and sends only the missing ones. The store is the record, so the client does not need to remember.
 
-Not every object is read often. A **storage class** trades cost against access speed and fees.
+There is a limit of 10,000 parts, so a very large file needs larger parts.
 
-| Class | Fits | Catch |
-|---|---|---|
-| Standard (default) | Hot data | Highest storage price |
-| Standard-IA, One Zone-IA | Rarely read, still needs milliseconds | 30-day minimum, billed for at least 128 KB, retrieval fee. One Zone keeps data in a single zone, which is one data center group, so a zone failure can lose it |
-| Intelligent-Tiering | Unknown access pattern | Monitoring fee. Moves objects after 30 and 90 days without access. Objects under 128 KB are not tiered |
-| Glacier archive classes | Archives | Longer minimum durations and a restore step before reading |
+Parts that nobody finishes still cost money. Add a **lifecycle rule**, a setting that acts on objects by age, to delete unfinished uploads after a few days.
 
-A **lifecycle rule** is a standing instruction to the store: move or delete objects when they reach a certain age. Upload as Standard, move to IA (infrequent access) after 30 days. A rule can also delete old objects, such as abandoned upload parts.
+### A signed URL is like cash
 
-### A CDN in front
+Whoever holds the URL can use it until it expires. The store does not ask who they are. So sign one key, allow one action, and keep the time short. Sign more URLs as the upload goes on.
 
-A Region is one geographic cluster of AWS data centers. Reading from one Region is slow for far-away users and costs more at high volume. Put a CDN in front (the [CDN and Proxies](/learn/backend/02-networking/cdn-proxies/) lesson). A CDN is a network of servers near users that keep copies of popular files. The store is the **origin**, the home copy. The first request in an area misses the CDN's cache, so the CDN fetches from the origin. Later requests hit the **edge**, which is the nearby CDN server, and are fast. AWS names CloudFront for high-throughput or low-latency reads from S3. The CDN absorbs the read traffic, and the store stays the durable home.
+### Done means that the store says so
 
-## When to use it
+The client could call `POST /videos/7/done`. But it can crash before the call, or lie.
 
-- **Media and user uploads**: photos, video, documents. See the [Handling Large Blobs](/learn/backend/09-patterns/large-blobs/) lesson for the pattern.
-- **Backups and archives.**
-- **Static website assets**, behind a CDN.
-- **Data lakes and logs.** Many files, processed by other systems.
+The store knows the truth. It sends an event when the object exists. The event can arrive twice, so the handler must be [idempotent](/learn/backend/03-api-design/idempotency/):
+
+```sql
+UPDATE videos SET status = 'READY' WHERE id = 7 AND status = 'PENDING';
+```
+
+The second time, this changes nothing.
+
+The row and the object live in two systems, so no transaction covers both. The status column handles the gap. A cleanup job finds rows that stay `PENDING` too long, deletes them, and stops their uploads.
+
+## Downloads
+
+Do not send downloads through the API either. For private files with few readers, return a signed URL to the object. For popular files, put a [CDN](/learn/backend/02-networking/cdn-proxies/) in front. The first reader in an area waits for the store, and the others get a copy from a server near them. A CDN can check signed URLs too.
+
+## Two things to plan for scale
+
+**Spread the keys.** S3 limits the request rate for each prefix, at a few thousand writes per second. If every object starts with `events/`, that prefix is the bottleneck, and you get `503 Slow Down`. Use many prefixes. More buckets do not help by themselves.
+
+**Move old data to cheaper classes.** A **storage class** trades price against access. Cold classes store cheaply, but they charge for reading and have a minimum time. Archive classes need hours to restore. A lifecycle rule can move objects by age.
 
 ## When not to use it
 
-- **Small values you update often.** A database or cache does this far better. An S3 object is replaced whole.
-- **Queries.** There is no "find objects where owner = 7". Keep that index in a database.
-- **Millisecond reads on a tight budget.** Typical latency is 100 to 200 ms for small objects.
-- **File-system behavior.** There are no true directories, locks, or in-place edits.
-- **Writes through your API.** Use a pre-signed URL instead.
-
-## Numbers
-
-| Fact | Value | Source |
-|---|---|---|
-| Single PUT, largest | 5 GB | S3 upload guide |
-| Multipart parts | 1 to 10,000 | S3 multipart limits |
-| Part size | 5 MiB to 5 GiB (last part smaller allowed) | S3 multipart limits |
-| Largest object | 48.8 TiB | S3 multipart limits |
-| Multipart advised from | about 100 MB | S3 multipart guide |
-| Write rate per prefix | at least 3,500 PUT/COPY/POST/DELETE per second | S3 performance guide |
-| Read rate per prefix | at least 5,500 GET/HEAD per second | S3 performance guide |
-| Small-object latency | about 100 to 200 ms | S3 performance guide |
-| Pre-signed URL expiry | up to 7 days (CLI and SDK) | S3 pre-signed URL guide |
-| Durability, most classes | 99.999999999% | S3 storage classes |
-| Standard-IA minimum | 30 days, 128 KB billable | S3 storage classes |
-
-AWS says only that scaling is gradual, so no figure is given for how long a hot prefix takes to scale.
+- **Small values that change often.** Each change replaces the whole object. Use a database or a cache.
+- **Queries.** You cannot ask for "files where the owner is 7". Keep that in the database.
+- **A file system.** There are no locks and no edits in place.
 
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
+| Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Direct upload with pre-signed URL | No app server in the byte path. Scales with S3 | URL is a bearer token. Client must handle parts | Any file above a few MB |
-| Upload through your API | Simple. Full control of checks | Body caps. Server bandwidth and time | Tiny files only |
-| Many prefixes | Higher request rate | Keys need a spread scheme | High write volume |
-| Cold storage class | Low storage price | Minimum durations, retrieval fees, restore time | Backups, old data |
-| CDN in front | Fast reads far away. Less origin load | Cache invalidation (the [Invalidation and Stampede](/learn/backend/05-caching/invalidation-stampede/) lesson) | Public, read-heavy files |
-
-<Callout type="tip">
-Say: "The API checks auth and creates a row. It returns a pre-signed multipart upload. The client sends parts straight to S3. Then the API completes the upload and marks the row ready. Reads go through a CDN with S3 as origin. Metadata lives in a database, bytes in S3." If asked about scale, add: "keys spread over prefixes, since limits are per prefix."
-</Callout>
-
-<Callout type="mistake">
-Do not say "S3 is eventually consistent". It has been strongly consistent since December 2020. Do not push big files through your API or gateway. Do not "add buckets" to raise throughput: the limit is per prefix. And do not use object storage as a database. It cannot query, and it replaces whole objects.
-</Callout>
-
-<Callout type="deep" title="Why the upload row needs a status">
-Direct upload splits one action into two: the database row and the object. They can disagree. A user may create the row and never upload, or upload and never tell your API. So give the row a status, such as `pending` and `ready`. Set `ready` only when the complete call succeeds (or when S3 sends an event). A cleanup job removes rows that stay `pending` too long. The cleanup job also aborts their multipart uploads, so the parts stop costing money.
-</Callout>
+| Upload through the API | One simple endpoint | Held connections, body limits, bandwidth | Small files only |
+| One signed upload | The app servers are out of the way | A failure restarts the file | Files up to some tens of MB |
+| Signed parts | Cheap retries, resume, speed | Client logic, unfinished parts to clean | Large files, mobile networks |
+| Ready when the client says so | Simple | The client can crash or lie | Only as a hint |
+| Ready by store event | Proof that the bytes exist | Repeated events, a short delay | Always |
+| CDN for reads | Fast far away, less load | Old copies to clear | Many readers |
 
 ## Make the call
 
-Use the table on a real requirement. Read the limits first. Then pick.
-
 <Decide
   client:visible
-  id="blob-storage-video-upload"
-  title="Uploading large videos"
-  scenario="A video app lets people upload large clips from their phones, often over weak networks. The API checks who the user is before any upload starts. The store accepts a signed URL, a web address that carries a temporary permission."
+  id="large-blobs-video-upload"
+  title="Large video uploads"
+  scenario="A video site lets people upload files of several gigabytes, often over slow home connections. The API servers check who may upload. A blob store, a service that keeps big files under a key, is available."
   limits={[
-    { id: 'b1', kind: 'must', text: 'The video bytes do not pass through the app servers.' },
-    { id: 'b2', kind: 'must', text: 'A dropped connection does not force the phone to resend the whole video.' },
-    { id: 'b3', kind: 'nice', text: 'The link given to the phone works for one key (one object name) only.' },
+    { id: 'b1', kind: 'must', text: 'The API servers hold no connection open for the minutes an upload takes.' },
+    { id: 'b2', kind: 'must', text: 'A connection that drops near the end of an upload does not make the user start over.' },
+    { id: 'b3', kind: 'nice', text: 'A finished file is marked ready soon after its last part lands.' },
   ]}
   steps={[
     {
       kind: 'pick',
-      prompt: 'How should the upload work?',
+      prompt: 'How should the file get from the user to the store?',
       decidingLimit: 'b2',
       answer: 0,
       options: [
         {
-          text: 'The API signs one URL per numbered part. The phone sends parts straight to the store, then the API completes it',
-          why: 'The bytes go straight to the store, so no app server carries them. A failed part is retried alone, so a drop costs one part and not the whole video.',
+          text: 'The API starts a multipart upload and signs a URL per part. The client sends parts to the store and resends failed ones',
+          why: 'The bytes skip the API servers. The store records which parts it holds, so after a drop the client sends only the missing parts.',
         },
         {
-          text: 'The API signs one URL for the whole video, and the phone sends the entire file to the store in a single request',
-          why: 'The bytes skip the app servers. But a drop in the middle of one request means the whole video goes again.',
-          rightWhen: 'The files are small and a resend is cheap.',
+          text: 'The client sends the whole file in one request to the API, which can inspect the bytes and then writes the file to the store',
+          why: 'It is one simple endpoint, and the API can inspect every byte. But each upload holds a server connection for minutes, and a drop at the end means starting again from byte zero.',
+          rightWhen: 'Files are small.',
         },
         {
-          text: 'The phone streams the video to the API, and the API forwards it to the store one part at a time as it arrives',
-          why: 'Parts help with drops, but every byte still ties up app server connections and bandwidth.',
-          rightWhen: 'The files are tiny and the server must run its own checks on the bytes.',
+          text: 'The API returns one signed URL for the file, and the client sends the whole file straight to the store in one single request',
+          why: 'The API servers are off the data path. But a drop near the end means sending the whole file again.',
+          rightWhen: 'Files are up to a few tens of MB.',
         },
         {
-          text: 'The phone sends the video to an app server, which saves it on its own disk. A background job copies it to the store later',
-          why: 'The bytes pass through the app server. One disk can also fill up, and one machine can die with the video on it.',
-          rightWhen: 'The files are small and the server must process each one locally before storing it.',
+          text: 'The client cuts the file into chunks and sends each chunk to the API, which writes it on to the store and tracks each chunk',
+          why: 'It cuts the cost of a drop. But every byte still passes through the API servers, which hold the connections and carry the bandwidth.',
+          rightWhen: 'The volume is small and the API must see every byte.',
         },
       ],
     },
     {
       kind: 'twist',
       prompt: 'Which design fits now?',
-      change: { limitId: 'b3', kind: 'must', text: 'A link that leaks stops working within minutes, and it opens one key (one object name) only.' },
+      change: { limitId: 'b3', kind: 'must', text: 'A file is marked ready only on proof from the store, even when the client crashes before it says it is done.' },
       decidingLimit: 'b3',
-      answer: 3,
+      answer: 2,
       options: [
         {
-          text: 'The API signs each part URL for the longest time allowed, so the phone never has to ask the API for new ones',
-          why: 'A signed URL is a bearer token: whoever holds it can use it until it expires. A long expiry leaves a leaked link open for a long time.',
-          rightWhen: 'The uploader is a trusted machine on a very slow link.',
+          text: 'With direct multipart upload, the client calls a done endpoint, and the API marks the row ready when that call arrives',
+          why: 'It is easy. But the client can crash before it calls, or claim success for bytes that are not there.',
+          rightWhen: 'Clients are trusted, and a file that stays unready until the user retries is acceptable.',
         },
         {
-          text: 'The API hands the store credentials to the phone, and the phone signs its own requests to the store',
-          why: 'The signed URL exists so that the client holds no credentials. The phone should hold no credentials, and anything it holds can leak.',
-          rightWhen: 'The client is a trusted server job inside the company, not a phone.',
+          text: 'With direct multipart upload, a cleanup job deletes every row still pending after a deadline, and no other step checks the store for the file',
+          why: 'A file that finished but was never reported is deleted, so the user loses a good upload.',
+          rightWhen: 'Clients always report done, so a row still pending after the deadline really is an abandoned upload.',
         },
         {
-          text: 'The phone sends the parts through the API, which holds the store credentials and passes each part on',
-          why: 'Nothing leaks to the phone. But every byte now passes through the app servers, which breaks the first limit.',
-          rightWhen: 'The files are tiny and the server must check every byte.',
-        },
-        {
-          text: 'The API signs a URL per part, one key only, valid for a few minutes, and signs more as the upload goes on',
-          why: 'Each link opens one key only and dies soon, so a leak does little harm. Signing is local math, so asking for more links during the upload is cheap.',
+          text: 'With direct multipart upload, the store emits an event when the object is done, and a handler marks the row ready. A repeat does nothing',
+          why: 'The event is proof that the bytes exist, and it does not depend on the client. Events can arrive twice, so the handler only flips a row that is still pending.',
         },
       ],
     },
   ]}
 />
+
+## Interview lens
+
+<Callout type="tip">
+Say: "The API never touches the bytes. It checks the user, adds a PENDING row, and returns signed URLs for parts. The client uploads to the store and can resume. A store event sets the row to READY through an idempotent handler. Facts are in the database, bytes are in the store, and a CDN serves reads."
+</Callout>
+
+<Callout type="mistake">
+Do not send large files through your servers "to check them". Check the finished object before it becomes READY, for example with a virus scan. And do not forget the rows and parts of uploads that never finished.
+</Callout>
 
 ## Check yourself
 
@@ -202,26 +190,37 @@ Use the table on a real requirement. Read the limits first. Then pick.
   client:visible
   questions={[
     {
-      q: 'You must upload a 200 GiB file to S3. Which statement is true?',
+      q: 'A user on a slow link uploads a 5 GB file through your API server. What is the main cost to the server?',
       options: [
-        'One PUT works, because S3 accepts any size',
-        'Use exactly 40 parts of 5 GiB, the only valid layout',
-        'Use more than 10,000 parts if the parts are small',
-        'One PUT is limited to 5 GB, so use multipart upload',
-      ],
-      answer: 3,
-      explain: 'A single PUT carries at most 5 GB. Multipart accepts up to 10,000 parts of 5 MiB to 5 GiB. 200 GiB fits in many layouts, such as 100 parts of about 2 GiB, so no single layout is the only valid one. A count above 10,000 parts is never valid.',
-    },
-    {
-      q: 'Your code PUTs a new object, then immediately lists the bucket. Does the list include the new key?',
-      options: [
-        'Yes: S3 is strongly consistent for PUT, GET, and LIST',
-        'Only after about a minute, since listings are eventually consistent',
-        'Only if you wait for the CDN to refresh',
-        'Only if the bucket has versioning turned on',
+        'A connection and bandwidth held for the upload',
+        'CPU needed to hash every byte with a strong algorithm',
+        'Disk space for a permanent copy of the uploaded file',
+        'Memory to keep the file in a cache for later reads',
       ],
       answer: 0,
-      explain: 'AWS made S3 strongly consistent on 1 December 2020. A successful write is visible to the next read or list. A CDN is a separate cache and is not involved in the listing.',
+      explain: 'A slow link keeps the connection open for a long time, and the server only relays the bytes. CPU, disk, and cache needs are small or avoidable. Direct upload removes the held connection.',
+    },
+    {
+      q: 'The client uploads all parts to the store, then crashes before calling your "done" endpoint. How should the system learn that the file exists?',
+      options: [
+        'It cannot, so the row stays PENDING and is deleted by a timer',
+        'Through a storage event that an idempotent handler processes',
+        'By polling the client device until it comes back online',
+        'By trusting the next upload request from the same user',
+      ],
+      answer: 1,
+      explain: 'The store knows the object exists and can emit an event, so the system does not depend on the client. Deleting a finished upload loses user data. Polling a device or trusting a later request is unreliable.',
+    },
+    {
+      q: 'A multipart upload dies after 20 of 32 parts. What does a resumable client do?',
+      options: [
+        'Starts a new upload and sends all 32 parts again',
+        'Asks the API for a bigger part size and starts over',
+        'Sends the last 12 parts to a new object and merges later',
+        'Lists stored parts and sends only the missing ones',
+      ],
+      answer: 3,
+      explain: 'The store keeps the uploaded parts under the same upload id, so the client lists them and fills the gaps. Restarting wastes the finished parts, and parts cannot be merged across separate objects.',
     },
     {
       q: 'A job writes a very high rate of small objects, all under the key prefix "events/". Writes start to fail with 503 Slow Down. What is the best fix?',
@@ -240,19 +239,12 @@ Use the table on a real requirement. Read the limits first. Then pick.
       answer: 2,
       explain: 'A pre-signed URL carries the permission in the URL. Anyone with it can use it, repeatedly, until it expires (unless you add policy conditions). Keep expiry short and scope it to one key.',
     },
-    {
-      q: 'A backup tool uploads one huge file to S3 in parts. S3 caps the number of parts per upload. How does that cap shape the part size?',
-      options: ['Bigger files need bigger parts, so the count stays under the cap', 'Part size does not matter, because S3 merges parts on its own', 'Smaller parts always win, because each retry is cheaper', 'The cap only applies to files under 5 GiB, so large files are free'],
-      answer: 0,
-      explain: 'The part count times the part size must cover the file. A huge file with small parts would break the cap. Bigger parts fit, but a failed part costs more to resend. So you pick the smallest size that fits, with some room.',
-    },
   ]}
 />
 
 ## Further reading
 
-- [S3: Multipart upload limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html) (10,000 parts, part sizes, 48.8 TiB)
-- [S3: Uploading and copying objects using multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) (process, ETags, billing of parts)
-- [S3: Download and upload objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html) (expiry rules)
-- [S3: Best practices design patterns for performance](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html) (per-prefix request rates, latency)
-- [AWS News Blog: S3 strong read-after-write consistency](https://aws.amazon.com/blogs/aws/amazon-s3-update-strong-read-after-write-consistency/)
+- [S3: multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) and its [limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html)
+- [S3: presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)
+- [S3: event notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html)
+- [S3: performance guidelines](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html)

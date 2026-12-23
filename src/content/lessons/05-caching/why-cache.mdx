@@ -1,104 +1,101 @@
 ---
-summary: A cache is a small, fast copy of data that is read often. Skewed traffic makes a small cache absorb most reads, and the hit ratio tells you what it buys you.
-requires: ['01-one-machine/latency-numbers', '01-one-machine/numbers-to-know']
+summary: 'A cache is a small, fast copy of data that is read again and again. It works because a few items get most of the reads. Put it near the user to cut the wait, or near the database to cut the load. Each copy can be out of date, and an empty cache sends all the load back.'
+requires: ['01-one-machine/latency-numbers', '01-one-machine/numbers-to-know', '02-networking/cdn-proxies']
 ---
 
 import Callout from '../../../components/lesson/Callout.astro';
 import Quiz from '../../../components/lesson/Quiz.tsx';
-import CacheHitMissFlow from '../../../components/anim/lessons/CacheHitMissFlow.tsx';
 import Decide from '../../../components/lesson/Decide.tsx';
+import CacheHitMissFlow from '../../../components/anim/lessons/CacheHitMissFlow.tsx';
+import CacheLayers from '../../../components/anim/lessons/CacheLayers.tsx';
+import LocalVsSharedCache from '../../../components/anim/lessons/LocalVsSharedCache.tsx';
 
 ## The problem
 
-Your app shows a profile page. Each view reads one user row from a PostgreSQL database. PostgreSQL is a popular database that stores data in tables. Traffic grows to 30,000 reads per second.
+An app shows a profile page. Each view reads one row from the database. Traffic grows to 30,000 reads per second, and one database node can serve [about 10,000 to 50,000](/learn/backend/01-one-machine/numbers-to-know/). The next marketing email pushes it over. Queries wait, and pages time out.
 
-One database node does about 10K–50K simple indexed reads per second (the [Numbers to Know](/learn/backend/01-one-machine/numbers-to-know/) lesson). An indexed read finds a row through a sorted lookup structure, so it does not scan the whole table. Each read takes 1–5 ms. At 30,000 reads per second you sit at the edge. The next marketing email pushes you over. Queries queue, latency climbs, and the page times out.
-
-Look at what the database is doing. It reads the same few thousand popular rows again and again. It reads them from disk or its own memory, over the network, for every request. The data did not change between reads. The work is repeated for nothing.
+Look at what the database does. It reads the same few thousand popular rows, again and again. The data did not change between the reads.
 
 ## Naive solution: buy more database
 
-You can add read replicas or shard the data. A **read replica** (the [Replication](/learn/backend/04-data/replication/) lesson) is a second database machine that keeps a copy of the data and answers reads. A **shard** (the [Sharding](/learn/backend/04-data/sharding/) lesson) is one machine that holds only a slice of the data, such as users A to M. Both work. Both cost money and add operational work. **Replication lag** is the delay before a replica sees a new write. A **routing layer** is the code that decides which machine gets each request. **Rebalancing** is moving data between machines when you add or remove one.
-
-Worse, they scale the wrong thing. You pay for more capacity to answer the same question over and over. The question is not "how do I read more rows per second?" The question is "why am I reading the same row again?"
+You can add copies of the database that answer reads, or split the data over machines. Both work. Both cost money and add work. And they pay for more power to answer the same question over and over. A better question is: why read the same row again?
 
 ## The mechanism: keep a copy close
 
-A **cache** is a small, fast store that keeps copies of data from a bigger, slower store. Think of a notepad on your desk where you jot the phone numbers you look up often, so you do not walk to the archive room each time. A cache usually lives in memory (RAM), which is far faster than disk. Redis and Memcached are two popular programs that act as a cache server. The big store is the **source of truth**. The cache can lose any entry at any time without losing data, because the truth lives elsewhere.
+A **cache** is a small, fast store with copies of data from a slower one. It usually lives in memory. Redis and Memcached are two popular cache servers. The database stays the **source of truth**, so the cache can lose any item without losing data.
 
-Four words you will use for the rest of this module:
-
-- A **hit** is a read the cache answers.
-- A **miss** is a read the cache cannot answer. The request goes to the source of truth.
-- The **hit ratio** is hits divided by all reads.
-- The **working set** is the data your traffic touches in a window of time. A cache works when the working set fits in it.
-
-A **key** is the name you use to look up a value, such as `user:7`. The animation uses three commands. `GET` asks the cache for a key. `SET` writes a value into the cache. `SELECT` is the database command that reads rows. Step through one key. Watch the first read pay extra, and the second read pay almost nothing.
+- A **hit** is a read that the cache answers.
+- A **miss** is a read that it cannot answer. The request goes on to the database.
+- The **hit ratio** is the share of reads that are hits.
 
 <CacheHitMissFlow client:visible />
 
-A miss costs more than having no cache. You asked the cache, then the database, then wrote back. The cache only pays off if later reads hit. So the real question is: will they?
+Look at the miss. It costs *more* than having no cache, because the app asks two places. A cache pays off only if later reads hit.
 
-## Why reads repeat: locality and skew
+### Why they hit
 
-Two properties of real traffic make hits likely.
+Real traffic repeats. A page that was read a moment ago is likely to be read again. And popularity is not even. A few products, people, and posts get most of the reads. So a small cache that holds only those can answer most requests.
 
-**Temporal locality.** Data used now is likely to be used again soon. A user who opens a page refreshes it. A viral post is read a million times in an hour.
+This is also how you know when a cache will not help:
 
-**Skewed popularity.** A few keys get most of the reads. Think of products, celebrities, trending hashtags, or the config row every request reads. Statisticians model this with a **Zipf law**: the key at popularity rank *r* gets traffic proportional to 1/*r*^s. Rank 1 is the most popular key. The number *s* sets how steep the skew is: a bigger *s* means a few keys take even more of the traffic. For example, with *s* = 1 the 10th key gets one tenth of the traffic of the top key. Redis's own docs say the same in plain words. Access patterns usually follow a **power law** (a few huge values, a long tail of tiny ones), so an **LRU** cache is a good default. LRU means "least recently used": when the cache is full, it throws out the entry that nobody has read for the longest time (the [Eviction](/learn/backend/05-caching/eviction/) lesson covers this).
+- **Every item is read about equally often**, and they do not all fit in the cache.
+- **Each item is read once**, such as a private export.
+- **The data changes between almost every two reads.**
+- **An old value is not acceptable**, such as a balance during a transfer.
 
-Skew is the reason a small cache works: a little memory can buy a high hit ratio.
+### Watch the misses, not the hits
 
-The Zipf law is a clean model. Real traffic is messier. Some workloads are skewed more, some less. The lesson holds: before you size a cache, find out how skewed your reads are. Log key access counts for a day.
+The database sees only the misses. Going from 90% to 99% hits sounds small. But the misses fall from 10% to 1%, so the database load falls about 10 times.
 
-## What the hit ratio buys
+The slowest requests do not improve as easily. If more than 1 in 100 reads miss, the slowest 1% are still misses.
 
-A hit is fast. A miss is slower than having no cache, because the read pays for the failed cache lookup first and then for the database read. Many people forget that first cost. So the average read time sits close to the hit time when most reads hit, and it climbs toward the miss time as more reads miss.
+### The cold cache trap
 
-**p99 latency** comes from sorting every read by how long it took. The p99 is the time that 99 out of 100 reads beat. It shows the slow tail that the average hides.
+A cache answers 90% of reads, and the database is sized for the other 10%. Then the cache restarts, and its memory is empty. Every read misses, and the database gets 10 times its normal load. It falls over, so the cache cannot fill again.
 
-Three things to learn from it:
+At this point the cache is not an extra. The system cannot live without it. Keep a second copy of the cache, fill it with popular items before you send traffic, and limit how many queries can reach the database at once. [Invalidation and Stampede](/learn/backend/05-caching/invalidation-stampede/) continues this.
 
-1. **Think in miss ratio, not hit ratio.** Going from 90% to 99% hits looks like a small gain. It cuts database load about 10 times. Each extra nine of hit ratio cuts the load by another large factor.
-2. **Average latency flattens early.** After 90%, the average improves slowly. The database load keeps falling fast.
-3. **The tail stays slow.** If more than 1% of reads miss, p99 latency is the miss latency. Caches fix the average and the load. They do not fix the tail unless the hit ratio is very high.
+## Where to put it
 
-<Callout type="deep" title="The cold cache trap">
-Say the cache absorbs almost all reads, so your database sees only a small fraction of the traffic. A small database handles that. Then the cache restarts. Its memory is empty. For the first minutes, every read misses, and the database sees the full traffic: many times its normal load. It falls over. When it falls over, the cache can never refill, and the outage does not end by itself. If the system cannot survive without the cache, the cache is not an optimization any more. It is a required component. You must treat it like one. Replicate it (run a second copy), warm it (fill it with popular keys before you send traffic), and limit how much load can reach the database. The [Invalidation and Stampede](/learn/backend/05-caching/invalidation-stampede/) lesson covers this.
-</Callout>
+A copy can live in many places between the user and the disk. Step through one request for each place, and watch two things: the wait, and which parts of the system do no work.
 
-## When a cache does not help
+<CacheLayers client:visible />
 
-- **Uniform reads.** If every key is equally likely and the data set is bigger than the cache, the hit ratio is about the share of the data that fits in the cache. A cache that holds a tiny slice of uniform data gives a tiny hit ratio.
-- **Write-heavy data.** If a value changes between every two reads, each cached copy is wrong before its second use.
-- **Data that must be exactly fresh.** An account balance during a transfer, or inventory at checkout. A copy can be stale (out of date). The [Invalidation and Stampede](/learn/backend/05-caching/invalidation-stampede/) lesson shows how stale it can get.
-- **Data that already fits in the database's memory.** The database already caches. PostgreSQL keeps recently used pages (fixed-size blocks of table data) in its **shared buffers**, a memory area of 128 MB by default. It also relies on the operating system's **page cache**, which is free memory the OS uses to hold recently read file data. Adding a Redis in front helps only if you avoid the query work or the network trip, not the disk read.
+The closer the copy is to the user, the shorter the wait. But a closer copy serves fewer people, and it is harder to change.
 
-## The numbers
+So first decide which problem you have.
 
-| Item | Value |
-|---|---|
-| Read from RAM | ~100 ns |
-| Redis or Memcached GET, same data center | ~0.5 ms (the network trip dominates) |
-| Cache node throughput | ~100K–1M simple ops/s. Redis's FAQ cites ~1M requests/s with **pipelining**, which means sending many commands at once without waiting for each reply. |
-| Indexed database read | ~1–5 ms (the [Numbers to Know](/learn/backend/01-one-machine/numbers-to-know/) lesson) |
-| Memory for 1M small string keys in Redis | ~85 MB (Redis FAQ) |
-| 1 KB objects | 1M objects ≈ 1 GB. 1B objects ≈ 1 TB (the [Numbers to Know](/learn/backend/01-one-machine/numbers-to-know/) lesson) |
+**Users far away wait too long.** The time is in the network trip, so only a copy near the user helps: the **browser** or a [CDN](/learn/backend/02-networking/cdn-proxies/). You control these with the `Cache-Control` header. You can clear a CDN. You cannot clear a browser after you send the reply.
 
-A cache hit is not "100 ns fast". The memory read is fast. The network trip to reach it is not. That is why caching *inside* the app process (the [Cache Placement](/learn/backend/05-caching/cache-placement/) lesson) is another 1000 times faster than Redis.
+**The database is overloaded.** Then put the copy in the data center:
+
+- **Inside the app process.** A lookup takes about a microsecond, with no network.
+- **A shared cache such as Redis.** It takes about 0.5 ms, and all app servers use the same copy.
+- **The database's own memory.** It keeps recent pages there already. This saves the disk read, but not the network trip or the query.
+
+### Private copies disagree
+
+A cache inside the app is the fastest one in the data center. So why use Redis? Because there are many app servers.
+
+<LocalVsSharedCache client:visible />
+
+With one private copy on each server, a write changes only one of them. The user refreshes and sees the new name, then the old one, then the new one.
+
+So keep in the process only what rarely changes, such as settings, and give it a short **TTL** (time to live, how long a copy may stay). Put data that must agree in the shared cache.
+
+Large systems often use both. A small in-process cache holds a few very popular items for some seconds, and Redis holds the rest.
 
 ## Trade-offs
 
-| Gain | You pay | Choose it when |
-|---|---|---|
-| Lower read latency (average) | Extra latency on every miss | Reads are skewed and repeat |
-| Database load drops by the miss ratio | A new component to run, size, and monitor | The database is the bottleneck or the cost driver |
-| Absorbs traffic spikes on hot data | Stale reads, because the copy can lag the truth | Slightly old data is acceptable |
-| Cheaper than scaling the database | Cold-start risk: a lost cache returns full load to the database | You can warm the cache or shed load |
+| Place | You gain | You pay | Choose it when |
+|---|---|---|---|
+| Browser | No network at all | You cannot take the copy back | Files that never change |
+| CDN | A short trip for far users, less load | Old copies until you clear them | Public content |
+| Inside the app | The fastest in the data center | Copies that disagree | Small data that rarely changes |
+| Shared cache | One copy for all servers | A network trip, one more system to run | Data that all servers read |
+| No cache | Always the current value | All load on the database | Few repeats, or no old values allowed |
 
 ## Make the call
-
-Use the table on a real requirement. Read the limits first. Then pick.
 
 <Decide
   client:visible
@@ -164,14 +161,83 @@ Use the table on a real requirement. Read the limits first. Then pick.
   ]}
 />
 
-## In practice
+<Decide
+  client:visible
+  id="cache-placement-news-asia"
+  title="Slow article pages in Asia"
+  scenario="A news site runs from one region in the US. Readers in Asia say article pages load slowly. The database is idle. Every reader gets the same article page."
+  limits={[
+    { id: 'l1', kind: 'must', text: 'Readers in Asia skip the long network trip to the US region.' },
+    { id: 'l2', kind: 'nice', text: 'The load on the origin servers drops too.' },
+    { id: 'l3', kind: 'nice', text: 'An editor can remove a wrong page from caches when they choose, without waiting for a timer.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'Where should the article pages be cached?',
+      decidingLimit: 'l1',
+      answer: 0,
+      options: [
+        {
+          text: 'On CDN edge servers near the readers, with the keep time set in Cache-Control',
+          why: 'The delay comes from distance, not from backend work. A copy near the reader removes the long trip, and one copy serves many readers because the page is the same for all.',
+        },
+        {
+          text: 'In a larger Redis cluster, a separate set of servers that all the app servers share',
+          why: 'Redis saves the database a few milliseconds per read. The database is idle, and readers in Asia still make the long trip to the US region.',
+          rightWhen: 'The database is overloaded and many app servers must share one copy.',
+        },
+        {
+          text: 'In a larger database buffer pool, so that hot pages stay in the database memory instead of on disk',
+          why: 'It saves a disk read inside the database, which is already idle. The request still crosses the whole network from Asia.',
+          rightWhen: 'Queries are slow because hot rows and index pages are read from disk.',
+        },
+        {
+          text: 'In memory inside each app server, as an in-process cache that every server fills for itself',
+          why: 'A lookup is a memory read with no network. But the reader still has to reach the app server in the US, so the long trip stays.',
+          rightWhen: 'The data is tiny, hot, and rarely changing, such as config.',
+        },
+      ],
+    },
+    {
+      kind: 'twist',
+      prompt: 'Which design fits now?',
+      change: { limitId: 'l3', kind: 'must', text: 'An editor can remove a wrong page from the CDN edge on demand, without waiting for a timer.' },
+      decidingLimit: 'l3',
+      answer: 2,
+      options: [
+        {
+          text: 'The CDN edge, with a long keep time in the Cache-Control header and no other step',
+          why: 'The edge holds the page until the timer ends. An editor cannot remove a wrong page sooner, so the third limit fails.',
+          rightWhen: 'A page never changes after it is published.',
+        },
+        {
+          text: 'The reader browser alone, with a long keep time in the Cache-Control header',
+          why: 'The browser follows the header the server sent earlier. After the response is sent, the server cannot change or remove that copy.',
+          rightWhen: 'The response is private to one user and rarely changes.',
+        },
+        {
+          text: 'The CDN edge, plus a call to the CDN purge API whenever an editor changes a page',
+          why: 'The edge still removes the long trip. The purge call drops a copy on demand. A purge can take a little time to reach every edge, but the editor does not wait for a timer.',
+        },
+        {
+          text: 'Memory inside each app server, with every server told to drop the page when it is corrected',
+          why: 'Each server can drop its copy on command. But readers in Asia still make the long trip to the US region, so the first limit breaks.',
+          rightWhen: 'Readers are near the region and the data is small and hot.',
+        },
+      ],
+    },
+  ]}
+/>
+
+## Interview lens
 
 <Callout type="tip">
-Do not say "add a cache" and stop. Say what you cache, why it is cacheable, and how big it is. For example: "Reads are 100:1 over writes and the top 1% of products get most views. The hot set is ~10 GB, so it fits in one Redis node. I expect a very high hit ratio, which cuts database reads many times over." Then name the cost: staleness.
+Do not say "add a cache" and stop. Say what you cache, where, and why it repeats: "A few products get most of the views, so a small Redis can hold them and take most reads off the database. Images go on a CDN, because users are far away." Then name the price: old values, and a cold start.
 </Callout>
 
 <Callout type="mistake">
-Do not treat the cache as free speed. Every cache adds a second copy that can disagree with the first. Also do not size the database for the hit case only. State what happens on a cold start.
+Do not put a private page in a shared cache under a public key. Another user can receive it. And do not size the database only for the day when the cache works.
 </Callout>
 
 ## Check yourself
@@ -202,17 +268,6 @@ Do not treat the cache as free speed. Every cache adds a second copy that can di
       explain: 'The database only sees misses. A small change in the hit ratio is a large change in the miss ratio, so the load can fall many times over. Average latency flattens early, so the load is where the gain shows.',
     },
     {
-      q: 'Which workload gets the smallest benefit from a cache?',
-      options: [
-        'Product pages where 1% of items get 80% of views',
-        'The config row every request reads',
-        'A trending-posts list read by millions',
-        'Each user downloads a unique 2 GB export once',
-      ],
-      answer: 3,
-      explain: 'A unique object read once has no repeats, so every read is a miss. Caching needs reuse. The other three have heavy repeat reads.',
-    },
-    {
       q: 'Your database is sized to handle 10% of peak read traffic because the cache hits 90%. The cache cluster restarts with empty memory at peak. What do you expect?',
       options: [
         'The database sees up to 10 times its normal load until the cache refills',
@@ -223,12 +278,39 @@ Do not treat the cache as free speed. Every cache adds a second copy that can di
       answer: 0,
       explain: 'With zero entries, every read misses, so the database receives the full traffic instead of 10% of it. This cold-start load can overload the database, which then slows the refill. Plan for it.',
     },
+    {
+      q: 'Users in Asia complain that your US-hosted site is slow. Your database is idle. Which cache gives the biggest latency win?',
+      options: ['A bigger Redis cluster', 'A CDN edge cache', 'A larger DB buffer pool', 'An in-process cache in each app server'],
+      answer: 1,
+      explain: 'The delay is network distance, not backend work. Only a layer near the user (CDN edge or browser) removes the long trip. Backend caches save a few ms and database load, not 100+ ms of distance.',
+    },
+    {
+      q: 'You run 4 app servers, each with a private in-process cache, 60 s TTL. A user changes her name through server 2. What can she see in the next minute?',
+      options: [
+        'Always the new name, because all servers share one cache',
+        'An error page, because the four copies no longer agree',
+        'The old name on some refreshes, until copies expire',
+        'The old name for exactly 60 s on every single refresh',
+      ],
+      answer: 2,
+      explain: 'Only server 2 knows the new name. The balancer sends refreshes to different servers, so she may see old or new. Each other server keeps its old copy for up to 60 s from the time it was cached.',
+    },
+    {
+      q: 'A request does 20 lookups for related keys, one after another, against a remote Redis. Each lookup is fast alone. Why is the request still slow, and what helps?',
+      options: [
+        'Redis is slow on related keys. Move them to the database instead',
+        'Round trips add up. Batch the keys into one multi-get',
+        'The keys are too large. Compress each value before it is stored',
+        'Redis runs on one thread, so lookups queue. Add more app servers',
+      ],
+      answer: 1,
+      explain: 'Each call to a remote cache pays a network round trip, and calls made one after another pay it many times. Batching the keys into one call pays it once, and hot keys can also live in-process. Redis is fast per lookup. Compression and extra app servers do not remove the round trips.',
+    },
   ]}
 />
 
 ## Further reading
 
-- [Redis: Key eviction](https://redis.io/docs/latest/develop/reference/eviction/). The power-law remark and the hit-ratio formula from `INFO`.
-- [Redis FAQ](https://redis.io/docs/latest/develop/get-started/faq/). Memory footprint per key and throughput with pipelining.
-- [PostgreSQL docs: resource consumption](https://www.postgresql.org/docs/current/runtime-config-resource.html). `shared_buffers` default and its relation to the OS cache.
-- [Scaling Memcache at Facebook (NSDI 2013)](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala). A cache serving billions of requests per second.
+- [Redis: key eviction](https://redis.io/docs/latest/develop/reference/eviction/): why popular items make a small cache work
+- [Scaling Memcache at Facebook](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala): a very large shared cache
+- [Cloudflare: default cache behavior](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/): what a CDN keeps when you change nothing

@@ -16,7 +16,7 @@ Update this table after every phase. A new session continues from the first phas
 |---|---|---|
 | 1 | AI: Prompts and Context, How Agents Work, Running Agents Reliably. Merges 1 to 3 | done 2026-12-23 |
 | 2 | AI: Security and Guardrails, Operating AI in Production. Merges 4 and 5 | done 2026-12-23 |
-| 3 | Backend: merges 7 and 8, the three possible backend merges, case study split, trim Building Systems with AI and Shipping Changes Safely | open |
+| 3 | Backend: merges 7 and 8, the three possible backend merges, case study split, trim Building Systems with AI and Shipping Changes Safely | done 2026-12-23 |
 | 4 | AI: Real Systems, Measuring Quality | open |
 | 5 | AI optional modules: Fine-tuning, Voice/Image/Video, Recommendations/Ads/Fraud, Training Large Models (merge 6), Inside an Inference Server | open |
 | 6 | Final check of the whole site, both track homes, and the docs | open |
@@ -156,3 +156,13 @@ print(n, 'links; broken:', {k: v[:2] for k, v in bad.items()})
 - `owasp-llm10` is a checklist: one table with a control, a test, and a lesson link for each entry.
 - Homes: entry and exit points in `threat-model`, retries against a filter and the Rule of Two in `prompt-injection`, tool poisoning and pinning in `tool-permissions`, the 2025 server incident in `incident-response`.
 - The widget `Ai10ThreatOwasp` was deleted. It mapped the OWASP list a second time, and `Ai10OwaspMap` on the checklist page already does that.
+
+### Phase 3
+
+- **Merge 7 done.** The URL `08-technologies/blob-storage` stays. It comes earlier in the course, and more lessons link to it.
+- **Merge 8 done.** The URL `05-caching/why-cache` stays. It opens the module.
+- **`pubsub-logs` + `kafka`: kept both.** About 40% repeats (partitions, keys, groups, offsets). But one lesson with both would need five animations and more than 2,000 words. The repeated part of `kafka` is now one paragraph and a link. `kafka` is about durability and commits.
+- **`cap-pacelc` + `consistency-models`: kept both.** Less than a third repeats. One is about a network split, the other about what a read may return.
+- **`ticketmaster` + `flash-sale`: kept both.** The waiting room and the hold with an expiry repeat. The core problems differ: one row per seat, and one shared counter. `flash-sale` links to `ticketmaster` for the waiting room.
+- **Case Studies split.** "Case Studies" has 12 core lessons: bitly, rate-limiter, dropbox, ticketmaster, news-feed, whatsapp, uber, web-crawler, ad-click-aggregator, job-scheduler, payment-system, google-docs. The new last module "More Case Studies" has the other 16. It is an optional part of the backend track. No URL changed.
+- **Building Systems with AI and Shipping Changes Safely: 13 lessons trimmed, none merged.** Lists of "what experienced teams know" and most study statistics are gone. The evidence about speed lives only in `driving-coding-agents`. Expand and contract lives in `schema-migrations`.

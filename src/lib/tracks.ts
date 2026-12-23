@@ -64,7 +64,10 @@ export const tracks: Record<TrackId, Track> = {
         next: 'Build it for real, faster, with AI doing the typing.' },
       { title: 'Building with AI', modules: [17],
         can: ['Use AI to draft and critique a design without trusting its numbers.', 'Spot the backend bugs AI code tends to ship: retries, races, missing auth.', 'Gate agent changes with real tests, safe migrations and least privilege.'],
-        next: 'Teach a design to someone else. That is the real test.' },
+        next: 'Teach a design to someone else. That is the real test. The part below is optional.' },
+      { title: 'Extra practice', modules: [18], optional: 'For more interview practice. Pick the problems you want.',
+        can: ['Design a video site, a live match stream or a food delivery app.', 'Handle a crowd that all wants one item.', 'Move money between banks without paying twice.'],
+        next: 'Pick one design and explain it to a friend without notes.' },
     ],
     bullets: [
       'Pick the database and say which limit decided it.',

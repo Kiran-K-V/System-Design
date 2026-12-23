@@ -90,7 +90,7 @@ const L = {
   temporal: '08-technologies/temporal',
   zk: '08-technologies/zookeeper',
   cont: '09-patterns/contention',
-  big: '09-patterns/large-blobs',
+  big: '08-technologies/blob-storage',
   multi: '09-patterns/multi-step',
   reads: '09-patterns/scaling-reads',
   bds: '10-advanced/big-data-structures',

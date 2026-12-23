@@ -76,7 +76,7 @@ const steps: Step[] = [
     active: ['primary'],
   },
   {
-    caption: 'Rung 2: a cache (the lessons Why Cache through Eviction) in front of the replicas. At a 90% hit ratio only 1 read in 10 reaches the database, so the same replicas now carry about 10 times the demand. One cache node answers ~100K simple ops per second (the Why Cache lesson).',
+    caption: 'Rung 2: a cache (the Caching lessons) in front of the replicas. At a 90% hit ratio only 1 read in 10 reaches the database, so the same replicas now carry about 10 times the demand. One cache node answers ~100K simple ops per second (the lesson Why Cache, and Where).',
     note: '90% hit: replicas see 10% of reads',
     nodes: [users, app, primary, replicas, { ...cache, tone: 'ok' }],
     edges: [
