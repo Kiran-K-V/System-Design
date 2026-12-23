@@ -70,7 +70,7 @@ const steps: Step[] = [
   },
   {
     caption:
-      'The cheapest fix is to put the policy text in the prompt and require a quote. The next-token distribution now leans on text that is in front of it. Illustratively, "14" climbs to 93%. A cheap check then confirms the quoted sentence appears in the policy. This is retrieval, covered in Module 4. It needs no training run.',
+      'The cheapest fix is to put the policy text in the prompt and require a quote. The next-token distribution now leans on text that is in front of it. Illustratively, "14" climbs to 93%. A cheap check then confirms the quoted sentence appears in the policy. This is called retrieval. It needs no training run.',
     context: ['Policy: "Laptops may be', 'returned within 14 days."', 'User: how many days to return', 'a laptop?'],
     opts: WITH_FACT,
     chosen: 1,

@@ -59,8 +59,8 @@ export function recommend(kind: Kind, doc: number, n: number): { s: Strategy; wh
       : { s: 'mapreduce', why: 'The question needs the whole text and it does not fit. Summarize parts, then merge.' };
   }
   if (doc <= 30_000) return { s: 'stuff', why: 'The document is short. Put it all in; the extra cost is small.' };
-  if (kind === 'lookup') return { s: 'retrieve', why: 'One fact lives in one place. Fetch the best chunks (module A5).' };
+  if (kind === 'lookup') return { s: 'retrieve', why: 'One fact lives in one place. Fetch the best chunks.' };
   return n >= 5
-    ? { s: 'retrieve', why: 'A few scattered passages, many questions. An index pays off (module A5).' }
+    ? { s: 'retrieve', why: 'A few scattered passages, many questions. An index pays off.' }
     : { s: 'route', why: 'A few scattered passages, few questions. A cheap routing call picks chunks without building an index.' };
 }
