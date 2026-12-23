@@ -130,9 +130,8 @@ export const aiSyllabus: ModuleOutline[] = [
     lessons: [
       { slug: 'tracing', title: 'Tracing and Observability' },
       { slug: 'cost-engineering', title: 'Cost Engineering' },
-      { slug: 'versioning', title: 'Model and Prompt Versioning' },
-      { slug: 'model-migration', title: 'Model Migration Playbook', folder: 'ai/a15-craft' },
       { slug: 'provider-failover', title: 'Provider and Region Failover' },
+      { slug: 'versioning', title: 'Versioning and Switching Models' },
       { slug: 'debugging-model-behavior', title: 'Debugging Model Behavior', folder: 'ai/a15-craft' },
       { slug: 'incident-response', title: 'Incident Response for Model Regressions' },
       { slug: 'llm-dashboards', title: 'Dashboards and Alerts for LLM Systems' },
@@ -143,8 +142,7 @@ export const aiSyllabus: ModuleOutline[] = [
     title: 'Security and Guardrails',
     lessons: [
       { slug: 'threat-model', title: 'Threat Model for Agents' },
-      { slug: 'prompt-injection', title: 'Prompt Injection, Direct and Indirect (via Tools)' },
-      { slug: 'lethal-trifecta', title: 'The Lethal Trifecta and Exfiltration' },
+      { slug: 'prompt-injection', title: 'Prompt Injection and the Lethal Trifecta' },
       { slug: 'tool-permissions', title: 'Tool Permissions and Least Privilege' },
       { slug: 'guardrails-pipeline', title: 'The Guardrails Pipeline and Output Checks', folder: 'ai/a9-llmops' },
       { slug: 'pii-privacy', title: 'PII and Data Handling' },

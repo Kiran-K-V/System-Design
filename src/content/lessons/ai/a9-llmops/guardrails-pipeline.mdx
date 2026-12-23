@@ -1,6 +1,6 @@
 ---
-summary: 'Guardrails are checks around a model call. Run cheap rule checks first and costly model checks last. Run independent checks in parallel, gate side-effect actions, and set the block line with the base rate in mind. A guardrail lowers risk but is not a security boundary.'
 requires: ['ai/a3-llm-apis/structured-output', 'ai/a9-llmops/cost-engineering']
+summary: 'Guardrails are checks around a model call. Run cheap rules first and slow model checks last, run independent checks at the same time, and put plain code in front of every action. When harm is rare, most blocks are mistakes, so measure them. A guardrail lowers risk. It is not a wall.'
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -9,207 +9,90 @@ import Ai9GuardPipe from '../../../../components/anim/lessons/Ai9GuardPipe.tsx';
 
 ## The problem
 
-A team ships a support bot. In the first week, someone gets it to quote a refund policy that does not exist. In the second week, it repeats a customer's card number back in a reply. The team does what most teams do. They add checks.
+A support bot quotes a refund policy that does not exist. Later it repeats a customer's card number in a reply. The team adds checks: one on the input, one on the output, then a smarter one for what those missed. Each check is a model call.
 
-First comes a check on the input. Then a check on the output. Then a second, smarter check for the cases the first one missed. Each check is a model call. Each call takes time and costs money. A month later, every reply takes a second longer than before. Support also reports that real customers get blocked with "I can't help with that".
+A month later, every reply takes a second longer. And real customers get "I can't help with that".
 
-Checks help, but they are not free, and they are not magic. This lesson answers five questions:
+## Naive solution: one judge on everything
 
-1. What can you check, and what does each kind of check cost?
-2. Where in the request path do checks belong?
-3. How do the times of several checks add up?
-4. Where do you set the line between "block" and "allow"?
-5. Can a check stop an attacker?
+Send each input to a large model: "is this safe?" Run the main model. Send the reply to the judge too. Do it one after another, and stream the reply as it is written.
 
-## Question 1: what can you check, and what does each check cost?
+This is slow and costly. A streamed reply can reach the user before the check ends. And a refund that runs in the middle is never checked at all.
 
-Think of airport security. First, a scanner looks at your bag. It is fast and dumb: it only sees shapes. Then a dog sniffs the line. It is slower and sees what a scanner cannot. A few people get pulled aside for a hand search by an officer. That is the slowest step, so it is used the least.
+## The mechanism: a pipeline
 
-A **guardrail** is a check that sits around a model call. It can block a request, fix a reply, or just log a warning. Guardrails come in three kinds, and they match the airport:
+A **guardrail** is a check around a model call. It can block, fix, or only log. There are three kinds:
 
-- **Rule checks** are plain code. They test the shape of the text: a length limit, a pattern for card numbers (a **regex**, a short pattern that matches text), a list of allowed values (an **allow list**), or a check that the reply is valid JSON. They cost about a millisecond. They never get tired. They only catch what you wrote a rule for.
-- **Classifier checks** use a small model that returns a label or a score, such as "injection: 0.93". A **classifier** is a model that sorts input into categories. It sees meaning, not only shape. It costs tens of milliseconds when it is small, and more when it is a large hosted model.
-- **Judge checks** ask a large language model to grade the text against a written rule. They handle fuzzy rules, such as "is the tone polite?". They are the slowest and the most expensive.
+- **Rules** are plain code: a length limit, a pattern for card numbers, a list of allowed values. They take about a millisecond. They catch only what you wrote.
+- **Classifiers** are small models that return a score. They see meaning. They take tens of milliseconds, or much more as a hosted service.
+- **Judges** are large models that grade text against a written rule. They handle fuzzy rules, and they are the slowest.
 
-Why this ladder? Each step buys more understanding and costs more time and money. Use the lowest step that can catch the problem.
+Use the cheapest kind that can catch the problem. If you can [force the shape of the output](/learn/ai/a3-llm-apis/structured-output/), you need no check for the shape.
 
-Two sourced numbers anchor the ladder. Cloudflare's guardrails run Llama Guard 3 8B, a safety classifier, as a hosted service. Cloudflare's documentation says such checks "typically ... add approximately 500 milliseconds per request". For judges, Anthropic's guide to building agents says a model that grades another model's output is "generally not a very robust method, and can have heavy latency tradeoffs".
+### Four places
 
 Dollars are small per check but not zero. A small-model judge costs a fraction of a cent per request. Across millions of requests a month, that adds up to a real line in the bill. [The Cost Engineering lesson](/learn/ai/a9-llmops/cost-engineering/) shows how to put that line in the cost budget.
+1. **Input:** what the user sent.
+2. **Retrieved text:** pages and files that strangers may have written.
+3. **Output:** the reply, before the user sees it.
+4. **Action:** each tool call that changes something, just before it runs.
 
-You can often skip a check by shaping the output first. [The Structured Output and Constrained Decoding lesson](/learn/ai/a3-llm-apis/structured-output/) shows how to force a reply to match a schema. Eugene Yan's guardrails notes list this first: "Apply guidance whenever possible. It provides direct control over outputs". A reply that cannot be malformed needs no format check.
-
-## Question 2: where do checks belong?
-
-Think of a building with four doors in a row: the front door, the mail room, the exit, and the vault. A guard at the front door cannot stop a clerk who walks out of the vault with cash. Each door needs its own guard, set up for what passes through it.
-
-A model-based feature has four such doors.
-
-1. **Input filters** check what the user sends, before the main model sees it.
-2. **Retrieval filters** check the documents that a search step pulls in, before they enter the prompt. A bot may read a web page or a file that the user did not write. That text can carry instructions an attacker wrote.
-3. **Output filters** check the reply, before the user sees it.
-4. **Action gates** check a tool call that changes the outside world, such as a refund, an email, or a database write, right before it runs.
-
-Why four? Each door sees something the others cannot. The input filter cannot see what the model will write. The output filter cannot stop a refund that already went out. Only the action gate sits in front of a side effect. In an agent that calls several tools, placement matters. The OpenAI Agents SDK documentation says input guardrails run only for the first agent in a chain, and output guardrails only for the agent that produces the final output. Separate "tool guardrails" run on every guarded tool call. So a check on the final reply does not see what the agent did in the middle.
-
-Step through the animation. It follows one request through two input stages, the main model, and two output stages. The timings are made up, except the output guard, which uses Cloudflare's typical figure.
+Each place sees something that the others cannot. An output check cannot stop a refund that already ran.
 
 <Ai9GuardPipe client:visible />
 
-Look at the timings on the right. The rule stages cost almost nothing. The classifier costs a little. The hosted guard costs far more than all the others together. That is typical: the cost sits in the model-based checks.
+Put the cheap checks first, and stop at the first block. A bad request then costs a few milliseconds and no model tokens.
 
-## Question 3: how do the times of several checks add up?
+### Together or one after another
 
-Think of a kitchen with three cooks and one table of guests. If the cooks work one after another, the guests wait for the sum of three jobs. If the cooks work side by side, the guests wait only for the slowest cook.
+Checks that run one after another add up. Checks that run at the same time take as long as the slowest one. So run independent checks together. Two cases must not run together:
 
-Checks work the same way.
+- **A check that changes the text.** The next check must read the changed version.
+- **An input check beside an agent that can act.** The agent may send the email before the check says stop. Finish the check first when tools have side effects.
 
-- **Serial** means one after another. The added time is the sum of all checks.
-- **Parallel** means all at once. The added time is the time of the slowest check, plus a little overhead to start them and gather the results.
+Streaming has the same problem. To enforce an output check, you hold the text back until the check is done, or you check it in pieces and accept a gap.
 
-Say you have four checks of similar speed. Run one after another, they add four times the delay of one. Run side by side, they add about the delay of one. Real measurements show the same shape. NVIDIA tested NeMo Guardrails on 215 interactions, adding content moderation, then a jailbreak detector, then topic control. The first guard added the most delay. The next two added only a little each. NVIDIA wrote that "the first guardrail incurs the most latency, but subsequent additions have minimal impact".
+### A gate in front of actions
 
-A caution about averages. Latency has a long tail. The **p95** is the time that 95% of requests beat. It is the number that users with a bad day feel. The p95 of a sum is not the sum of the p95s. The sum of the p95s is an upper bound. In NVIDIA's table, the p95 grew with each layer, but by less than the sum of the parts. Always measure the real distribution.
+A model check can be fooled. Code that compares an amount with a limit cannot. "Refunds above $100 need a person" costs almost nothing, and it never misses. This is the strongest check in the pipeline.
 
-Notice two things. First, parallel is not free. The slowest of several checks is slower than a single check, because any one of them may land in its own tail. With several equal checks, the typical slowest one is a bit slower than a single check. Second, when one check dominates, parallel saves less. If the hosted guard is the slow one, nothing around it can hide that.
+## Where to set the line
 
-There are two traps in parallel.
+A classifier gives a score, and you choose the score that blocks. A strict line blocks more honest users. A loose line lets more harm through.
 
-**The first trap is state.** NVIDIA's NeMo documentation says parallel rails are best for rails that call external models, and that "input rail mutations can lead to erroneous results during parallel execution because of race conditions". A **race condition** is a bug where the result depends on which task finishes first. The advice is: run independent, read-only checks in parallel, and keep checks that change the text in series.
+Now look at how rare harm is. This share is the **base rate**. Say 1 request in 1,000 is harmful. The guard catches 90% of those, and wrongly blocks 1% of the honest ones. In 100,000 requests, it catches 90 bad ones and blocks about 1,000 good ones. More than 9 blocks in 10 are mistakes, and the guard works as designed.
 
-**The second trap is side effects.** You can run an input guard at the same time as the main model, so the user does not wait. The OpenAI Agents SDK does this by default. Its documentation warns what that costs: "if the guardrail's tripwire is triggered, the agent may have already consumed tokens and executed tools before being cancelled." If the agent can send an email, a parallel input guard may be too late. Use "blocking" mode when tools have side effects. Use parallel mode for read-only work.
+So choose the line by cost: what does one wrong block cost, and what does one miss cost? Read a sample of the blocks each week.
 
-## Question 4: where do you set the line between block and allow?
+## When a check is down
 
-Think of a smoke detector. Make it sensitive, and it screams at burnt toast. Make it calm, and it may miss a real fire. No setting is right for both.
+A hosted guard is a service, and services fail. Decide for each check in advance. **Fail open** lets the request through. **Fail closed** blocks it. Use closed for a check that protects money or safety, and open for a check on tone.
 
-A guard returns a score. You pick a **threshold**: block everything at or above it. Two mistakes are possible.
+Log each check's result and time with the [release id](/learn/ai/a9-llmops/versioning/). If blocks jump right after a release, look at the release first.
 
-- A **false positive** blocks a harmless request. A real customer is turned away.
-- A **false negative** lets a harmful request through.
+## Not a security boundary
 
-Raise the threshold and false positives fall, but false negatives rise. Lower it and the reverse happens.
-
-Now the part that surprises people. It is the **base rate**, the share of requests that are truly harmful. If harm is rare, even a good guard blocks mostly harmless traffic. Picture traffic where only a tiny share of requests is harmful. A guard that catches most of them, and wrongly blocks only a small share of the harmless ones, still sees far more harmless requests than harmful ones. So the harmless requests it wrongly blocks can outnumber the real threats it catches. Most blocks end up being mistakes. The guard works as designed, and the base rate does the damage.
-
-So how do you pick the line? Pick it by cost. What does one false block cost, in lost customers and support tickets? What does one miss cost? Then watch the block rate, which is the share of requests the guard blocks each day. A jump in the block rate right after a release often means your own change broke something. That is why [the Model and Prompt Versioning lesson](/learn/ai/a9-llmops/versioning/) puts a release id on every trace: you can split the block rate by release.
-
-## Question 5: can a check stop an attacker?
-
-Think of a bouncer who checks that everyone wears a collared shirt. The bouncer keeps out most rowdy people. But a determined person buys a collared shirt. A **security boundary** is a wall that holds even when the attacker tries as hard as they can, such as a locked vault door. A guardrail is the bouncer. It lowers risk. It is not the vault door.
-
-Why? A guard model is a probabilistic classifier. It was tested on attacks someone already knew about. An attacker who can try again and again, and who reads your block message, adapts. Two sources say this directly.
-
-Simon Willison, who coined the term "prompt injection", writes that vendors of guardrail products "almost always carry confident claims that they capture '95% of attacks' or similar... but in web application security 95% is very much a failing grade".
-
-A group of researchers from several labs, in "The Attacker Moves Second" (October 2025), tried adaptive attacks on 12 recently published defenses. They report attack success above 90% for most. And "the majority of defenses originally reported near-zero attack success rates".
-
-So use guardrails to cut noise, abuse, and accidents. For security, limit what the system can do if a check fails. Give tools the least permission they need, and require approval for risky actions (the [Tool Permissions and Least Privilege](/learn/ai/a10-safety/tool-permissions/) lesson). Treat the guardrail as a speed bump in front of that wall. The [Prompt Injection, Direct and Indirect (via Tools)](/learn/ai/a10-safety/prompt-injection/) lesson covers prompt injection in full.
-
-## The naive way: one judge on every input and output
-
-The first design most teams build is simple. Send every input to a large model with the question "is this safe?". Run the main model. Send every reply to the same large model again. Run the checks one after another. Stream the reply while it is written.
-
-It fails in five ways. It is slow: two judge calls in series can add a second or more. It is costly: every request pays two extra model calls. It is fragile: Anthropic calls judges "not a very robust method". It leaks: a streamed reply may reach the user before the check finishes. And it is blind to actions: a refund tool called in the middle is never checked.
-
-## The real fix
-
-### Idea 1: cheap first, costly last, stop at the first block
-
-**What it is.** Order the checks from the cheapest to the most costly. Stop when one blocks.
-
-**Picture.** The airport again: the scanner first, the hand search last.
-
-**Why.** Most bad requests are caught by the cheap stages, so the costly stages run for fewer requests. A block at stage one also saves the main model call.
-
-**Example.** If rules and a small classifier stop most bad requests, only the rest need the slow hosted call. In the animation, a request blocked early costs little time and no model tokens.
-
-### Idea 2: parallel for independent checks, series for the rest
-
-**What it is.** Group the checks that do not depend on each other and run each group at once.
-
-**Picture.** Three cooks side by side.
-
-**Why.** It cuts the sum to the slowest.
-
-**Example.** Four equal checks: the sum of four in series, about one in parallel.
-
-### Idea 3: gate the action, not just the words
-
-**What it is.** Put a plain-code check right before each tool call that changes something: an amount limit, a recipient allow list, a rate limit, a human approval above a threshold.
-
-**Picture.** A cash drawer that opens only with a key.
-
-**Why.** A model check can be fooled. Code that compares an amount to a limit cannot be talked out of it. This is the check that comes closest to a security boundary.
-
-**Example.** A rule "large refunds need approval" costs almost nothing and never misses a large refund.
-
-### Idea 4: decide in advance what happens when a guard is down
-
-**What it is.** For each check, choose **fail open** (let the request through if the check cannot run) or **fail closed** (block it).
-
-**Picture.** A door that unlocks when the power fails, or one that locks.
-
-**Why.** Guard models are services, and services fail. Cloudflare lets you pick per hazard category: if a category is set to block and the guard model cannot answer, the request is blocked. If it is set to flag, the request proceeds without evaluation.
-
-**Example.** Even a hosted guard with high availability is down for some minutes each month. Know what your users see in those minutes. See the [circuit breaker lesson](/learn/backend/07-reliability/circuit-breaker/) for the general pattern.
-
-### Idea 5: measure every stage
-
-**What it is.** Log the result and the time of every check, tagged with the release id. Track block rate per stage per day. Read a small random sample of blocks and of allowed requests each week.
-
-**Picture.** A smoke detector with a monthly test.
-
-**Why.** A guard decays. Users change, attackers change, and your own prompts change. The block rate is the early warning.
-
-**Example.** If the daily block rate of one stage jumps right after a release, treat the release as the first suspect.
-
-## Numbers
-
-| Item | Cost | Source |
-|---|---|---|
-| Rule check | Tiny, about a millisecond | typical for plain code |
-| Hosted Llama Guard 3 8B check | About 500 ms per request | Cloudflare guardrails documentation |
-| First guard layer | Adds the most delay | NVIDIA NeMo Guardrails test, 215 interactions |
-| Later guard layers | Add a smaller delay each | same test |
-| One small-model judge per request | A fraction of a cent, but real at millions of requests | [pricing page](https://platform.claude.com/docs/en/about-claude/pricing) |
+A guardrail was tested on known attacks. An attacker who can try again adapts, as [Prompt Injection and the Lethal Trifecta](/learn/ai/a10-safety/prompt-injection/) shows. So use guardrails against accidents, abuse, and noise. For security, limit [what the agent is allowed to do](/learn/ai/a10-safety/tool-permissions/).
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Rule checks | Fast, exact, cheap | Only catch what you wrote | Always, first |
-| Classifier | Sees meaning, tens of ms | Needs a threshold and drift checks | Input and output on user-facing paths |
-| LLM judge | Handles fuzzy rules | Slow, costly, not robust | Sampled review or a high-stakes reply |
-| Parallel checks | Time of the slowest only | Race risk, early side effects | Independent, read-only checks |
-| Blocking before the model | No tokens or tools used on bad input | The user waits for the guard | Tools have side effects |
-| Strict threshold | Fewer misses | More false blocks | Harm is costly |
-| Loose threshold | Fewer false blocks | More misses | Harm is cheap, false blocks cost customers |
-| Fail closed | No unchecked traffic | An outage blocks users | Safety-critical paths |
-| Fail open | The product stays up | Unchecked traffic during an outage | Low-risk paths |
-
-## What experienced teams know
-
-1. **A guardrail is not a security boundary.** Adaptive attackers beat published defenses. In [The Attacker Moves Second](https://arxiv.org/abs/2510.09023), 12 defenses fell to attacks with above 90% success for most, and most had reported near-zero. Willison makes the same point about [95% filters](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). So limit what a successful attack can do. Do not rely on catching it (the [Tool Permissions and Least Privilege](/learn/ai/a10-safety/tool-permissions/) lesson).
-
-2. **A parallel guard may lose the race, and the agent may already have acted.** The OpenAI Agents SDK [guardrails documentation](https://openai.github.io/openai-agents-python/guardrails/) says the agent "may have already consumed tokens and executed tools" before a parallel guard cancels it. For agents with write tools, run the input guard in blocking mode or gate each action.
-
-3. **Streaming and output checks conflict.** Cloudflare's [usage notes](https://developers.cloudflare.com/ai-gateway/guardrails/usage-considerations) say its guardrails do not support streaming. On its REST API, a streamed response is evaluated and logged but not enforced. On its gateway, the response is buffered and returned as one payload, so it no longer streams. Choose between a fast first token and an enforced check. Or check in chunks and accept a gap.
-
-4. **Decide fail open or fail closed per check, in advance.** Cloudflare's block category fails closed and its flag category fails open when the guard model cannot answer. A guard outage is a design input, not a surprise.
-
-5. **Rare harm makes false blocks the main cost.** When harmful traffic is rare, most blocks can hit harmless users (explained above). So measure the false-positive rate on real traffic. Review a sample of blocks each week.
-
-6. **Put the LLM judge last and sample it.** Anthropic says an LLM judge is ["generally not a very robust method, and can have heavy latency tradeoffs"](https://claude.com/blog/building-agents-with-the-claude-agent-sdk). Run rules and classifiers on every request. Run the judge on a sample, or only on the replies the cheaper stages marked as unsure.
+| Rules | Fast, exact, cheap | Catch only what you wrote | Always, first |
+| Classifier | Sees meaning | A line to tune, checks for drift | Apps that the public uses |
+| Judge | Handles fuzzy rules | Slow, costly, sometimes wrong | A sample, or unsure cases |
+| Checks at the same time | Only the slowest one counts | An action may run too early | Independent checks that only read |
+| Check before the model | A bad request costs no tokens | The user waits for the check | Tools with side effects |
+| Fail closed | Nothing unchecked | An outage blocks users | Money and safety |
 
 ## Interview lens
 
 <Callout type="tip">
-Say it as a pipeline: "Four doors: input, retrieved text, output, and an action gate. Rules first, a small classifier next, a judge last and sampled. Independent checks run in parallel, so latency is the slowest check, not the sum. Side-effect tools sit behind a plain-code gate. I pick fail open or fail closed per check, track block rate by release, and I never call a guardrail a security boundary. Permissions are the boundary." That covers cost, latency, and limits.
+Say: "Four places: input, retrieved text, output, and actions. Rules first, a small classifier next, a judge last and only on a sample. Independent checks run together, so I pay for the slowest. A plain-code gate stands before every side effect. I choose what happens when a check is down, and I watch wrong blocks. Permissions are the boundary, not guardrails."
 </Callout>
 
 <Callout type="mistake">
-Do not say "we added a guardrail, so we are safe from prompt injection". It lowers the odds and does not close the hole. Do not add three serial model checks without a latency budget. Do not quote a block-rate number you did not measure. And do not run a parallel input guard next to an agent that can send email.
+Do not say "we added a guardrail, so injection is solved". And do not run an input check beside an agent that can send email.
 </Callout>
 
 ## Check yourself

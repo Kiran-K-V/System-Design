@@ -15,7 +15,7 @@ Update this table after every phase. A new session continues from the first phas
 | Phase | Work | Status |
 |---|---|---|
 | 1 | AI: Prompts and Context, How Agents Work, Running Agents Reliably. Merges 1 to 3 | done 2026-12-23 |
-| 2 | AI: Security and Guardrails, Operating AI in Production. Merges 4 and 5 | open |
+| 2 | AI: Security and Guardrails, Operating AI in Production. Merges 4 and 5 | done 2026-12-23 |
 | 3 | Backend: merges 7 and 8, the three possible backend merges, case study split, trim Building Systems with AI and Shipping Changes Safely | open |
 | 4 | AI: Real Systems, Measuring Quality | open |
 | 5 | AI optional modules: Fine-tuning, Voice/Image/Video, Recommendations/Ads/Fraud, Training Large Models (merge 6), Inside an Inference Server | open |
@@ -148,3 +148,11 @@ print(n, 'links; broken:', {k: v[:2] for k, v in bad.items()})
 - The credential proxy lives in `sandboxes-code-execution`.
 - Quiz questions that tested benchmark scores or API trivia were dropped with the text that taught them.
 - The other lessons in Search and Retrieval are not named in any phase, so they were not changed.
+
+### Phase 2
+
+- **Merge 4 done.** The URL `a9-llmops/versioning` stays. It has more links and other lessons require it. The ten migration steps became nine short ones.
+- **Merge 5 done.** The URL `a10-safety/prompt-injection` stays. The three legs are now the main idea, and the attack is the opening story.
+- `owasp-llm10` is a checklist: one table with a control, a test, and a lesson link for each entry.
+- Homes: entry and exit points in `threat-model`, retries against a filter and the Rule of Two in `prompt-injection`, tool poisoning and pinning in `tool-permissions`, the 2025 server incident in `incident-response`.
+- The widget `Ai10ThreatOwasp` was deleted. It mapped the OWASP list a second time, and `Ai10OwaspMap` on the checklist page already does that.

@@ -15,6 +15,8 @@ export default defineConfig({
     '/learn/ai/a6-agents/long-running-context': '/learn/ai/a4-context/compaction/',
     '/learn/ai/a7-agents-prod/loop-control': '/learn/ai/a6-agents/agent-loop/',
     '/learn/ai/a7-agents-prod/multi-agent-orchestration': '/learn/ai/a6-agents/subagents/',
+    '/learn/ai/a15-craft/model-migration': '/learn/ai/a9-llmops/versioning/',
+    '/learn/ai/a10-safety/lethal-trifecta': '/learn/ai/a10-safety/prompt-injection/',
     '/learn/ai/a4-context/cache-friendly-layout': '/learn/ai/a2-inference-cost/prompt-caching/',
     '/learn/ai/a15-craft/driving-coding-agents': '/learn/backend/13-building-with-ai/driving-coding-agents/',
   },

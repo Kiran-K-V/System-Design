@@ -6,7 +6,7 @@ Date of research: 2026-10-14. Decisions applied: 2026-10-15 and 2026-10-16 (see 
 
 ## Site modules (regrouped 2026-12-23)
 
-The site shows 16 modules: 0 to 10 are the core path (98 lessons), 11 to 15 are optional (43 lessons). `src/lib/ai-syllabus.ts` is the source of truth.
+The site shows 16 modules: 0 to 10 are the core path (96 lessons), 11 to 15 are optional (43 lessons). `src/lib/ai-syllabus.ts` is the source of truth.
 
 The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They are not site numbers. Lesson files keep their old folders, so URLs and saved progress did not change. A moved lesson has a `folder` field in the outline.
 
@@ -20,8 +20,8 @@ The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They
 | 5 | How Agents Work | 11 | A6 |
 | 6 | Running Agents Reliably | 8 | A7 |
 | 7 | Measuring Quality (Evals) | 11 | A8 + two A15 lessons (prompt-optimization, reading-benchmarks) |
-| 8 | Operating AI in Production | 8 | A9 without guardrails-pipeline + two A15 lessons (model-migration, debugging-model-behavior) |
-| 9 | Security and Guardrails | 8 | A10 + guardrails-pipeline from A9 |
+| 8 | Operating AI in Production | 5 | A9 without guardrails-pipeline + one A15 lesson (debugging-model-behavior) |
+| 9 | Security and Guardrails | 7 | A10 + guardrails-pipeline from A9 |
 | 10 | Real Systems: Designs and Teardowns | 14 | A13 without voice-agent + A14 |
 | 11 | Fine-tuning a Model | 6 | A11 |
 | 12 | Voice, Image, and Video | 8 | A12 + the voice-agent case from A13 |
@@ -34,6 +34,7 @@ The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They
 **Merged on 2026-12-23, with redirects:** kv-cache (A2.3) into gpu-memory-math (A2.1), and cache-friendly-layout (A4.5) into prompt-caching (A2.5). All six lessons left in A2 were rewritten shorter, so the A2 specs below are out of date.
 
 **Density pass, phase 1 (2026-12-23), with redirects:** long-running-context (A6.9) into compaction (A4.4), long-documents (A4.6) into graphrag-longctx (A5.7), loop-control (A7.2) into agent-loop (A6.1), and multi-agent-orchestration (A7.6) into subagents (A6.10). All lessons left in A4, A6, and A7 were rewritten shorter, so their specs below are out of date. Decisions: `design/DENSITY_PASS.md`.
+**Density pass, phase 2 (2026-12-23), with redirects:** model-migration (A15) into versioning (A9.4), and lethal-trifecta (A10.3) into prompt-injection (A10.2). owasp-llm10 is now a checklist page. The other A9 and A10 lessons were rewritten shorter, so their specs below are out of date.
 In lesson text, name a lesson by its title and link it. Do not write a lesson number.
 
 ## Summary: lessons per plan module (before the regroup)
