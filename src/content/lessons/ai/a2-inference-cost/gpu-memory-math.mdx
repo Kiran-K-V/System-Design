@@ -1,68 +1,53 @@
 ---
-summary: 'Weights take parameters times bytes per value, and they must fit in GPU memory before any KV cache. Work the budget for a 70B model on H100 and H200 GPUs, and see how many users the leftover memory serves.'
-requires: ['ai/a1-model-function/forward-pass', '01-one-machine/request-journey']
+summary: 'Weights take parameters times bytes per value. Every user then needs a KV cache on top. Work the memory budget for a 70B model, see how many users the leftover memory serves, and see why servers hand that memory out in small blocks.'
+requires: ['ai/a1-model-function/attention-cost', 'ai/a1-model-function/forward-pass', '01-one-machine/request-journey']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Ballpark from '../../../../components/lesson/Ballpark.tsx';
 import Math from '../../../../components/lesson/Math.astro';
+import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai2MemPath from '../../../../components/anim/lessons/Ai2MemPath.tsx';
+import Ai2KvWalk from '../../../../components/anim/lessons/Ai2KvWalk.tsx';
 
 ## The problem
 
-Your product team wants Llama 3 70B behind an endpoint, for 50 people at once. Before you ask how fast it will be, ask whether it will run at all. A model that does not fit in GPU (a chip that does many calculations at once) memory does not run slowly. It does not run.
+Your product team wants Llama 3 70B behind an endpoint, for 50 people at once. Before you ask how fast it will be, ask whether it will run at all. A model runs on a **GPU**, a chip that does many calculations at once. The GPU has its own memory. A model that does not fit in that memory does not run slowly. It does not run.
 
-Two things must fit. The **weights** (the learned numbers) and, for every user in flight, the **KV cache** (the saved Keys and Values from [the Attention and Its Cost lesson](/learn/ai/a1-model-function/attention-cost/)). This lesson builds the budget. The next lessons use the same numbers to explain speed.
+Two things must fit:
 
-## Naive solution: "it has 70B parameters and the GPU has 80 GB"
+- The **weights**, the numbers the model learned in training. There is one copy, and all users share it.
+- The **KV cache** (key-value cache), the saved attention data for the tokens the model has already read. Every user needs their own. [Attention and Its Cost](/learn/ai/a1-model-function/attention-cost/) introduced it.
 
-That sentence compares two different units. A parameter count is a count of numbers. A memory size is bytes. You must multiply by the bytes per number.
+This lesson builds the budget for both.
+
+## Naive solution: "70B parameters, and the GPU has 80 GB"
+
+That sentence compares two different units. A parameter count is a count of numbers. A memory size is bytes. Multiply by the bytes per number first.
 
 <Math block tex="\text{weight bytes} = \text{parameters} \times \text{bytes per value}" />
 
-Models are usually stored in **BF16** (a 16-bit floating-point format, 2 bytes per value). So 70 billion x 2 bytes = 140 GB. That is nearly twice an H100's 80 GB. An H100 is a 2022 NVIDIA data-center GPU. [The Transformer Forward Pass lesson](/learn/ai/a1-model-function/forward-pass/) already warned about this. Now we do it properly.
+Models are usually stored in **BF16**, a way to write a number in 16 bits, which is 2 bytes. So 70 billion x 2 bytes = 140 GB. An H100, a common NVIDIA data-center GPU, has 80 GB. The model needs nearly two of them before it serves one user.
 
-## The mechanism: where the bytes live
+## Where the weights live
 
-A GPU has two kinds of memory. **HBM** (high bandwidth memory) is the large memory on the card. **SRAM** (static RAM) is a small, very fast memory inside the chip. The weights live in HBM. For each step, tiles of them move through SRAM into the **Tensor Cores**, the units that do matrix math.
-
-For a backend engineer: HBM is RAM, and SRAM is the CPU cache. The disk copy at startup is a cold start. The [latency numbers lesson](/learn/backend/01-one-machine/latency-numbers/) has the same hierarchy for CPUs.
+A GPU has two kinds of memory. **HBM** (high bandwidth memory) is the large memory on the card. **SRAM** (static RAM) is a small, very fast memory inside the chip. HBM is like the RAM of a server, and SRAM is like its CPU cache. The weights live in HBM. At each step, pieces of them move through SRAM into the **Tensor Cores**, the units that do the math.
 
 <Ai2MemPath client:visible />
 
-### The two GPUs we use
+Every weight crosses that path each time the model writes a token. So two figures of a GPU matter: how much HBM it has, and how fast HBM delivers bytes. This lesson uses the first. The next lesson uses the second.
 
-An H200 is a newer NVIDIA data-center GPU than the H100. In the table, TFLOPS means trillions of floating-point operations per second, the count of arithmetic steps.
-
-| | H100 SXM | H200 |
+| | H100 | H200, a newer model |
 |---|---|---|
 | HBM size | 80 GB | 141 GB |
-| HBM bandwidth | 3.35 TB/s | 4.8 TB/s |
-| NVLink (GPU to GPU) | 900 GB/s | not used here |
-| BF16 peak, as NVIDIA lists it | 1,979 TFLOPS "with sparsity" | sparse figure only |
-
-Source: NVIDIA product pages for the [H100](https://www.nvidia.com/en-us/data-center/h100/) and [H200](https://www.nvidia.com/en-us/data-center/h200/), read 2026-10-16.
-
-Read the last row with care. NVIDIA's headline compute figure assumes **sparsity**: a trick that skips some zero weights and counts as double the work. Standard dense models do not get it. **Dense compute is half the listed figure**: about 989 TFLOPS for BF16 on the H100. Always say which one you use. We use dense.
-
-### How much precision costs
-
-FP16 is a 16-bit floating-point number format. FP8 is an 8-bit floating-point format. INT8 and INT4 are 8-bit and 4-bit integer formats.
-
-| Precision | Bytes per value | 70B model |
-|---|---|---|
-| BF16 / FP16 | 2 | 140 GB |
-| FP8 / INT8 | 1 | 70 GB |
-| INT4 | 0.5 | 35 GB |
-
-Lower precision shrinks the weights. The quality price is the [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) lesson.
+| HBM speed | 3.35 TB/s | 4.8 TB/s |
 
 ### Splitting a model over GPUs
 
-One H100 cannot hold 140 GB. The fix is **tensor parallelism**: split each weight matrix into n slices. So each of n GPUs holds 1/n of the weights and does 1/n of every matrix multiply. The GPUs swap partial results over NVLink at every layer. That traffic is why it stays inside one machine (elective [Parallelism and MoE for Inference](/learn/ai/e3-inference-deep/parallelism-moe/) covers the details).
+One H100 cannot hold 140 GB. The fix is **tensor parallelism**: cut each weight matrix into slices and give each GPU one slice. Each GPU does its share of every multiply, and the GPUs swap partial results at every layer. That traffic is heavy, so the split stays inside one machine. The optional [Parallelism and MoE for Inference](/learn/ai/e3-inference-deep/parallelism-moe/) lesson covers the details.
 
-Now the budget for Llama 3 70B in BF16. The weights are 140 GB.
+Here is the budget for the 70B model in BF16.
 
 | Hardware | Total HBM | Left after weights | Left with a 10% reserve |
 |---|---|---|---|
@@ -72,69 +57,89 @@ Now the budget for Llama 3 70B in BF16. The weights are 140 GB.
 | 4 x H100 | 320 GB | 180 GB | 148 GB |
 | 2 x H200 | 282 GB | 142 GB | 114 GB |
 
-The reserve is our assumption: 10% of total memory. It covers **activations** (the temporary values between layers), the GPU runtime, and wasted space. Real servers set it by configuration. Treat 10% as a planning number, not a measurement.
+The reserve covers temporary values between layers, the GPU runtime, and wasted space. Treat 10% as a planning number. Real servers set it by configuration.
 
-Look at the H200 row. A single H200 holds the weights and almost nothing else. It cannot run a useful number of users.
+There are two ways to make the weights smaller: fewer bytes per value, or fewer parameters. [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) covers both and their quality price. INT8, for example, stores each weight as a whole number in 1 byte, so it halves the memory.
 
-### From room to users
+### Memory follows the total size
 
-The leftover memory is the KV cache pool. [The Attention and Its Cost lesson](/learn/ai/a1-model-function/attention-cost/) gave the size: 320 KiB per token for Llama 3 70B in BF16. So an 8,192-token sequence takes 2.5 GiB. A GiB is 2^30 bytes, a bit more than a GB.
+A **mixture of experts** (MoE) model has many parallel blocks, called experts. A router sends each token to a few of them. Think of a clinic with eight doctors where each patient sees two. You still need rooms for all eight.
 
-- **2 x H100 with 10% reserve:** 4 GB of room holds **1** sequence of 8K tokens. The weights fit. The service does not scale.
-- **4 x H100 with 10% reserve:** 148 GB divided by 2.5 GiB (2.68 GB) gives **55** sequences of 8K.
-- **32 sequences of 8K tokens** need 32 x 2.5 = 80 GiB of KV cache. That fits on 4 x H100 (137.8 GiB of room) or 2 x H200 (106 GiB with the reserve). It does not fit on 2 x H100.
+Mixtral 8x7B holds 47B parameters and uses 13B for each token. Its memory follows the total: 47B x 2 bytes = 94 GB. Its compute follows the active part, like a 13B model.
 
-## Memory follows total size, compute follows active size
+## What each user adds: the KV cache
 
-A **mixture of experts** (MoE) model has many parallel feed-forward blocks (experts). A router sends each token to a few of them. Mixtral 8x7B has 8 experts and uses 2 per token per layer. It holds 47B parameters in total. It uses 13B per token.
+The model writes one token at a time. For each new token it needs the Keys and Values of all earlier tokens. Without a cache it would compute them again at every step, and the work would grow with the square of the length. With a cache it computes each one once and keeps it. The price is memory.
 
-- Memory: you must hold all experts, because any token may need any of them. That is 47B x 2 bytes = **94 GB** in BF16. That is two 80 GB cards.
-- Compute: about 2 x 13B = 26 GFLOPs per token, like a 13B dense model (rule from the [Transformer Forward Pass](/learn/ai/a1-model-function/forward-pass/) lesson).
+For a backend engineer, this is a session store. It is keyed by session, it holds finished work, and it grows until the session ends.
 
-So an MoE model serves tokens at small-model compute cost but takes large-model memory.
+The size per token depends only on the model:
 
-## Numbers
+<Math block tex="\text{KV bytes per token} = 2 \times \text{layers} \times \text{KV heads} \times \text{head width} \times \text{bytes per value}" />
 
-| Fact | Value | Source |
-|---|---|---|
-| H100 SXM memory, bandwidth | 80 GB, 3.35 TB/s | NVIDIA H100 page |
-| H200 memory, bandwidth | 141 GB, 4.8 TB/s | NVIDIA H200 page |
-| H100 BF16 dense | about 989 TFLOPS | Derived: 1,979 sparse / 2 |
-| Llama 3 70B weights, BF16 | 140 GB | Derived: 70e9 x 2 |
-| Mixtral 8x7B weights, BF16 | 94 GB | Derived: 47e9 x 2 |
-| Time to read 80 GB once from H100 HBM | 23.9 ms | Derived: 80 / 3,350 |
-| KV per token, Llama 3 70B | 320 KiB | Derived from the config (the [Attention and Its Cost](/learn/ai/a1-model-function/attention-cost/) lesson) |
+The 2 is for one Key and one Value. A **head** is one of several attention units that run side by side in a layer. Llama 3 70B has 80 layers, 8 KV heads, and a head width of 128. So 2 x 80 x 8 x 128 x 2 = 327,680 bytes, or **320 KiB per token**.
+
+| Model | KV per token (BF16) | One 8K-token sequence | One 128K-token sequence |
+|---|---|---|---|
+| Llama 3 8B | 128 KiB | 1.0 GiB | 16 GiB |
+| Llama 3 70B | 320 KiB | 2.5 GiB | 40 GiB |
+
+A **sequence** is one user's running text: the prompt plus the answer so far. A GiB is 2^30 bytes, a bit more than a GB.
+
+Step through the saving first, then the bill.
+
+<Ai2KvWalk client:visible />
+
+### From leftover memory to users
+
+The leftover memory is the KV cache pool. Divide it by the size of one sequence.
+
+- **2 x H100:** 4 GB of room holds **1** sequence of 8K tokens. The weights fit, but the service does not scale.
+- **4 x H100:** 148 GB of room holds **55** sequences of 8K tokens. The 50 users fit.
+- **4 x H100 with 128K-token sequences:** the same room holds **3**.
+
+So context length and user count spend the same budget. A longer maximum context means fewer users.
+
+Model designers fight this cost too. The 70B model has 64 query heads but only 8 KV heads, because several query heads share one KV head. This is **grouped-query attention** (GQA). Without it, the cache would be 8 times bigger.
+
+## Handing out the pool without waste
+
+A server does not know how long an answer will be. The simple choice is to reserve one unbroken slab per request, sized for the longest possible answer. It is like booking a whole hotel floor for each guest because some guests bring friends. Most answers stop early, so most of the slab is never used. When requests end, they leave holes that are too small for the next slab. Older servers lost well over half of their KV memory this way.
+
+**PagedAttention** fixes this with an idea from operating systems. It cuts the pool into small blocks of equal size. A sequence takes one block at a time, as it grows, and a table records where its blocks are. The blocks do not need to touch. Any free block fits any request, so only the last block of each sequence has empty space. Two requests with the same opening text can also point to the same blocks. [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) builds on that.
+
+When the pool is full, the server makes new requests wait, or it drops one sequence's whole cache and rebuilds it later. The optional [PagedAttention](/learn/ai/e3-inference-deep/paged-attention/) lesson shows the mechanics.
+
+<CrossTrackLink id="05-caching/eviction">
+A cache has limited space, so it needs a rule for what to drop. For the KV cache the rule is harsh. A running sequence needs all of its blocks at every step, so a server drops all of them or none.
+</CrossTrackLink>
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose when |
 |---|---|---|---|
-| More GPUs (tensor parallel) | Room for weights and KV | GPU cost, link traffic, one more failure domain | The model does not fit |
-| A bigger-memory GPU (H200) | Fewer GPUs per replica, faster reads | Higher price per card | Memory is the limit, not compute |
-| Lower precision | Smaller weights, more KV room | Quality risk that evals must check | Memory or cost is tight (the [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) lesson) |
-| Shorter max context | More concurrent sequences | Less input per request | Most requests are short |
-| An MoE model | Quality of a big model at small compute | Memory of all experts | You have memory but not compute |
+| More GPUs | Room for weights and KV | GPU cost, link traffic, one more thing that can fail | The model does not fit |
+| A GPU with more memory | Fewer GPUs, faster reads | Higher price per card | Memory is the limit, not math |
+| Lower precision | Smaller weights, more KV room | Quality risk that a test must check | Memory or cost is tight |
+| Shorter maximum context | More users at once | Less input per request | Most requests are short |
+| An MoE model | Big-model quality at small compute | Memory for all experts | You have memory but not compute |
 
 ## Interview lens
 
 <Callout type="tip">
-Start every sizing answer with the fit check: "70B in BF16 is 140 GB. It does not fit on one 80 GB H100. Two H100s hold the weights and leave 20 GB for the KV cache, which is one or two long sequences. Four give real room." Then name the next limit, which is speed (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson). TTFT is the time to first token. TPOT is the time per output token.
+Start every sizing answer with the fit check: "70B in BF16 is 140 GB, so it does not fit on one 80 GB H100. Two hold the weights but leave room for one or two long sequences. Four leave 148 GB. At 320 KiB per token, that is about 55 users with 8K tokens each." Then name the next limit, which is speed.
 </Callout>
 
 <Callout type="mistake">
-Do not say a 70B model "fits on one H100". Do not forget the KV cache and the runtime reserve. Do not quote the 1,979 TFLOPS figure as H100 compute without the word "sparse". And do not size an MoE model by its active parameters: memory follows the total.
-</Callout>
-
-<Callout type="deep" title="Why the weights are read on every step">
-Nothing in a decode step can skip a layer. Every step multiplies the new token's vector by every weight matrix. So every weight byte crosses the HBM link once per step. That is why bandwidth, not just size, matters, and why the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson treats 140 GB over 3.35 TB/s as a hard floor on step time.
+Do not stop at "the weights fit". The KV cache and the reserve come next. Do not size by prompt length only, because the cache also grows with the answer. And do not size an MoE model by its active parameters: memory follows the total.
 </Callout>
 
 ## Check yourself
 
 <Ballpark
   client:visible
-  title="Memory math"
-  scenario="Use H100 SXM: 80 GB of HBM and 3.35 TB/s. Mixtral 8x7B has 47B parameters in total. A Llama 3 70B sequence costs 320 KiB of KV cache per token."
+  title="Will it fit?"
+  scenario="An H100 has 80 GB of memory. Mixtral 8x7B has 47B parameters in total. Llama 3 70B needs 320 KiB (327,680 bytes) of KV cache per token."
   steps={[
     {
       prompt: 'Weight memory for Mixtral 8x7B in BF16?',
@@ -144,11 +149,11 @@ Nothing in a decode step can skip a layer. Every step multiplies the new token's
       explain: '47e9 parameters x 2 bytes = 94e9 bytes = 94 GB. Total parameters set memory, even though only 13B are active per token.',
     },
     {
-      prompt: 'Time to read 80 GB once from H100 HBM, in milliseconds?',
-      unit: 'ms',
-      answer: 24,
+      prompt: 'KV cache for one 128K-token (131,072) sequence of Llama 3 70B, in GiB?',
+      unit: 'GiB',
+      answer: 40,
       within: 1.1,
-      explain: '80 GB / 3,350 GB/s = 0.0239 s = 23.9 ms.',
+      explain: '131,072 x 327,680 bytes = 42.9e9 bytes. Divide by 2^30 (1.07e9): 40 GiB. That is half of an 80 GB card, before weights.',
     },
     {
       prompt: 'Llama 3 70B in BF16 on 2 x H100 with no reserve. How many 8,192-token sequences fit in the KV room?',
@@ -175,17 +180,6 @@ Nothing in a decode step can skip a layer. Every step multiplies the new token's
       explain: 'The weights are 140 GB, so they just fit, but 141 - 140 = 1 GB remains. One 8,192-token sequence needs 2.5 GiB of KV cache. The H200 is faster (4.8 TB/s) and runs BF16 fine. With a typical reserve even the weights would not fit.',
     },
     {
-      q: 'NVIDIA lists 1,979 TFLOPS of BF16 for the H100 SXM, "with sparsity". What do you use for a normal dense model?',
-      options: [
-        'About 989 TFLOPS, half the listed figure',
-        'The listed 1,979 TFLOPS, unchanged',
-        'About 3,958 TFLOPS, twice the listed figure',
-        'About 400 TFLOPS, a fifth of the listed figure',
-      ],
-      answer: 0,
-      explain: 'The sparse figure counts skipped zero weights as double work. Dense math is half: 1,979 / 2 = 989. The 3,958 figure is the FP8 sparse number, which is a different precision.',
-    },
-    {
       q: 'Mixtral 8x7B has 47B total parameters and 13B active per token. Which statement is right in BF16?',
       options: [
         'It needs 26 GB of weights, like a 13B model, since only 13B are used',
@@ -207,12 +201,36 @@ Nothing in a decode step can skip a layer. Every step multiplies the new token's
       answer: 1,
       explain: 'Total 160 GB, reserve 16 GB. BF16 weights take 140 GB, leaving 4 GB. INT8 weights take 70 GB, leaving 160 - 16 - 70 = 74 GB. Memory, not just compute, changes with precision.',
     },
+    {
+      q: 'Llama 3 70B has 64 query heads and 8 KV heads. Without GQA (64 KV heads), how big would the cache per token be?',
+      options: [
+        '320 KiB, since GQA does not change it',
+        '640 KiB, double',
+        '2.5 MiB, eight times larger',
+        '40 KiB, eight times smaller',
+      ],
+      answer: 2,
+      explain: 'The cache is proportional to the KV head count. 64 / 8 = 8, so 320 KiB x 8 = 2,560 KiB = 2.5 MiB. GQA shrinks the cache, it does not grow it.',
+    },
+    {
+      q: 'A server reserves the maximum length of each request in one contiguous block. Real requests use a fraction of it. What is the main waste?',
+      options: [
+        'Reserved space never used, plus holes',
+        'Time spent copying the cache between GPUs at each step',
+        'Extra copies of the weights stored for each request',
+        'Wasted FLOPs in the attention math for padded tokens',
+      ],
+      answer: 0,
+      explain: 'Internal fragmentation (booked but unused) and external fragmentation (holes between slabs) waste memory. The vLLM paper found only 20.4% to 38.2% held real tokens. The cache does not duplicate weights, and the loss is memory, not FLOPs.',
+    },
   ]}
 />
 
 ## Further reading
 
-- [NVIDIA H100 Tensor Core GPU](https://www.nvidia.com/en-us/data-center/h100/): memory, bandwidth, NVLink, and the "with sparsity" labels.
-- [NVIDIA H200 Tensor Core GPU](https://www.nvidia.com/en-us/data-center/h200/): 141 GB and 4.8 TB/s.
+- [NVIDIA H100](https://www.nvidia.com/en-us/data-center/h100/) and [NVIDIA H200](https://www.nvidia.com/en-us/data-center/h200/): memory size and speed.
 - [Mixtral of Experts](https://arxiv.org/abs/2401.04088): the 47B total and 13B active figures, Table 1.
 - [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783): model configs in Table 3.
+- [Efficient Memory Management for LLM Serving with PagedAttention](https://arxiv.org/abs/2309.06180): the 20.4% to 38.2% profile and the block-table design.
+- [vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention](https://vllm.ai/blog/2023-06-20-vllm): the 60% to 80% waste and under-4% claims.
+- [GQA: Training Generalized Multi-Query Transformer Models](https://arxiv.org/abs/2305.13245): why 8 KV heads.

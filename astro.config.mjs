@@ -6,6 +6,14 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   site: 'https://kiran-system-design.vercel.app',
+  // Merged lessons. Keep old URLs working.
+  redirects: {
+    '/learn/ai/a0-orientation/how-ai-interviews-differ': '/learn/ai/a0-orientation/ai-design-method/',
+    '/learn/ai/a1-model-function/scaling-laws': '/learn/ai/e2-training/scaling-laws/',
+    '/learn/ai/a2-inference-cost/kv-cache': '/learn/ai/a2-inference-cost/gpu-memory-math/',
+    '/learn/ai/a4-context/cache-friendly-layout': '/learn/ai/a2-inference-cost/prompt-caching/',
+    '/learn/ai/a15-craft/driving-coding-agents': '/learn/backend/13-building-with-ai/driving-coding-agents/',
+  },
   integrations: [react(), expressiveCode(), mdx()],
   vite: { plugins: [tailwindcss()] },
 });

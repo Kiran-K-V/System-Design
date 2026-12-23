@@ -13,24 +13,15 @@ A backend function has one contract: same input, same output. Your tests rely on
 
 A model call breaks that contract. Send one prompt twice and you may get two different answers. Set the temperature to 0, and you may still get two.
 
-This is not a bug you can fix once. It is a property of the component. You must design around it, the way you design around a network that drops packets. This lesson gives the four consequences, the idea that shows how fast they add up, and the design rules that follow.
+This is not a bug you can fix once. It is a property of the component. You must design around it, the way you design around a network that drops packets. This lesson gives four consequences and three design rules.
 
 ## Naive solution: set temperature to 0
 
 The common fix is "set the temperature to 0 and it will be deterministic". Temperature controls how random the choice of the next token is. At 0 the model picks the most likely token every time.
 
-It does not work, and there is a measurement. Thinking Machines sampled 1,000 completions of the prompt "Tell me about Richard Feynman". The samples came from Qwen3-235B-A22B-Instruct-2507 at temperature 0, with 1,000 tokens each.
+It does not work. Thinking Machines sent one prompt 1,000 times at temperature 0 and got 80 different answers. A server handles many requests together in a batch. The size of the batch slightly changes the arithmetic, and a tiny change can tip a close choice between two tokens. So your output depends on how busy the server is. The [Sampling and Decoding](/learn/ai/a1-model-function/sampling-decoding/) lesson explains the mechanism.
 
-| Result | Value |
-|---|---|
-| Unique completions | 80 |
-| Most common completion | appeared 78 times |
-| First tokens that were identical | 102 |
-| Split at token 103 | "Queens, New York" in 992 runs, "New York City" in 8 |
-
-The cause they found is that GPU (a chip that does many calculations at once) kernels are not batch invariant. A kernel is the low-level routine that does the math. Batch invariant means it returns the same numbers whatever the batch size. Batch size changes with server load, so your output depends on how many other users are on the machine. With batch-invariant kernels all 1,000 completions matched. The cost is shown as run time. For Qwen3-8B on one GPU, the deterministic setups were slower than the default vLLM setup. An unoptimized one took about twice as long. An improved kernel cut that, but it stayed slower.
-
-So even "deterministic" settings give you a distribution unless the serving stack is built for it. Treat every output as a draw from a distribution.
+Treat every output as a draw from a range of possible outputs.
 
 ## Four consequences
 
@@ -44,32 +35,32 @@ The backend track covers timeouts, retries, and backoff for calls that fail from
 
 **3. Errors compound across steps.** An agent or pipeline calls a model several times. If each step must be right, the chances multiply.
 
-**4. Tests become statistics.** A test passes or fails once. An eval runs many trials and reports a rate with a margin of error. Anthropic's guide on agent evals gives two ways to summarize several tries. **pass@k** is the chance at least one of k tries succeeds. **pass^k** is the chance that all k tries succeed. For the same agent, pass^k falls as k grows, and pass@k rises. The first matters when the user sees each try. The second matters when you can pick a good one.
+**4. Tests become statistics.** A normal test passes or fails once. An eval runs many trials and reports a rate. There are two ways to sum up several tries:
+
+- **pass@k** is the chance that at least one of k tries succeeds. It rises as k grows. Use it when you can try several times and keep a good answer.
+- **pass^k** is the chance that all k tries succeed. It falls as k grows. Use it when every try reaches a user.
 
 ## How errors compound
 
-If every step must succeed, the chance of a clean run is the per-step rate multiplied by itself once for each step. The steps are assumed independent. The result falls fast. A component that is "95% good" per step gives a ten-step pipeline that fails about four runs in ten. Stretch it to twenty steps and most runs fail. Raising each step a few points helps far more than it looks. Anthropic's guide on building agents says agents "cost more and risk compounding errors". Long chains are where that cost shows up.
-
-Here is the same math at a few lengths:
+If every step must succeed, the chance of a clean run is the per-step rate multiplied by itself once for each step. Engineers write it as p to the power n. It falls fast:
 
 | Chain | Chance of a clean run |
 |---|---|
 | 1 step at 95% | 95% |
-| 3 steps at 95% | about 86% |
 | 5 steps at 95% | about 77% |
 | 10 steps at 95% | about 60% |
-| 10 steps at 90% | about 35% |
+| 20 steps at 95% | about 36% |
 
-Most chains that fail do so at a random step. As a result, the failures spread across the steps before the last one.
+Now add a check after each step, with one retry when the check finds a bad answer. If the check catches 90% of bad answers, the ten-step chain goes from about 60% clean runs to about 93%.
 
-Now add a check to each step. A verifier checks each step output. It catches a bad one with some probability. On a catch, the step retries, up to the retry limit. A bad answer that the verifier misses passes on and counts as a failure. Say the verifier catches 90% of bad answers and the step retries once. Then ten steps at 95% go from about 60% clean runs to about 93%. The model ignores the cost of the extra calls, and it assumes attempts are independent. Real failures are often correlated: a prompt that confuses the model once will confuse it again. So treat the 93% as an upper bound.
+Treat both figures as rough guides, because they assume that each step fails independently. Real failures are often linked: a prompt that confuses the model once will confuse it again on the retry.
 
 ## Design rules
 
 Three rules follow from the math.
 
 1. **Shorten the chain.** Every step you remove removes one chance to fail. Merge two steps into one call when the model can do both.
-2. **Add checks where errors are cheap to catch.** A schema check on JSON output costs almost nothing and catches many failures. A model as judge costs a model call. A retest against a small set of rules costs milliseconds.
+2. **Add checks where errors are cheap to catch.** A check that the output has the right fields costs almost nothing. A second model as judge costs a model call.
 3. **Keep a human path.** When the check fails twice, hand off. Say what share of requests reach the human, because that share is a staffing cost.
 
 Real failures show the human path is not optional. In 2024 an Air Canada chatbot gave a passenger wrong bereavement-fare advice. The tribunal held that the airline "did not take reasonable care to ensure its chatbot was accurate". In 2023 a New York court fined two lawyers $5,000 for a brief with cases ChatGPT had invented. In both, an automated step had no check and no human gate.
@@ -80,7 +71,6 @@ Real failures show the human path is not optional. In 2024 an Air Canada chatbot
 |---|---|---|---|
 | Fewer, larger steps | Higher end-to-end rate | Harder prompts. Harder to debug which part failed. | When one call can do both parts |
 | Verifier plus retry | Large gain in rate | More latency and cost per step | When a bad answer is costly |
-| Deterministic serving | Repeatable outputs for debugging | Slower serving in the Thinking Machines test | When you must reproduce a result |
 | Human review | Highest trust | Staff cost, slow | High-risk actions |
 
 ## Interview lens
@@ -90,7 +80,7 @@ When someone proposes a ten-step agent, say this. "If each step is 95% reliable,
 </Callout>
 
 <Callout type="mistake">
-Do not say "temperature 0 makes it deterministic". The Thinking Machines test found 80 different outputs in 1,000 runs at temperature 0. Do not say "pass rate is 95%, so the agent is 95% reliable". That is the per-step rate. Do not add a model-as-judge check and call the step perfect: the judge has its own error rate.
+Do not say "temperature 0 makes it deterministic". Do not say "pass rate is 95%, so the agent is 95% reliable". That is the per-step rate. Do not add a model-as-judge check and call the step perfect: the judge has its own error rate.
 </Callout>
 
 ## Check yourself
@@ -103,12 +93,12 @@ Do not say "temperature 0 makes it deterministic". The Thinking Machines test fo
       q: 'A team sets temperature to 0 and expects identical outputs on every call. What does the Thinking Machines test show?',
       options: [
         'Identical outputs always, because the most likely token is always chosen by the model',
-        'Outputs can differ, since batch size changes the numbers kernels return',
+        'Outputs can differ, since server load slightly changes the arithmetic',
         'Identical outputs, but only when the same user sends every single request',
-        'Different outputs only when the prompt is longer than 102 tokens',
+        'Different outputs, but only when the prompt is longer than one page',
       ],
       answer: 1,
-      explain: 'Their 1,000 runs at temperature 0 gave 80 unique outputs. The kernels are not batch invariant, and load changes the batch. The same prompt can therefore tip a close token choice either way. The 102 is where this one run first split, not a rule.',
+      explain: 'Their 1,000 runs at temperature 0 gave 80 unique outputs. Load changes the batch size, the batch size changes the arithmetic, and a close token choice can tip either way.',
     },
     {
       id: 'a0-3-q-compound',

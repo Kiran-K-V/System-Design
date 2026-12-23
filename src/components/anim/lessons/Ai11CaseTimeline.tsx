@@ -20,7 +20,7 @@ const STAGES: Stage[] = [
   {
     short: 'Baseline',
     title: 'Baseline: hosted model, long prompt',
-    tag: 'A11.1 When to Fine-tune',
+    tag: 'When to Fine-tune',
     lines: ['Run the hosted model. Fix the prompt, try retrieval, price caching.', 'Name what remains: style drift, prompt cost, wait time.'],
     handoff: 'Hands off: traces, with a release id on each',
     uses: [],
@@ -29,7 +29,7 @@ const STAGES: Stage[] = [
   {
     short: 'Bar',
     title: 'Bar: freeze the test first',
-    tag: 'A11.5 Distillation and Data',
+    tag: 'Distillation and Data',
     lines: ['Cut golden and guard sets from the newest traces, by cluster.', 'Run the hosted model on them. That run is the baseline report.'],
     handoff: 'Hands off: golden sets and a baseline report',
     uses: [0],
@@ -38,7 +38,7 @@ const STAGES: Stage[] = [
   {
     short: 'SFT',
     title: 'SFT: one adapter per task',
-    tag: 'A11.2 SFT and LoRA',
+    tag: 'SFT and LoRA',
     lines: ['Rows: sent without edit, scrubbed, policy-filtered, split by cluster.', 'Train a LoRA adapter for routing and one for drafts. Run the gate.'],
     handoff: 'Hands off: dataset v1 and adapter v1',
     uses: [0, 1],
@@ -47,7 +47,7 @@ const STAGES: Stage[] = [
   {
     short: 'Per signal',
     title: 'Per signal: routing and drafts split',
-    tag: 'A11.4 RFT and A11.3 DPO',
+    tag: 'RFT and DPO',
     lines: ['Routing: reinforcement fine-tuning with a code grader, where SFT falls short.', 'Drafts: DPO on (draft, edit) pairs, with fact edits removed.'],
     handoff: 'Hands off: adapter v2 for each task',
     uses: [1, 2],
@@ -56,7 +56,7 @@ const STAGES: Stage[] = [
   {
     short: 'Distill',
     title: 'Distill: fill the rare slices',
-    tag: 'A11.5 Distillation and Data',
+    tag: 'Distillation and Data',
     lines: ['The hosted model is the teacher for rare intents. Checks keep good rows.', 'Teacher terms checked first. Each rare slice gets its own test.'],
     handoff: 'Hands off: adapter v3, with rare intents covered',
     uses: [0, 1, 3],
@@ -65,7 +65,7 @@ const STAGES: Stage[] = [
   {
     short: 'Launch',
     title: 'Launch: gate, shadow, canary',
-    tag: 'A11.2 and A9.3 Versioning',
+    tag: 'LoRA and Versioning',
     lines: ['Manifest: adapters, base checkpoint hash, index and policy version.', 'Shadow, then a small share. Rollback goes to the hosted path.'],
     handoff: 'Hands off: release r1, with its id on every trace',
     uses: [1, 4],
@@ -74,7 +74,7 @@ const STAGES: Stage[] = [
   {
     short: 'Retrain',
     title: 'Retrain: a trigger, not a calendar',
-    tag: 'A11.5 and A8.9 Flywheel',
+    tag: 'Distillation and Flywheel',
     lines: ['Triggers: policy change, accept-rate drop, new rare intent, new base.', 'New traces make dataset v2. The new adapter meets the same gate.'],
     handoff: 'Hands off: adapter v4, same gate, same rollback',
     uses: [0, 1, 5],

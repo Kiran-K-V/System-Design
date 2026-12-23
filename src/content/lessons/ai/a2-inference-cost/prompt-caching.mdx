@@ -1,145 +1,158 @@
 ---
-summary: 'Many requests share a long prefix. Providers store its KV entries and charge a small read price on a hit and a write premium on a miss. The short-lived write repays after one reuse. The long-lived write needs two.'
-requires: ['ai/a2-inference-cost/kv-cache', '05-caching/cache-strategies']
+summary: 'Many requests start with the same long text. A provider can keep its work on that text and charge a small read price next time. The match stops at the first token that changes, so the order of the prompt decides whether you save anything.'
+requires: ['ai/a2-inference-cost/gpu-memory-math', 'ai/a2-inference-cost/prefill-decode', '05-caching/cache-strategies']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
-import Ai2CacheWalk from '../../../../components/anim/lessons/Ai2CacheWalk.tsx';
+import Ai4CacheWalk from '../../../../components/anim/lessons/Ai4CacheWalk.tsx';
+import Ai4CacheLinter from '../../../../components/anim/lessons/Ai4CacheLinter.tsx';
 
 ## The problem
 
-An assistant sends the same 20,000 tokens at the start of every call. Those tokens are a system prompt, a tool list, and a few examples. The user's actual question is 300 tokens. You pay for the 20,000 on every call, and the model re-reads them on every call.
+A contract assistant sends about 150,000 tokens at the start of every call: tool definitions, system rules, and one long contract. Then comes a question of a few hundred tokens. Every call pays for the contract again. Every call also makes the user wait while the model reads the contract again.
 
-The money first. Input tokens are billed per token, so a 20,000-token prefix is most of the bill on every call, for text that never changes. The time next: the provider must run the prefill pass over all 20,000 tokens. This happens before the first output token (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson). That is the wait you feel as time to first token (TTFT). TPOT is the time per output token, how long each later token takes.
+The team turns on prompt caching, which should fix both. The bill goes up. Nothing is broken, and the cache is on. But someone put the current time on the first line of the system rules, so no request ever matches.
+
+This lesson covers both halves: how a prompt cache works, and how to order a prompt so that the cache hits.
 
 ## Naive solution: send it and pay again
 
-Nothing is wrong with the naive call. It is simple, and it works. It wastes work, because the first 20,000 tokens produce the same Keys and Values every time. The [KV Cache](/learn/ai/a2-inference-cost/kv-cache/) lesson showed that the KV cache stores those per-token results so the model need not recompute them. Inside one request the server already reuses them. Between requests it throws them away. Prompt caching keeps them.
+Reading a prompt is called **prefill**, and it produces the **KV cache**, the saved attention data for each token ([GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/)). The same 150,000 tokens produce the same data every time. The server uses that data inside one request, then throws it away. The next request repeats the work.
 
-## The mechanism: store the prefix, match by prefix
+## The mechanism: keep the work on the prefix
 
-The idea is one you know from the backend track.
+A **prefix** is the start of a prompt, from the first token up to some point. **Prompt caching** stores the KV cache of a prefix between requests.
+
+1. A request arrives. The provider compares its start with the stored prefixes.
+2. If one matches token for token, that is a **hit**. The provider loads the stored data and runs prefill only on the rest.
+3. If none matches, that is a **miss**. The provider runs the full prefill and can store the prefix for next time.
+
+It is like a bookmark in a book that you and a friend both read. The bookmark helps only if every page before it is the same.
+
+The stored data for a token depends on every token before it. So if one early token changes, all the stored data after it is useless. A cache cannot reuse a block from the middle of a prompt.
 
 <CrossTrackLink id="05-caching/cache-strategies">
-A cache stores the result of expensive work under a key and serves repeats from memory. You choose a strategy for reads and writes and accept a risk of stale data. Prompt caching is the same pattern. The key is the exact prefix of the prompt, and the value is the model's KV entries for it.
+A cache stores the result of expensive work under a key and serves repeats from memory. Prompt caching is the same pattern. The key is the exact start of the prompt, so a small change to that text is a different key.
 </CrossTrackLink>
 
-How a hit works:
+A hit never changes the answer, because the model still runs. A **semantic cache** is a different tool. It stores whole answers and returns one when a new question looks similar. It saves the full call, but it can return an answer meant for another question or another user. Measure its wrong answers before you trust it.
 
-1. A request arrives. The provider compares the start of the prompt with stored prefixes.
-2. If a stored prefix matches token for token, the provider loads its KV entries. It then runs prefill only on the rest.
-3. If nothing matches, it runs the full prefill and may store the prefix for next time.
+## Order the prompt from stable to volatile
 
-The match is by **prefix**. One changed token in the middle ends the match at that point, and everything after it is a miss. Order matters: put what stays the same first, what changes last. The [Cache-friendly Prompt Layout](/learn/ai/a4-context/cache-friendly-layout/) lesson teaches how to lay out a prompt for hits. Here we only need the rule.
+The rule follows from the prefix match. Put what never changes first. Put what changes on every request last.
 
-Self-hosted servers do this too. SGLang's paper names the technique RadixAttention: it keeps the KV entries of prompts and answers in a tree, so shared prefixes are stored once. You can [watch that tree grow and reuse prefixes](/learn/ai/e3-inference-deep/serving-engines/#sglang) in the Serving Engines lesson.
+1. Tool definitions.
+2. System rules.
+3. Examples and reference documents.
+4. Conversation history, which grows only at the end.
+5. User data, the current time, and the new question.
 
-### What each provider does
+On Anthropic's API, a **breakpoint** marks the end of the part to store. Watch one prefix through seven requests. The cost jumps at request 3, and the document did not change.
 
-All numbers are USD per 1M input tokens, as of 2026-10-16, from each provider's page.
+<Ai4CacheWalk client:visible />
 
-**Anthropic** ([prompt caching docs](https://platform.claude.com/docs/en/docs/build-with-claude/prompt-caching)):
+The prompt below starts in a bad order. Drag the blocks, or use the arrows, and watch the cached prefix. It stops at the first block that changes between requests.
 
-- Prefix order is tools, then system, then messages. A change at one level invalidates that level and every level after it. Editing a tool invalidates all three.
-- A write costs 1.25x the base price for the default 5-minute lifetime, or 2x for the 1-hour lifetime. A read costs 0.1x on most models. It costs 0.05x on Sonnet 5.5 and Opus 5.5, and 0.025x on Fable 5.1 and Mythos 5.1.
-- Each use refreshes the timer at no cost. The lifetime counts from the start of the request, so a long streamed answer eats into it.
-- Minimum cacheable prompt: 512 tokens on Sonnet 5.5, Opus 5.5, and Haiku 5.5. It is 1,024 to 4,096 on other models. A shorter prompt runs uncached and raises no error. Check `cache_creation_input_tokens` and `cache_read_input_tokens` in the response; both 0 means no caching happened.
-- Cache hits are not deducted from your rate limit.
+<Ai4CacheLinter client:visible />
 
-**OpenAI** ([prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching)):
+At the start, the prefix covers only the tools and the system rules, because the time sits third. The big document comes after it and pays full price. Sort the blocks, and the prefix covers the document too. The order inside the stable group does not matter to the match. Only the position of the first changing block does.
 
-- Caching is automatic. On GPT-5.6 and later, the minimum is 1,024 tokens. A read costs 0.1x (0.05x for GPT-6.1 Sol). A write costs 1.25x. The default lifetime is 30 minutes and each reuse extends it.
-- Earlier models have a model-dependent read price and no write fee. Retention is `in_memory` (about 5 to 10 minutes idle, up to 1 hour) or `24h`. Organizations without Zero Data Retention default to `24h`.
-- Cached tokens still count toward the tokens-per-minute limit. This differs from Anthropic.
-- Changing the model, the tools, `text.format`, or `reasoning.effort` breaks the match.
+### What breaks a match
 
-**Google Gemini** ([caching guide](https://ai.google.dev/gemini-api/docs/caching), [pricing](https://ai.google.dev/gemini-api/docs/pricing), last updated 2026-10-15):
+Anthropic builds every prompt in a fixed order: tools, then system, then messages. A change at one level breaks that level and every level after it.
 
-- Implicit caching is on by default for Gemini 2.5 and newer. The minimum is 2,048 tokens on 2.5 Flash and 2.5 Pro, and 4,096 on newer models. Savings pass on automatically; the guide gives no percentage.
-- Explicit caches take a lifetime as a duration string such as `"300s"`. The guide does not state a default. They also carry a storage fee: $1.00 per 1M tokens per hour on 2.5 Flash, $4.50 on 2.5 Pro. So you pay a small hourly fee just to keep the cache, even when nobody reads it.
-- Cached input is $0.03 on 2.5 Flash (base $0.30). On 2.5 Pro it is $0.125 (base $1.25, prompts up to 200K).
+| Edit | What it breaks |
+|---|---|
+| Change a tool name, description, or parameter | Everything, because tools come first |
+| Put a timestamp or user name in the system rules | System and messages |
+| Change the thinking or effort setting | Messages |
+| Rewrite or shorten an earlier turn | Every message after that turn |
 
-## Numbers: the break-even
+So a tool edit is a deploy with a cost. Release prompt and tool changes like code, and expect one round of misses after each release.
 
-A write costs a premium over the base price. A read costs a small fraction of it. So caching pays an extra amount at the write, and each read then saves most of the base price. The number of reads needed to recover the premium is the premium divided by the saving per read.
+## What you pay
 
-- **5-minute write (1.25x), read at 0.1x:** the premium is small and each read saves a lot. One reuse is enough.
-- **1-hour write (2x), read at 0.1x:** the premium is bigger. You need two reuses.
-- **On Sonnet 5.5**, reads are cheaper still, so the whole-number answers stay at one and two.
+Storing a prefix can cost more than a plain read of it. A hit costs much less. Prices below are multiples of the normal input price, as of 2026-10-16. Check your provider's page before you plan with them.
 
-Now watch three calls on Sonnet 5.5. A fourth call after a 6-minute gap shows the cost of a lapse.
+| | Anthropic | OpenAI (GPT-5.6 and later) | Google Gemini |
+|---|---|---|---|
+| How it starts | You mark breakpoints, or use automatic mode | Automatic | Automatic, or a cache you create |
+| Write | 1.25x for 5 minutes, 2x for 1 hour | 1.25x | A storage fee per hour for a cache you create |
+| Read | 0.1x on most models, 0.05x on Sonnet 5.5 and Opus 5.5 | 0.1x on most models | About 0.1x on 2.5 models |
+| Lifetime | 5 minutes or 1 hour, and each use restarts it | 30 minutes, and each use extends it | You choose it for a cache you create |
+| Smallest prefix | 512 tokens on current models, more on older ones | 1,024 tokens | 2,048 to 4,096 tokens |
+| Counts toward the rate limit | No | Yes | Check your plan |
 
-<Ai2CacheWalk client:visible />
+Three things follow for the design.
 
-What to notice:
+- **A 5-minute write pays back after one hit.** A 1-hour write costs more and needs two. Choose by the gap between requests. The 1-hour option survives a coffee break.
+- **A write that is never read loses money.** A prompt that changes near the top pays the write premium on every call. That is why the bill in our story went up.
+- **The first request is still slow.** It does the full prefill. If the first answer must be fast, send a cheap call when the session opens, before the user types.
 
-1. **Zero reads loses money.** A write that is never read costs 25% extra on the prefix. This is the failure case for a prompt that changes every call.
-2. **The 1-hour option needs more traffic to pay**, but it survives gaps that kill a 5-minute entry. Pick the lifetime from your request spacing, not by habit.
-3. **The saving has a cap.** The estimate prices only the prefix. Output tokens and new input are the same either way, so a short shared prefix saves little in total.
+### Watch the hit rate
 
-Assumptions: every read lands inside the lifetime. The prefix is above the minimum length and identical each time.
-
-### Latency
-
-A hit skips the prefix prefill, so time to first token should drop. We do not quote a figure because it depends on model, prefix size, and load. Measure it: send the same prompt twice and compare. The first request of a session is slow because it writes.
-
-## A different cache: semantic caching
-
-Semantic caching stores whole answers and reuses one when a new question looks similar to an old one. It usually finds this match by comparing embeddings. It is a different tool. A provider cache never changes the answer: the model still runs on every request, only the prefill is cheaper. A semantic cache can skip the model call entirely, so it saves more. It can also return an answer meant for a different question or a different user. We have no sourced hit rate or error rate for it, so this lesson gives none. If you build one, measure the wrong-reuse rate on your own eval (the [AI Design Method](/learn/ai/a0-orientation/ai-design-method/) lesson) before shipping.
+A miss is silent. A prefix below the smallest size also runs without caching and raises no error. The response reports how many tokens were written and how many were read. Log the read tokens as a share of all input tokens, per route. Alert when that share drops.
 
 ## Trade-offs
 
-| Choice | Gain | Pay | When to choose |
+| Choice | You gain | You pay | Choose when |
 |---|---|---|---|
-| No caching | Simple, no lapse risk | Full price and full prefill each call | Short prompts, or every prompt is unique |
-| 5-minute cache | 0.1x or lower reads, cheap 1.25x write | Lapses if requests are more than 5 minutes apart | Steady traffic, bursts inside a session |
-| 1-hour cache | Survives gaps | 2x write, needs 2 reuses to pay | Sparse traffic with a big shared prefix |
-| Automatic (OpenAI, Gemini implicit) | No code change | Less control, hits you cannot force | Default start |
-| Semantic cache | Skips the model call | Wrong-reuse risk, extra system to run | Repeated near-identical questions, after you measure the risk |
+| No caching | Nothing to manage | Full price and full prefill each call | Short prompts, or every prompt is unique |
+| 5-minute lifetime | Cheap write | Lapses in a longer gap | Steady traffic |
+| 1-hour lifetime | Survives gaps | A write at twice the input price | Rare traffic with a big shared prefix |
+| Several breakpoints | A late change keeps the earlier parts | More writes to track | Tools, rules, and history change at different rates |
+| Time and user data last | The whole prefix is reused | The model sees that data late | Almost always |
 
 ## Interview lens
 
 <Callout type="tip">
-Say it with the mechanism: "Our 20K-token prefix is most of each call's input bill. A 5-minute write costs a small premium and a read costs a small fraction of base, so one reuse breaks even. I keep stable content first, check the cache-read field in the response, and alert when it drops to zero."
+Give the rule and the metric: "I order the prompt from stable to volatile: tools, rules, documents, then time, user data, and the question. One hit pays back a 5-minute write. I log cache reads as a share of input tokens per route, and I alert when it drops, because a miss is silent."
 </Callout>
 
 <Callout type="mistake">
-Do not cache a prompt that changes every call: you pay the write premium and never get a read. Do not edit the tool list or the top of the prompt on each request. The reason is that the edit invalidates everything after it. Do not assume cached tokens are free of rate limits on every provider: OpenAI counts them toward tokens per minute.
+Do not say "we turned on caching, so it is cheaper". Caching depends on the layout. It is not a switch. Do not put a timestamp, a request ID, or a user name at the top of the system rules. And do not assume that cached tokens are free of rate limits on every provider.
 </Callout>
 
 ## Check yourself
 
 <Diagnose
   client:visible
-  id="a25-first-request-slow"
-  title="Slow first request"
-  scenario="A support bot shows a time to first token of 4.1 s on the first message of each session and 0.9 s on later messages. Cache read fields are above zero on later messages. The team asks if caching is broken."
-  facts={['first message: cache_creation_input_tokens = 21,300, cache_read_input_tokens = 0', 'later messages: cache_creation_input_tokens = 0, cache_read_input_tokens = 21,300']}
+  id="ai4-cache-timestamp-system"
+  title="The hit rate fell to zero"
+  scenario="A contract assistant had a 94% cache hit rate. After Tuesday's release, cache_read_input_tokens is 0 on every request, and the input bill tripled."
+  facts={[
+    'prompt: tools (1,500 tok) + system (500 tok) + contract (148,000 tok) + question',
+    'model: Sonnet 5.5, one breakpoint after the contract',
+    'release diff: system prompt line 1 is now "Current time: 2026-10-13T09:41:07Z"',
+    'traffic: about 4 requests per minute, all within the 5-minute lifetime',
+  ]}
   steps={[
     {
-      prompt: 'What does the data say?',
+      context: 'Traffic is steady, so the entry should not be expiring. The tool list did not change.',
+      prompt: 'Why does the whole prefix miss, including the contract that did not change?',
       options: [
-        'Caching works as designed: the first message writes the prefix and later ones read it',
-        'Caching is off, because the first message shows zero cache read tokens',
-        'The model is too large, because 4.1 s is slow for any first call',
-        'The provider is dropping cache entries between every pair of messages',
+        'The time text differs on each request, so the system block no longer matches, and later blocks cannot hit either',
+        'The 5-minute lifetime ended because the new text made the prompt longer',
+        'Adding text to the system prompt pushed the prompt below the 512-token minimum',
+        'The contract block is re-tokenized differently when a timestamp is present',
       ],
       answer: 0,
-      explain: 'A write on message 1 and 21,300 read tokens afterward is the expected pattern. The first call must run the full prefill. Dropped entries would show a new write on every message.',
+      explain: 'A cache entry covers an exact prefix. The system block now changes every second, so it differs from the stored one, and everything after it differs from that point on. The contract text is identical, but it sits behind the changed block. The prompt got longer, not shorter, and the lifetime is refreshed on use.',
     },
     {
-      prompt: 'Which change helps the first message most?',
+      context: 'The product team says the model must know the date, because users ask about deadlines.',
+      prompt: 'What is the fix that keeps both the date and the cache?',
       options: [
-        'Raise the temperature so the first answer starts sooner',
-        'Warm the cache with a cheap call when the session opens, before the user types',
-        'Move the system prompt after the user message to shorten the prefix',
-        'Switch to a 1-hour lifetime, which removes the write on the first call',
+        'Turn off caching for this route until the date is no longer needed',
+        'Keep the timestamp in the system prompt but round it to the hour',
+        'Move the time into the final user block, after the breakpoint, and keep the system rules static',
+        'Add a second breakpoint after the timestamp so both parts are cached separately',
       ],
-      answer: 1,
-      explain: 'A warm-up request pays the write ahead of the user. A 1-hour lifetime still needs a write, and it costs 2x. Putting the system prompt after the user message breaks prefix order and the match.',
+      answer: 2,
+      explain: 'Anything that changes belongs after the last breakpoint, so the prefix stays identical. Rounding to the hour still changes the system block every hour and costs a full rewrite each time. A second breakpoint does not help because the miss starts at the timestamp, and the contract comes after it.',
     },
   ]}
 />
@@ -147,18 +160,6 @@ Do not cache a prompt that changes every call: you pay the write premium and nev
 <Quiz
   client:visible
   questions={[
-    {
-      id: 'a25-q-oneh',
-      q: 'A prefix is read only once before its entry expires. Why is the 1-hour write a worse choice than the 5-minute write here?',
-      options: [
-        'Its bigger write premium is not yet repaid after one read',
-        'It makes the read price higher than base',
-        'It cannot be read until an hour has passed',
-        'It is billed once per day of use',
-      ],
-      answer: 0,
-      explain: 'The 1-hour write needs two reuses to pay back, so one read leaves you slightly behind no caching. The 5-minute write has a smaller premium and has already paid back. Read price does not depend on the lifetime.',
-    },
     {
       id: 'a25-q-nochange',
       q: 'A team turns on prompt caching for a prompt that changes in its first lines on every call. What happens to the bill?',
@@ -181,7 +182,18 @@ Do not cache a prompt that changes every call: you pay the write premium and nev
         'Nothing: tools come first, so all three levels miss',
       ],
       answer: 3,
-      explain: 'The order is tools, system, messages, and a change at one level invalidates it and every level after it. Tools are first, so everything misses. Option 1 has the order backwards.',
+      explain: 'The order is tools, system, messages, and a change at one level invalidates it and every level after it. Tools are first, so everything misses.',
+    },
+    {
+      q: 'A prompt has these blocks in order: system rules (static), current time (changes), reference document of 100,000 tokens (static), question (changes). How many tokens can be cached?',
+      options: [
+        'About 100,000, because the document is the biggest block',
+        'The system rules only, because the time block ends the prefix',
+        'Zero, because the prompt contains a changing block',
+        'All but the question, because static blocks are cached wherever they sit',
+      ],
+      answer: 1,
+      explain: 'A prefix match stops at the first block that differs. Only the system rules sit before the time block. The 100,000-token document comes after it, so it misses. Moving the time to the end would cache the rules and the document.',
     },
     {
       id: 'a25-q-short',

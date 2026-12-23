@@ -1,99 +1,83 @@
 ---
-summary: 'Each token reads all earlier tokens, so attention work grows with the square of the prompt length. See why long prompts cost more than a straight line, why FlashAttention fixes memory but not compute, and why the KV cache is the real limit per user.'
+summary: 'Each token reads all earlier tokens, so attention work grows with the square of the prompt length. See why a long prompt costs more than a straight line predicts, and why each user needs their own KV cache.'
 requires: ['ai/a1-model-function/forward-pass', '05-caching/why-cache']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import Math from '../../../../components/lesson/Math.astro';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai1AttnMatrix from '../../../../components/anim/lessons/Ai1AttnMatrix.tsx';
 import Ai1AttnCube from '../../../../components/anim/lessons/Ai1AttnCube.tsx';
 
 ## The problem
 
-The [Transformer Forward Pass](/learn/ai/a1-model-function/forward-pass/) lesson gave a clean rule: about 2N FLOPs (floating-point operations, the count of arithmetic steps) per token. By that rule, a 100,000-token prompt costs 100 times a 1,000-token prompt.
+The [Transformer Forward Pass](/learn/ai/a1-model-function/forward-pass/) lesson gave a clean rule: about 2 FLOPs (arithmetic steps) per parameter per token. By that rule, a 100,000-token prompt does 100 times the work of a 1,000-token prompt.
 
-It does not. Measure it and the long prompt is slower than 100 times. The 2N rule counts the matrix weights. It leaves out one more cost: every token also **reads all earlier tokens**. That part does not grow in a straight line.
+It does more than that. The rule counts the work of the weights. It leaves out a second cost: every token also **reads all earlier tokens**. That part does not grow in a straight line.
 
-## Naive view: cost per token is constant
+## Naive view: every token costs the same
 
-If each token costs the same, a prompt costs `n × 2N`. Latency grows in a straight line. You plan capacity on that. And for a short prompt it is nearly true.
+If each token costs the same, the wait grows in a straight line with the prompt. For a short prompt that is nearly true. It fails for a long one because of what attention does.
 
-It fails because of what attention does. **Attention** lets a token pull information from the other tokens. Each token makes a **query** (what am I looking for). Each earlier token offers a **key** (what do I hold) and a **value** (what I pass on). The model compares the query with every key. It turns the scores into weights with softmax. Then it takes a weighted sum of the values.
+**Attention** lets a token pull information from other tokens. Each token makes three vectors:
 
-<Math block tex="\text{Attention}(Q,K,V) = \text{softmax}\!\left(\frac{Q K^{\top}}{\sqrt{d_k}}\right) V" />
+- a **query**: what am I looking for?
+- a **key**: what do I hold?
+- a **value**: what do I pass on?
 
-The original Transformer paper states this formula. In words: score every query against every key, then mix the values by those scores. For a backend engineer it is a nested loop: for each token, loop over all earlier tokens. Two nested loops over n items give n² steps.
+The model compares a token's query with the key of every token it may read. Each comparison gives a score. The scores become shares that sum to 1, and the token takes a mix of the values in those shares.
 
-## The mechanism: the score matrix
+For a backend engineer this is a nested loop: for each token, loop over all earlier tokens. Two nested loops over n items give about n² steps.
 
-Picture the scores as an n × n grid. Row i holds token i's scores against every token it may read. A **causal mask** blocks the cells above the diagonal, because a text generator may not read the future. About half the grid stays.
+## The mechanism: the score grid
+
+Picture the scores as a grid with one row and one column per token. Row i holds token i's scores. A **causal mask** blocks the cells above the diagonal, because a text generator may not read tokens that come later. A **head** is one copy of attention. Each layer runs many heads side by side, and each head has its own grid.
 
 <Ai1AttnMatrix client:visible />
 
-Per layer, the score step does work for every cell of the grid. The grid has n rows and n columns, so the work grows with n². The model repeats this in every layer. Compare it with the weight work, which grows only in a straight line with n.
+Make the prompt 16 times longer. The weight work grows 16 times. The attention work grows about 256 times.
 
-Two things follow. For a short prompt, the weight work dominates and attention is a small extra. For a long prompt, the n² part takes over. For a 70B model the crossover sits at a prompt of tens of thousands of tokens (~54,000 with a full mask, our derived estimate). At 128K tokens, attention costs more than all the weights together.
+So attention is a small extra on a short prompt and a large share on a long one. For a 70B model, it passes the weight work somewhere around a hundred thousand tokens (our estimate, for software that skips the masked cells).
 
-Make the prompt 16 times longer and the weight work grows 16 times. The attention work grows about 256 times. Kernels that skip the masked half do half the work, but the shape of the curve stays the same.
-All of this is the **prefill** phase: the model reads the whole prompt at once. During generation, each new token adds just one row of n scores. As a result, its attention work grows linearly with the context. The [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson covers that phase. There, TTFT is the time to first token, and TPOT is the time per output token.
+All of this happens while the model reads the prompt, a phase called **prefill**. When the model writes its answer, each new token adds only one row to the grid. The [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson covers both phases.
 
-## Memory: the n × n matrix
+### The grid is never stored
 
-Think of the score grid as a flat sheet with one bar per score. Every attention head keeps its own sheet, so the sheets pile up into a block. Step through the picture to see the block grow as the text gets longer, and then see how the GPU avoids storing it. You can drag it to look from other sides.
+If software wrote the whole grid to GPU memory, a long prompt would need terabytes. A GPU, the chip that runs the model, has far less. Step through the picture to see the block of grids grow, and then see how the GPU avoids storing it. You can drag it to look from other sides.
 
 <Ai1AttnCube client:visible />
 
-A naive implementation writes the whole score matrix to GPU (a chip that does many calculations at once) memory, for every head. That matrix also grows with n². At 8K tokens it is already gigabytes. At 128K it is terabytes (~2 TB per layer, our estimate). No GPU has that, so the naive method does not work at long context, whatever the compute budget.
+**FlashAttention** is the well-known method. It computes the grid in small tiles, uses each tile, and throws it away. The answer is the same. Memory no longer grows with n², but the arithmetic still does, because every cell is still computed. The elective [FlashAttention](/learn/ai/e3-inference-deep/flash-attention/) lesson shows how.
 
-**FlashAttention** fixes the memory problem without changing the answer. Its authors call it "an IO-aware exact attention algorithm that uses tiling". It computes the result in small tiles that fit in fast on-chip memory. The method fuses the steps into one GPU kernel. It also keeps only a running maximum and sum per row. The paper reports that it uses less memory, linear in sequence length, and is up to 7.6x faster on GPT-2 (their Figure 1).  The extra storage is just a few numbers per row, so it stays small even at 128K.
+## The KV cache: what each user must keep
 
-Note what did **not** change. FlashAttention computes every cell, so FLOPs stay quadratic. It saves memory reads and writes, which is where the time goes in practice. But a 128K prefill still does the n² work.
-
-## The KV cache: what you must keep
-
-When a model generates token n+1, it needs the keys and values of all n earlier tokens. They do not change, so the model computes them once and stores them. That store is the **KV cache**. It is a cache in the backend sense: compute once, read many times, memory in exchange for compute.
+To write the next token, the model needs the keys and values of all earlier tokens. They do not change. So the model computes them once and stores them. That store is the **KV cache** (key-value cache).
 
 <CrossTrackLink id="05-caching/why-cache">
-A cache trades memory for repeated work. The KV cache avoids repeated work for attention. It keeps each token's key and value. As a result, later tokens do not recompute them. As with any cache, size and eviction become design questions.
+A cache trades memory for repeated work. The KV cache is the same trade. It saves the model from computing old keys and values again for every new token.
 </CrossTrackLink>
 
-The cache stores a key and a value for every token, in every layer, for every KV head. So its size per token is fixed for a given model. For Llama 3 70B it is ~320 KiB per token. A 128K sequence takes ~40 GiB. The cache grows in a straight line with n, but each user has their own.
+Its size per token is fixed for a given model. For Llama 3 70B it is about 320 KiB per token in a 16-bit format. So a 128K-token chat needs about 40 GiB, half of an 80 GB GPU.
 
-Why 8 KV heads and not 64? **Multi-query attention (MQA)** has all query heads share one key and value head. The shared head cuts memory traffic when generating, at a small quality loss. **Grouped-query attention (GQA)** sits between full multi-head and MQA. Its authors report that a multi-head checkpoint can be converted with about 5% of the original pretraining compute. The converted model has quality close to multi-head and speed close to MQA. Llama 3 uses 8 KV heads with 64 query heads at 70B. With a KV head for every query head the cache would be 8 times larger, far too big to hold many users on one GPU.
-
-Llama 3 supports up to 128K tokens. Its paper says the model was pretrained at 8K and then extended. Several vendors list windows of about 1M tokens as of 2026-10-15 (the [Why Models Hallucinate, and the Context Window](/learn/ai/a1-model-function/hallucination-context/) lesson). A big window is a ceiling, not a recommendation: each token costs compute, memory, and latency.
-
-## Numbers
-
-| Fact | Takeaway | Source |
-|---|---|---|
-| Attention work | Grows with n², per layer | Standard estimate |
-| Short prompt | Weight work dominates | Derived |
-| Very long prompt | Attention work dominates | Derived |
-| FlashAttention memory | Linear in n | Dao et al., 2022 |
-| KV cache | Fixed bytes per token, grows in a line, per user | Derived |
+The cache grows in a straight line with the length of the chat. But **each user has their own**. The weights are stored once and shared. The cache is not shared, so it often limits how many users one GPU can serve. The [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson shows how to size it and how models make it smaller.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose when |
 |---|---|---|---|
-| Long prompt | Whole document in view | Quadratic attention in prefill, KV cache per user | The task truly needs it |
-| Retrieve a few chunks | Short prompt, low cost | Retrieval step and its misses | Large corpora |
-| FlashAttention | Linear score memory, faster kernels | A fused kernel on supported GPUs | Always, at long context |
-| GQA with few KV heads | Smaller KV cache, more users per GPU | Small quality risk | Serving many long sessions |
-| Skip the masked half | Half the attention FLOPs | Kernel support | Prefill of long prompts |
+| Put the whole document in the prompt | Nothing is left out | Quadratic work before the first token, a big cache per user | The task needs the whole text |
+| Retrieve a few passages | A short prompt, a fast start | A search step that can miss | Large collections, many users |
+| Summarize first, then ask | A short prompt for each question | An extra call, and lost detail | Many questions on one document |
 
 ## Interview lens
 
 <Callout type="tip">
-When someone proposes "just put the whole corpus in the prompt", answer with the mechanism. "At 128K tokens a 70B model spends more on attention than on the weights. The KV cache alone is tens of GiB for one user. I would retrieve the few thousand tokens that matter."
+When someone says "just put everything in the prompt", answer with the mechanism. "Attention work grows with the square of the prompt, so the first token comes late. The KV cache for one 128K-token chat on a 70B model is about 40 GiB. I would retrieve the few thousand tokens that matter."
 </Callout>
 
 <Callout type="mistake">
-Do not say "FlashAttention makes attention linear". It makes the **memory** linear. The FLOPs stay quadratic. Do not say "double the context, double the cost" for prefill. Do not confuse the KV cache (grows in a line with n, per user) with the score matrix. The score matrix grows with n², and a good kernel never stores it.
+Do not mix up the two kinds of growth. The score grid grows with the square of the prompt, and good software never stores it. The KV cache grows in a straight line, and it must be stored for every user. And do not say that FlashAttention makes attention linear. It makes the **memory** linear.
 </Callout>
 
 ## Check yourself
@@ -140,45 +124,42 @@ Do not say "FlashAttention makes attention linear". It makes the **memory** line
   questions={[
     {
       q: 'A team makes its prompts much longer. Which part of the prefill work grows fastest?',
-      options: ['Attention scores, which grow with the square of the length', 'Weight matrix work, which grows with the square of the length', 'Tokenization, which grows with the square of the length', 'All parts grow at the same speed'],
-      answer: 0,
+      options: [
+        'Weight matrix work, which grows with the square of the length',
+        'Attention scores, which grow with the square of the length',
+        'Tokenization, which grows with the square of the length',
+        'All parts grow at the same speed',
+      ],
+      answer: 1,
       explain: 'Every token scores every earlier token, so attention grows with n squared. The weight work grows in a straight line. That is why attention goes from a small extra to the main cost as prompts get long.',
     },
     {
       q: 'What does FlashAttention change for the prefill of a long prompt?',
       options: [
-        'Score memory falls to linear; FLOPs stay the same',
-        'FLOPs fall to linear; memory stays quadratic',
         'Both fall to linear in the prompt length',
+        'FLOPs fall to linear, and score memory stays quadratic',
+        'Score memory falls to linear, and FLOPs stay the same',
         'Neither: it only changes how the weights are stored',
       ],
-      answer: 0,
-      explain: 'It is an exact, IO-aware method: it tiles the work and never stores the n × n matrix. Every cell is still computed, so FLOPs stay quadratic.',
+      answer: 2,
+      explain: 'It computes the grid in tiles and never stores the whole n × n grid. Every cell is still computed, so FLOPs stay quadratic.',
     },
     {
-      q: 'For a 70B model, how does attention work compare with the weight work as the prompt grows from short to very long?',
-      options: ['It starts as a small extra and ends up larger than the weight work', 'It stays a small extra at every prompt length', 'It is larger at short prompts and smaller at long prompts', 'It always equals the weight work'],
-      answer: 0,
-      explain: 'The weight work grows in a line and attention grows with n squared, so the two curves cross at some length. Past that point attention dominates. Staying a fixed share would need both to grow at the same rate, and they do not.',
-    },
-    {
-      q: 'Llama 3 70B shares each KV head across a group of query heads. What does this buy?',
+      q: 'One user sends a long chat to a 70B model, and the KV cache for that chat is large. What happens to cache memory when a second user sends a chat of the same length?',
       options: [
-        'A smaller KV cache, so more users fit on one GPU',
-        'Exact attention with no change to the cache at all',
-        'A cache that no longer grows with prompt length',
-        'Faster tokenization of long prompts',
+        'It stays the same, because both users share the same model weights',
+        'It grows four times, because attention work is quadratic in length',
+        'It shrinks, because the model can reuse the first chat for both',
+        'It doubles, because each chat needs its own keys and values',
       ],
-      answer: 0,
-      explain: 'The cache stores keys and values per KV head, so fewer KV heads means a smaller cache. It still grows with prompt length, and it does not touch the tokenizer. The cost is a small quality risk.',
+      answer: 3,
+      explain: 'The cache holds the keys and values of one chat, so two different chats need two caches. The weights are shared, but they are a separate block of memory. Attention work is quadratic in the length of one prompt, not in the number of users.',
     },
   ]}
 />
 
 ## Further reading
 
-- [Vaswani et al., "Attention Is All You Need"](https://arxiv.org/abs/1706.03762): the attention formula and per-layer complexity.
+- [Vaswani et al., "Attention Is All You Need"](https://arxiv.org/abs/1706.03762): the attention formula.
 - [Dao et al., "FlashAttention"](https://arxiv.org/abs/2205.14135)
-- [Shazeer, "Fast Transformer Decoding: One Write-Head is All You Need"](https://arxiv.org/abs/1911.02150): multi-query attention.
-- [Ainslie et al., "GQA: Training Generalized Multi-Query Transformer Models"](https://arxiv.org/abs/2305.13245)
-- [Llama 3 paper](https://arxiv.org/abs/2407.21783): 8 KV heads, 128K context.
+- [Llama 3 paper](https://arxiv.org/abs/2407.21783): the layer and head counts behind the cache size.

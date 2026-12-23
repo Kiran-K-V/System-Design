@@ -4,14 +4,45 @@ Track name: **AI System Design**. Site: Uptime. Sibling of the Backend System De
 
 Date of research: 2026-10-14. Decisions applied: 2026-10-15 and 2026-10-16 (see the Decisions section). Source keys like `[K3]` are listed in section 9 with their URLs.
 
-## Summary: lessons per module
+## Site modules (regrouped 2026-12-23)
+
+The site shows 16 modules: 0 to 10 are the core path (105 lessons), 11 to 15 are optional (43 lessons). `src/lib/ai-syllabus.ts` is the source of truth.
+
+The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They are not site numbers. Lesson files keep their old folders, so URLs and saved progress did not change. A moved lesson has a `folder` field in the outline.
+
+| Site module | Title | Lessons | Plan ids |
+|---|---|---|---|
+| 0 | How Models Work | 10 | A0 + A1 |
+| 1 | Speed and Cost of a Model Call | 6 | A2 |
+| 2 | Calling Models from Your App | 10 | A3 |
+| 3 | Prompts and Context | 6 | A4 |
+| 4 | Search and Retrieval (RAG) | 10 | A5 |
+| 5 | How Agents Work | 12 | A6 |
+| 6 | Running Agents Reliably | 10 | A7 |
+| 7 | Measuring Quality (Evals) | 11 | A8 + two A15 lessons (prompt-optimization, reading-benchmarks) |
+| 8 | Operating AI in Production | 8 | A9 without guardrails-pipeline + two A15 lessons (model-migration, debugging-model-behavior) |
+| 9 | Security and Guardrails | 8 | A10 + guardrails-pipeline from A9 |
+| 10 | Real Systems: Designs and Teardowns | 14 | A13 without voice-agent + A14 |
+| 11 | Fine-tuning a Model | 6 | A11 |
+| 12 | Voice, Image, and Video | 8 | A12 + the voice-agent case from A13 |
+| 13 | Recommendations, Ads, and Fraud (Classic ML) | 13 | E1 |
+| 14 | Training Large Models | 8 | E2 |
+| 15 | Inside an Inference Server | 8 | E3 |
+
+`driving-coding-agents` (A15) moved to the backend module "Building Systems with AI", with a redirect. Prompt optimization sits in Evals because it needs golden sets first. The voice-agent case sits in the optional voice module because it needs the speech lessons.
+
+**Merged on 2026-12-23, with redirects:** kv-cache (A2.3) into gpu-memory-math (A2.1), and cache-friendly-layout (A4.5) into prompt-caching (A2.5). All six lessons left in A2 were rewritten shorter, so the A2 specs below are out of date.
+
+In lesson text, name a lesson by its title and link it. Do not write a lesson number.
+
+## Summary: lessons per plan module (before the regroup)
 
 Core path: **120 lessons** (A0 to A15). Electives: **28 lessons** (E1 to E3, optional). Total: **148**.
 
 | Part | Module | Title | Lessons |
 |---|---|---|---|
 | Foundations | A0 | Orientation | 4 |
-| Foundations | A1 | The Model as a Function | 7 |
+| Foundations | A1 | The Model as a Function | 6 |
 | Foundations | A2 | Inference and Cost Intuition | 7 |
 | Building with models | A3 | LLM APIs and Integration | 10 |
 | Building with models | A4 | Context Engineering | 7 |
@@ -27,11 +58,11 @@ Core path: **120 lessons** (A0 to A15). Electives: **28 lessons** (E1 to E3, opt
 | Practice | A14 | In the Wild | 6 |
 | Craft | A15 | The AI Engineer's Craft | 5 |
 | Electives (optional) | E1 | Classic ML Systems | 13 |
-| Electives (optional) | E2 | Training at Scale | 7 |
+| Electives (optional) | E2 | Training at Scale | 8 |
 | Electives (optional) | E3 | Inference Systems Deep Dive | 8 |
-| | | **Core total** | **119** |
-| | | **Electives total** | **28** |
-| | | **All lessons** | **147** |
+| | | **Core total** | **117** |
+| | | **Electives total** | **29** |
+| | | **All lessons** | **146** |
 
 **ML share.** Count "ML infrastructure" as classic ML, training at scale, and deep inference serving, plus the cases and teardowns built on them.
 - Before (2026-10-15): 35 of 128 lessons (27%), all on the required path. They were A3 (9), A4 (10), A5 (11), A13.1 to A13.3 (3), A14.1 and A14.6 (2).
@@ -183,15 +214,12 @@ The track is agent- and integration-first. Part order is Foundations, Building w
 
 _Written. Slugs and entries kept as they were._
 
-**A0.1 how-ai-interviews-differ: How AI Design Interviews Differ**
-- requires: B:00-orientation/judging-designs
-- Write: A backend interview asks "does it scale". An AI interview adds "is it right, and what does each answer cost". Four new scoring axes: quality bar, eval plan, cost, risk. Two interview families: classic ML (features, ranking, metrics) and GenAI (RAG, agents, serving). What a staff answer adds: eval first, budgets with numbers, failure modes, rollout plan.
-- Animate: Rubric bars per level (mid, senior, staff) with the four new axes in accent. Second visual: infographic that sorts 26 real prompts into two families.
-- Prove it: Diagnose. A candidate designs a chatbot and never says how quality is measured. Name the missing axis.
-- Src: [C9], [P3], [P6]
+**A0.1 how-ai-got-here: How AI Got Here**
+- Five limits, one after another: rules, labeled data, compute, context, reliability. Trimmed 2026-12-23.
+- The former how-ai-interviews-differ lesson was merged into A0.2 on 2026-12-23. Its URL redirects there.
 
 **A0.2 ai-design-method: The AI Design Method**
-- requires: A0.1, B:00-orientation/design-method
+- requires: B:00-orientation/design-method, B:00-orientation/judging-designs
 - Write: Six steps. (1) Requirements with a quality bar, for example "answers are correct on at least X% of a golden set". (2) Eval plan first. (3) Latency and cost budget. (4) Data and model choice. (5) Architecture. (6) Rollout, monitoring, failure modes. Why eval comes before architecture: without it, no design change can be judged. The answer structure from C9: confirm depth, requirements and metrics, data and serving path, then evaluation, feedback, risks. The 6-step framework of Educative [P7] as a cross-check.
 - Animate: 45-minute timeline where each phase expands to show sample output for "support bot". Second: a "budget card" that fills in as the reader picks choices (quality, p95 latency, $ per request).
 - Prove it: Ballpark. Given 1M requests per day and a $0.01 budget per request, what is the daily cap? Show how it limits model choice.
@@ -257,12 +285,7 @@ _Written. Slugs and entries kept as they were._
 - Prove it: Diagnose. A bot cites a policy that does not exist. Pick the cheapest fix.
 - Src: [T10], [A7], [T2]
 
-**A1.7 scaling-laws: Scaling Laws and Model Choice**
-- requires: A1.3
-- Write: Loss falls with compute, data, and size. Chinchilla: scale parameters and tokens together; a 70B model with 4x more data beat a 280B model at equal compute [T1]. Llama 3 405B used 15.6T tokens, about 38 per parameter [T2]. Why small models trained long are cheaper to serve. Model-size choice is a serving-cost choice.
-- Animate: Compute budget slider splits between parameters and tokens; the loss curve moves. Second: table of a model's training FLOPs from 6ND with Llama 3 (3.8e25).
-- Prove it: Ballpark. Check Llama 3 compute: 6 x 405e9 x 15.6e12.
-- Src: [T1], [T2]
+- The former A1.7 scaling-laws lesson moved to elective E2 on 2026-12-23, as its first lesson. Its old URL redirects there.
 
 #### A2. Inference and Cost Intuition
 
@@ -1340,6 +1363,13 @@ _Optional. For ML infrastructure roles. The old classic ML module, three classic
 #### E2. Training at Scale
 
 _Optional. For ML infrastructure roles. Post-training lessons moved to A11._
+
+**E2.0 scaling-laws: Scaling Laws and Model Choice**
+- requires: A1.3
+- Write: Loss falls with compute, data, and size. Chinchilla: scale parameters and tokens together; a 70B model with 4x more data beat a 280B model at equal compute [T1]. Llama 3 405B used 15.6T tokens, about 38 per parameter [T2]. Why small models trained long are cheaper to serve. Model-size choice is a serving-cost choice.
+- Animate: Compute budget slider splits between parameters and tokens; the loss curve moves. Second: table of a model's training FLOPs from 6ND with Llama 3 (3.8e25).
+- Prove it: Ballpark. Check Llama 3 compute: 6 x 405e9 x 15.6e12.
+- Src: [T1], [T2]
 
 **E2.1 data-pipelines: Data Pipelines and Data Quality**
 - requires: A1.7, B:06-async/pubsub-logs

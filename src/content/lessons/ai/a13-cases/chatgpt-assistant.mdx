@@ -1,6 +1,6 @@
 ---
 summary: 'In a chat assistant the KV cache is the conversation, and GPU memory, not compute, is the limit. A cache miss re-reads the whole history, so routing, history edits, and launch spikes are all cache decisions. Size 10,000 chats, price a miss, and plan what to shed.'
-requires: ['ai/a2-inference-cost/kv-cache', 'ai/a3-llm-apis/streaming', '11-breakdowns/chatgpt']
+requires: ['ai/a2-inference-cost/gpu-memory-math', 'ai/a3-llm-apis/streaming', '11-breakdowns/chatgpt']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -23,7 +23,7 @@ The backend lesson builds the chat app. Tokens stream over server-sent events. A
 
 ## Requirements and the quality bar
 
-**Functional.** Streaming chat with history: send a message, get tokens back, continue any old chat. **Out of scope:** tools and browsing, images and voice (lessons [Vision Encoders and VLMs](/learn/ai/a12-multimodal/vlms/) and A12.2), sharing, and search over old chats.
+**Functional.** Streaming chat with history: send a message, get tokens back, continue any old chat. **Out of scope:** tools and browsing, images and voice (lessons [Vision Encoders and VLMs](/learn/ai/a12-multimodal/vlms/) and [Speech Pipeline](/learn/ai/a12-multimodal/speech-pipeline/)), sharing, and search over old chats.
 
 **Non-functional.** These numbers are our choices.
 
@@ -46,13 +46,13 @@ The [AI Design Method](/learn/ai/a0-orientation/ai-design-method/) lesson says t
 
 ### Time to first token: what a hit and a miss cost
 
-The [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson gave the prefill work for p prompt tokens:
+The [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson explains the phase. For p prompt tokens, the work is:
 
 <Math block tex="\text{FLOPs} \approx 2 N p + 4 p^2 d L" />
 
-N is 70 billion parameters, d is 8,192, L is 80 layers. One replica is 8 H100 cards (NVIDIA data-center GPUs from 2022) sharing the model (the [GPU Memory Math](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson). Its peak is 8 x 989 TFLOPS (trillions of floating-point operations per second) = 7.9e15 FLOP/s, with 8 x 3.35 TB/s of memory bandwidth.
+N is 70 billion parameters, d is 8,192, L is 80 layers. One replica is 8 H100 cards (NVIDIA data-center GPUs from 2022) sharing the model (the [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson). Its peak is 8 x 989 TFLOPS (trillions of floating-point operations per second) = 7.9e15 FLOP/s, with 8 x 3.35 TB/s of memory bandwidth.
 
-**A miss on a 4,000-token chat.** Weights term: 2 x 70e9 x 4,000 = 5.6e14. Attention term: 4 x 4,000² x 8,192 x 80 = 4.2e13. Total 6.0e14, which takes 6.0e14 / 7.9e15 = **76 ms** at peak. We assume real kernels reach 40% of peak (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson cites 38% to 43% for Llama 3 training). That gives **190 ms**.
+**A miss on a 4,000-token chat.** Weights term: 2 x 70e9 x 4,000 = 5.6e14. Attention term: 4 x 4,000² x 8,192 x 80 = 4.2e13. Total 6.0e14, which takes 6.0e14 / 7.9e15 = **76 ms** at peak. We assume real kernels reach 40% of peak ([the Llama 3 paper](https://arxiv.org/abs/2407.21783) reports 38% to 43% in training). That gives **190 ms**.
 
 **A hit.** Only the new 100-token message needs prefill: 1.5e13 FLOPs, 1.9 ms. But any pass reads all 140 GB of weights once, and 140 GB / 26.8 TB/s = **5.2 ms**. At 40% that is **13 ms**. A hit is memory-bound. A miss is compute-bound.
 
@@ -106,7 +106,7 @@ The naive design is the backend design with a plain load balancer: any engine ta
 
 **It misses most turns.** With R engines, a turn lands where its cache lives with chance about 1 in R. At 4 engines, 3 of 4 turns miss. At 30 engines, 29 of 30. This is a first-order estimate; real fleets pile up copies.
 
-**It runs out of memory before it runs out of compute.** **Worked example: 10,000 concurrent 4,000-token chats on Llama 3.1 70B.** Facts: 80 layers, 8 KV heads, head width 128, BF16 (bfloat16, a 16-bit number format, 2 bytes), weights 140 GB, cards of 80 GB. vLLM keeps 92% of each card by default (`gpu_memory_utilization`, [engine args](https://docs.vllm.ai/en/latest/configuration/engine_args.html)). Formula: the [KV Cache](/learn/ai/a2-inference-cost/kv-cache/) lesson.
+**It runs out of memory before it runs out of compute.** **Worked example: 10,000 concurrent 4,000-token chats on Llama 3.1 70B.** Facts: 80 layers, 8 KV heads, head width 128, BF16 (bfloat16, a 16-bit number format, 2 bytes), weights 140 GB, cards of 80 GB. vLLM keeps 92% of each card by default (`gpu_memory_utilization`, [engine args](https://docs.vllm.ai/en/latest/configuration/engine_args.html)). Formula: the [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson.
 
 1. Bytes per token: 2 (K and V) x 80 x 8 x 128 x 2 = **327,680**.
 2. One 4,000-token chat: 4,000 x 327,680 = 1,310,720,000 bytes = **1.31072 GB**.
@@ -159,7 +159,7 @@ How do real systems fare? SGLang's docs claim "3x higher output throughput and 2
 
 ## Deep dive 2: history, memory, and what to store
 
-The engine reuses a cached prefix only if the new prompt starts with exactly the same tokens (the [Cache-friendly Prompt Layout](/learn/ai/a4-context/cache-friendly-layout/) lesson). So every history strategy is a cache strategy. Pick one and step through. Sizes are illustrative: a 500-token system prompt, 300-token turns, a 100-token new message.
+The engine reuses a cached prefix only if the new prompt starts with exactly the same tokens (the [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) lesson). So every history strategy is a cache strategy. Pick one and step through. Sizes are illustrative: a 500-token system prompt, 300-token turns, a 100-token new message.
 
 <Ai13ChatPrefix client:visible />
 

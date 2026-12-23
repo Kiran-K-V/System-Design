@@ -1,49 +1,41 @@
-// AI track outline. Titles only. Source: AI_SYSTEM_DESIGN_PLAN.md section 3.
-// Lesson ids are "ai/<module.slug>/<lesson.slug>". Every lesson is "coming soon" until an MDX file exists.
-// Modules are numbered 0 to 18 by position. Electives are the last three: 16, 17, 18.
+// AI track outline. Titles only. Module numbers are positions: 0 to 10 are the core path, 11 to 15 are optional.
+// A lesson id is "<folder>/<lesson.slug>". `folder` defaults to the module slug. A lesson that moved to another
+// module keeps its old folder, so its URL and the reader's saved progress stay the same.
+// The A0 to A15 and E1 to E3 names in AI_SYSTEM_DESIGN_PLAN.md are plan ids, not these numbers.
 import type { ModuleOutline } from './syllabus';
 
 export const aiSyllabus: ModuleOutline[] = [
   {
-    slug: 'ai/a0-orientation',
-    title: 'Orientation',
-    lessons: [
-      { slug: 'how-ai-got-here', title: 'How AI Got Here' },
-      { slug: 'how-ai-interviews-differ', title: 'How AI Design Interviews Differ' },
-      { slug: 'ai-design-method', title: 'The AI Design Method' },
-      { slug: 'probabilistic-components', title: 'Probabilistic Components' },
-      { slug: 'build-buy-finetune', title: 'Build, Buy, or Fine-tune' },
-    ],
-  },
-  {
     slug: 'ai/a1-model-function',
-    title: 'The Model as a Function',
+    title: 'How Models Work',
     lessons: [
+      { slug: 'how-ai-got-here', title: 'How AI Got Here', folder: 'ai/a0-orientation' },
+      { slug: 'ai-design-method', title: 'The AI Design Method', folder: 'ai/a0-orientation' },
+      { slug: 'probabilistic-components', title: 'Probabilistic Components', folder: 'ai/a0-orientation' },
+      { slug: 'build-buy-finetune', title: 'Build, Buy, or Fine-tune', folder: 'ai/a0-orientation' },
       { slug: 'tokens', title: 'Tokens and Tokenizers' },
       { slug: 'embeddings', title: 'Embeddings' },
       { slug: 'forward-pass', title: 'The Transformer Forward Pass' },
       { slug: 'attention-cost', title: 'Attention and Its Cost' },
       { slug: 'sampling-decoding', title: 'Sampling and Decoding' },
       { slug: 'hallucination-context', title: 'Why Models Hallucinate, and the Context Window' },
-      { slug: 'scaling-laws', title: 'Scaling Laws and Model Choice' },
     ],
   },
   {
     slug: 'ai/a2-inference-cost',
-    title: 'Inference and Cost Intuition',
+    title: 'Speed and Cost of a Model Call',
     lessons: [
-      { slug: 'gpu-memory-math', title: 'GPU Memory Math' },
+      { slug: 'gpu-memory-math', title: 'Will It Fit? GPU Memory and the KV Cache' },
       { slug: 'prefill-decode', title: 'Prefill vs Decode: TTFT and TPOT' },
-      { slug: 'kv-cache', title: 'The KV Cache' },
       { slug: 'batching-throughput', title: 'Batching and Throughput' },
-      { slug: 'prompt-caching', title: 'Prompt Caching: Mechanics and Economics' },
+      { slug: 'prompt-caching', title: 'Prompt Caching and Prompt Layout' },
       { slug: 'quantization-small-models', title: 'Quantization and Small Models' },
       { slug: 'self-host-vs-api', title: 'Self-host vs API' },
     ],
   },
   {
     slug: 'ai/a3-llm-apis',
-    title: 'LLM APIs and Integration',
+    title: 'Calling Models from Your App',
     lessons: [
       { slug: 'api-anatomy', title: 'Anatomy of an LLM API Call' },
       { slug: 'streaming', title: 'Streaming Responses' },
@@ -59,20 +51,19 @@ export const aiSyllabus: ModuleOutline[] = [
   },
   {
     slug: 'ai/a4-context',
-    title: 'Context Engineering',
+    title: 'Prompts and Context',
     lessons: [
       { slug: 'prompts-as-code', title: 'Prompts as Versioned Code' },
       { slug: 'few-shot-examples', title: 'Few-shot Examples' },
       { slug: 'context-budgeting', title: 'Context Window Budgeting' },
       { slug: 'compaction', title: 'Compaction of Long Conversations' },
-      { slug: 'cache-friendly-layout', title: 'Cache-friendly Prompt Layout' },
       { slug: 'long-documents', title: 'Long-document Strategies' },
       { slug: 'reasoning-budgets', title: 'Reasoning Models and Thinking Budgets' },
     ],
   },
   {
     slug: 'ai/a5-rag',
-    title: 'Retrieval and RAG',
+    title: 'Search and Retrieval (RAG)',
     lessons: [
       { slug: 'embedding-models', title: 'Choosing Embedding Models' },
       { slug: 'ann-indexes', title: 'ANN Indexes and Billion-Scale Search' },
@@ -88,7 +79,7 @@ export const aiSyllabus: ModuleOutline[] = [
   },
   {
     slug: 'ai/a6-agents',
-    title: 'Agent Foundations',
+    title: 'How Agents Work',
     lessons: [
       { slug: 'agent-loop', title: 'The Agent Loop' },
       { slug: 'workflows-vs-agents', title: 'Workflows vs Agents' },
@@ -106,7 +97,7 @@ export const aiSyllabus: ModuleOutline[] = [
   },
   {
     slug: 'ai/a7-agents-prod',
-    title: 'Agents in Production',
+    title: 'Running Agents Reliably',
     lessons: [
       { slug: 'durable-graph-runtime', title: 'Durable Execution and the Graph Runtime' },
       { slug: 'loop-control', title: 'Loop Control and Stopping' },
@@ -122,7 +113,7 @@ export const aiSyllabus: ModuleOutline[] = [
   },
   {
     slug: 'ai/a8-evals',
-    title: 'Evals',
+    title: 'Measuring Quality (Evals)',
     lessons: [
       { slug: 'eval-driven-design', title: 'Eval-Driven Design' },
       { slug: 'error-analysis', title: 'Error Analysis' },
@@ -133,37 +124,61 @@ export const aiSyllabus: ModuleOutline[] = [
       { slug: 'online-evals-ab', title: 'Online Evals and A/B for LLM Features' },
       { slug: 'rollout', title: 'Shadow, Canary, and Rollback' },
       { slug: 'feedback-flywheel', title: 'The Feedback Flywheel' },
+      { slug: 'prompt-optimization', title: 'Prompt Optimization as Search', folder: 'ai/a15-craft' },
+      { slug: 'reading-benchmarks', title: 'Reading Benchmarks Without Being Fooled', folder: 'ai/a15-craft' },
     ],
   },
   {
     slug: 'ai/a9-llmops',
-    title: 'Observability and LLMOps',
+    title: 'Operating AI in Production',
     lessons: [
       { slug: 'tracing', title: 'Tracing and Observability' },
       { slug: 'cost-engineering', title: 'Cost Engineering' },
       { slug: 'versioning', title: 'Model and Prompt Versioning' },
-      { slug: 'guardrails-pipeline', title: 'The Guardrails Pipeline and Output Checks' },
+      { slug: 'model-migration', title: 'Model Migration Playbook', folder: 'ai/a15-craft' },
       { slug: 'provider-failover', title: 'Provider and Region Failover' },
+      { slug: 'debugging-model-behavior', title: 'Debugging Model Behavior', folder: 'ai/a15-craft' },
       { slug: 'incident-response', title: 'Incident Response for Model Regressions' },
       { slug: 'llm-dashboards', title: 'Dashboards and Alerts for LLM Systems' },
     ],
   },
   {
     slug: 'ai/a10-safety',
-    title: 'Safety and Security',
+    title: 'Security and Guardrails',
     lessons: [
       { slug: 'threat-model', title: 'Threat Model for Agents' },
       { slug: 'prompt-injection', title: 'Prompt Injection, Direct and Indirect (via Tools)' },
       { slug: 'lethal-trifecta', title: 'The Lethal Trifecta and Exfiltration' },
       { slug: 'tool-permissions', title: 'Tool Permissions and Least Privilege' },
+      { slug: 'guardrails-pipeline', title: 'The Guardrails Pipeline and Output Checks', folder: 'ai/a9-llmops' },
       { slug: 'pii-privacy', title: 'PII and Data Handling' },
       { slug: 'jailbreaks-redteam', title: 'Jailbreaks and Red-Teaming' },
       { slug: 'owasp-llm10', title: 'OWASP LLM Top 10 as a Design Checklist' },
     ],
   },
   {
+    slug: 'ai/a13-cases',
+    title: 'Real Systems: Designs and Teardowns',
+    lessons: [
+      { slug: 'llm-gateway', title: 'LLM Gateway' },
+      { slug: 'chatgpt-assistant', title: 'ChatGPT-style Assistant' },
+      { slug: 'enterprise-rag', title: 'Enterprise RAG over Company Docs with Permissions' },
+      { slug: 'support-agent', title: 'Customer Support Agent' },
+      { slug: 'text-to-sql', title: 'Text-to-SQL Analytics Agent' },
+      { slug: 'coding-agent', title: 'AI Coding Agent' },
+      { slug: 'deep-research', title: 'Deep Research Agent' },
+      { slug: 'agent-platform', title: 'Multi-tenant Agent Platform (MCP Marketplace, Per-tenant Tools and Auth)' },
+      { slug: 'characterai-inference', title: 'Character.AI Inference', folder: 'ai/a14-wild' },
+      { slug: 'cursor', title: 'Cursor Codebase Indexing and Instant Apply', folder: 'ai/a14-wild' },
+      { slug: 'perplexity-vespa', title: 'Perplexity on Vespa', folder: 'ai/a14-wild' },
+      { slug: 'linkedin-genai', title: 'LinkedIn GenAI Product', folder: 'ai/a14-wild' },
+      { slug: 'claude-agent-sdk', title: 'Claude Agent SDK: The Agent Loop', folder: 'ai/a14-wild' },
+      { slug: 'shopify-sidekick', title: 'Shopify Sidekick', folder: 'ai/a14-wild' },
+    ],
+  },
+  {
     slug: 'ai/a11-finetuning',
-    title: 'Fine-tuning and Post-training',
+    title: 'Fine-tuning a Model',
     lessons: [
       { slug: 'when-to-finetune', title: 'When to Fine-tune' },
       { slug: 'sft-lora', title: 'SFT and LoRA' },
@@ -175,7 +190,7 @@ export const aiSyllabus: ModuleOutline[] = [
   },
   {
     slug: 'ai/a12-multimodal',
-    title: 'Multimodal and Voice',
+    title: 'Voice, Image, and Video',
     lessons: [
       { slug: 'vlms', title: 'Vision Encoders and VLMs' },
       { slug: 'speech-pipeline', title: 'Speech Pipeline and Voice Agent Latency Budget' },
@@ -184,49 +199,12 @@ export const aiSyllabus: ModuleOutline[] = [
       { slug: 'media-evals', title: 'Evals for Generated Images' },
       { slug: 'video-evals', title: 'Evals for Generated Video' },
       { slug: 'voice-evals', title: 'Evals for Voice Agents' },
-    ],
-  },
-  {
-    slug: 'ai/a13-cases',
-    title: 'Case Studies',
-    lessons: [
-      { slug: 'llm-gateway', title: 'LLM Gateway' },
-      { slug: 'chatgpt-assistant', title: 'ChatGPT-style Assistant' },
-      { slug: 'enterprise-rag', title: 'Enterprise RAG over Company Docs with Permissions' },
-      { slug: 'support-agent', title: 'Customer Support Agent' },
-      { slug: 'text-to-sql', title: 'Text-to-SQL Analytics Agent' },
-      { slug: 'coding-agent', title: 'AI Coding Agent' },
-      { slug: 'deep-research', title: 'Deep Research Agent' },
-      { slug: 'voice-agent', title: 'Voice Agent' },
-      { slug: 'agent-platform', title: 'Multi-tenant Agent Platform (MCP Marketplace, Per-tenant Tools and Auth)' },
-    ],
-  },
-  {
-    slug: 'ai/a14-wild',
-    title: 'In the Wild',
-    lessons: [
-      { slug: 'characterai-inference', title: 'Character.AI Inference' },
-      { slug: 'cursor', title: 'Cursor Codebase Indexing and Instant Apply' },
-      { slug: 'perplexity-vespa', title: 'Perplexity on Vespa' },
-      { slug: 'linkedin-genai', title: 'LinkedIn GenAI Product' },
-      { slug: 'claude-agent-sdk', title: 'Claude Agent SDK: The Agent Loop' },
-      { slug: 'shopify-sidekick', title: 'Shopify Sidekick' },
-    ],
-  },
-  {
-    slug: 'ai/a15-craft',
-    title: "The AI Engineer's Craft",
-    lessons: [
-      { slug: 'driving-coding-agents', title: 'Driving Coding Agents' },
-      { slug: 'prompt-optimization', title: 'Prompt Optimization as Search' },
-      { slug: 'model-migration', title: 'Model Migration Playbook' },
-      { slug: 'debugging-model-behavior', title: 'Debugging Model Behavior' },
-      { slug: 'reading-benchmarks', title: 'Reading Benchmarks Without Being Fooled' },
+      { slug: 'voice-agent', title: 'Case: Voice Agent', folder: 'ai/a13-cases' },
     ],
   },
   {
     slug: 'ai/e1-classic-ml',
-    title: 'Classic ML Systems',
+    title: 'Recommendations, Ads, and Fraud (Classic ML)',
     lessons: [
       { slug: 'problem-framing', title: 'From Business Goal to ML Objective' },
       { slug: 'data-labels', title: 'Data and Labels' },
@@ -245,8 +223,9 @@ export const aiSyllabus: ModuleOutline[] = [
   },
   {
     slug: 'ai/e2-training',
-    title: 'Training at Scale',
+    title: 'Training Large Models',
     lessons: [
+      { slug: 'scaling-laws', title: 'Scaling Laws and Model Choice' },
       { slug: 'data-pipelines', title: 'Data Pipelines and Data Quality' },
       { slug: 'memory-per-parameter', title: 'Memory Per Parameter' },
       { slug: 'data-parallel-zero', title: 'Data Parallelism, ZeRO, and FSDP' },
@@ -258,7 +237,7 @@ export const aiSyllabus: ModuleOutline[] = [
   },
   {
     slug: 'ai/e3-inference-deep',
-    title: 'Inference Systems Deep Dive',
+    title: 'Inside an Inference Server',
     lessons: [
       { slug: 'continuous-batching', title: 'Continuous Batching Internals' },
       { slug: 'paged-attention', title: 'PagedAttention' },

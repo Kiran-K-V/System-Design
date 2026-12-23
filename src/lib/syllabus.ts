@@ -1,9 +1,11 @@
 // Single source of truth for lesson order and titles.
-// A lesson id is "<module.slug>/<lesson.slug>" and matches the MDX path under src/content/lessons.
+// A lesson id is "<module.slug>/<lesson.slug>" (or "<lesson.folder>/<lesson.slug>") and matches the MDX path under src/content/lessons.
 
 export interface LessonOutline {
   slug: string;
   title: string;
+  /** Folder of the lesson file when it is not the module slug. Keeps the id stable after a move between modules. */
+  folder?: string;
   /** Ids of lessons in the other track that this lesson builds on. Not filled in Phase 0. */
   crossRequires?: string[];
 }
@@ -241,7 +243,8 @@ export const syllabus: ModuleOutline[] = [
     slug: '13-building-with-ai',
     title: 'Building Systems with AI',
     lessons: [
-      { slug: 'ai-in-the-design-loop', title: 'AI in the Design Loop', crossRequires: ['ai/a15-craft/driving-coding-agents'] },
+      { slug: 'driving-coding-agents', title: 'Driving Coding Agents', crossRequires: ['ai/a6-agents/agent-loop', 'ai/a13-cases/coding-agent'] },
+      { slug: 'ai-in-the-design-loop', title: 'AI in the Design Loop' },
       { slug: 'contracts-first', title: 'Contracts Before Code' },
       { slug: 'ai-code-failure-modes', title: 'How AI Backend Code Breaks' },
       { slug: 'ai-code-security', title: 'Security of AI-Written Code' },
@@ -298,7 +301,7 @@ export function buildSyllabus(
       label,
       track,
       lessons: m.lessons.map((l, li) => {
-        const id = `${m.slug}/${l.slug}`;
+        const id = `${l.folder ?? m.slug}/${l.slug}`;
         const lesson: SyllabusLesson = {
           id,
           title: l.title,

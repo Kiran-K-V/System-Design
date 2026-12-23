@@ -41,7 +41,7 @@ const steps: Step[] = [
   },
   {
     caption:
-      'SRAM (static RAM) is tiny, fast memory inside the chip. Data is pulled in small tiles, used, and dropped. Its size and speed are not in our sources, so we draw it small and unlabeled. Kernel design (such as FlashAttention) is about keeping tiles here.',
+      'SRAM (static RAM) is tiny, fast memory inside the chip. Data is pulled in small tiles, used, and dropped. The drawing is not to scale. Kernel design (such as FlashAttention) is about keeping tiles here.',
     active: 2,
     readout: 'tiles pass through; size not sourced',
   },

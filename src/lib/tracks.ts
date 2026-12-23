@@ -11,8 +11,8 @@ export interface Part {
   can: string[];
   /** The gap the next part fills. On the last part, what to do after the track. */
   next: string;
-  /** Not needed for the core path. The track home shows an "optional" tag and a muted line. */
-  optional?: boolean;
+  /** Set when the part is not on the core path. Says who needs it. The track home shows it next to an "optional" tag. */
+  optional?: string;
 }
 
 export interface Track {
@@ -81,28 +81,25 @@ export const tracks: Record<TrackId, Track> = {
     outline: aiSyllabus,
     numberPrefix: '',
     parts: [
-      { title: 'Foundations', modules: [0, 1, 2],
+      { title: 'Foundations', modules: [0, 1],
         can: ['Explain what a model does from tokens to output.', 'Say why it hallucinates and what the context window costs.', 'Estimate GPU memory, latency and cost for a model call on paper.'],
         next: 'Call models from your code, and give them the right context.' },
-      { title: 'Building with models', modules: [3, 4, 5],
+      { title: 'Building with models', modules: [2, 3, 4],
         can: ['Wire an LLM API with streaming, structured output, tools, retries and cost metering.', 'Budget the context window and lay out a cache-friendly prompt.', 'Build retrieval that finds the right chunk, with permissions.'],
         next: 'Let the model act: loops, tools and graphs.' },
-      { title: 'Agents', modules: [6, 7],
+      { title: 'Agents', modules: [5, 6],
         can: ['Draw an agent as a graph with state, tools and an exit rule.', 'Stop a runaway loop with budgets, and resume a run after a crash.', 'Add approvals, sandboxes and per-user auth to an agent.'],
         next: 'Prove it works, and keep it working.' },
-      { title: 'Quality and trust', modules: [8, 9, 10],
-        can: ['Build an eval set and grade agent trajectories.', 'Trace, cost and roll back a model or prompt change.', 'Threat-model prompt injection and lock down tools.'],
-        next: 'Tune the model, and add media and voice.' },
-      { title: 'Customization and media', modules: [11, 12],
-        can: ['Choose between prompting, RAG and fine-tuning.', 'Explain SFT, LoRA, preference tuning and reinforcement fine-tuning.', 'Budget latency for a voice or image pipeline.'],
+      { title: 'Quality and trust', modules: [7, 8, 9],
+        can: ['Build an eval set, grade agent runs, and read a benchmark with doubt.', 'Trace, cost, debug and roll back a model or prompt change.', 'Threat-model prompt injection and lock down tools.'],
         next: 'Full designs end to end.' },
-      { title: 'Practice', modules: [13, 14],
+      { title: 'Real systems', modules: [10],
         can: ['Drive a full agent design from goal to evals.', 'Price and budget a case with live numbers.', 'Compare your design with how real teams built it.'],
-        next: 'Sharpen the daily skills that make you fast.' },
-      { title: 'Craft', modules: [15],
-        can: ['Drive coding agents with plans, specs and verify loops.', 'Tune prompts against an eval set, and move to a new model safely.', 'Debug a bad output, and read a benchmark with doubt.'],
-        next: 'Ship something small and measure it. That is the real test.' },
-      { title: 'Electives', modules: [16, 17, 18], optional: true,
+        next: 'Ship something small and measure it. That is the real test. The parts below are optional.' },
+      { title: 'Fine-tuning and media', modules: [11, 12], optional: 'For products that need a tuned model, voice, images or video.',
+        can: ['Choose between prompting, RAG and fine-tuning.', 'Explain SFT, LoRA, preference tuning and reinforcement fine-tuning.', 'Budget latency for a voice or image pipeline.'],
+        next: 'The machinery below the model API.' },
+      { title: 'ML infrastructure', modules: [13, 14, 15], optional: 'For ML infrastructure roles.',
         can: ['Design a feature store, a ranking cascade and a fraud scorer.', 'Plan a training run across many GPUs.', 'Explain PagedAttention, speculative decoding and prefill/decode splits.'],
         next: 'Go deeper in the area your role needs.' },
     ],
@@ -111,7 +108,7 @@ export const tracks: Record<TrackId, Track> = {
       'Build retrieval that finds the right page.',
       'Ship an agent you can evaluate and trust.',
     ],
-    levels: [2, 8],
+    levels: [1, 7],
   },
 };
 

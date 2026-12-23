@@ -1,5 +1,5 @@
 ---
-summary: 'A call has two phases. Prefill reads the whole prompt at once and is limited by compute. Decode makes one token per pass and is limited by memory bandwidth. See why decode has a floor set by weight bytes and bandwidth, and measure with MBU, not GPU utilization.'
+summary: 'A call has two phases. Prefill reads the whole prompt at once and is limited by math. Decode writes one token at a time and is limited by how fast memory delivers the weights. Each phase has its own delay, its own limit, and its own fixes.'
 requires: ['ai/a2-inference-cost/gpu-memory-math', 'ai/a1-model-function/attention-cost']
 ---
 
@@ -10,89 +10,77 @@ import Ai2PdRoof from '../../../../components/anim/lessons/Ai2PdRoof.tsx';
 
 ## The problem
 
-You test one model two ways. A 20,000-token document with a one-line answer takes a second before anything appears, then it is done. A one-line question with a 1,000-word answer starts at once, then streams for half a minute. Same model, same GPUs (chips that do many calculations at once). Why do the two feel so different?
+You test one model in two ways. A 20,000-token document with a one-line answer shows nothing for a second, then it is done. A one-line question with a 1,000-word answer starts at once, then streams for half a minute. It is the same model on the same GPUs, the chips that run it. Why do the two feel so different?
 
-Because a call is two jobs with different limits. If you tune one and measure the other, you waste money. This lesson separates them and gives you a number for each.
+A call is two jobs with different limits. If you tune one and measure the other, you waste money.
 
-## Naive solution: "latency is cost per token times tokens"
+## Naive solution: one speed for every token
 
-[The Transformer Forward Pass lesson](/learn/ai/a1-model-function/forward-pass/) gave one cost per token: about 2N FLOPs (floating-point operations, the count of arithmetic steps). A single number per token predicts that a 20,000-token prompt and a 20,000-token answer cost the same. They do not. The prompt tokens go through the model **together**. The answer tokens go through **one at a time**. The reason is that each one depends on the one before it ([sampling and decoding](/learn/ai/a1-model-function/sampling-decoding/)).
+A simple model says that each token costs the same. Then a 20,000-token prompt and a 20,000-token answer would take the same time. They do not. The prompt tokens go through the model **together**. The answer tokens go through **one at a time**, because each one depends on the one before it.
 
-## The mechanism: two phases, two ceilings
+## The mechanism: two phases
 
-- **Prefill**: the model reads the whole prompt in one pass and produces the first output token. The time until you see that token is **TTFT** (time to first token).
-- **Decode**: the model makes the rest of the tokens, one per pass. The average gap between tokens is **TPOT** (time per output token).
+- **Prefill** reads the whole prompt in one pass and produces the first answer token. The user's wait until that token is **TTFT** (time to first token).
+- **Decode** writes the rest, one token per pass. The gap between tokens is **TPOT** (time per output token).
 
-Databricks states the total: latency = TTFT + TPOT x number of output tokens. A TPOT of 100 ms is 10 tokens per second for that user. For a backend engineer, TTFT is time to first byte, and TPOT is the pace of a streamed response.
+Total time is TTFT, plus TPOT for each output token. For a backend engineer, TTFT is time to first byte, and TPOT is the pace of a streamed response.
 
-A GPU kernel can hit one of two ceilings. The **compute ceiling** is peak FLOP/s. The **memory ceiling** is how fast bytes arrive from HBM (high-bandwidth memory, the fast memory on a GPU). Which one binds depends on **arithmetic intensity**: FLOPs of work per byte moved. The **ridge point** is the intensity where the two ceilings meet: peak FLOP/s divided by bandwidth.
+Picture a kitchen. Prefill is one delivery of ingredients for a banquet: the truck comes once, and the cooks are busy for hours. Decode is one truck for each dish: the cooks wait for the truck every time.
 
-An H100 is a 2022 NVIDIA data-center GPU, BF16 is bfloat16 (a 16-bit number format), and TFLOPS means trillions of floating-point operations per second. For an H100 SXM in BF16, dense: 989 TFLOPS / 3.35 TB/s = **295 FLOPs per byte**. ([GPU Memory Math](/learn/ai/a2-inference-cost/gpu-memory-math/) explained why 989 and not 1,979.)
+### Two ceilings
 
-Now the intensity of a transformer pass. Each weight is a 2-byte value. It is read from HBM once per pass. It does 2 FLOPs (a multiply and an add) for every token in that pass.
+A GPU can hit one of two ceilings. The **compute ceiling** is how much math it can do per second. The **memory ceiling** is how fast its memory delivers bytes. Which one you hit depends on how much math each byte brings.
 
-So intensity is about the number of tokens that share one read of the weights. In **decode** that is the batch size: one token from each request. At batch 1, intensity is about 1, far below the ridge. In **prefill** it is the prompt length. A prompt of a couple of thousand tokens sits far above the ridge. Watch the dot move.
+In every pass, the GPU reads every weight from its large memory, **HBM** (high bandwidth memory), once. Each weight then does a little math for each token in the pass.
+
+- In **prefill**, thousands of prompt tokens share one read. There is a lot of math per byte, so math is the limit. Prefill is **compute-bound**.
+- In **decode**, one user has one token in the pass. There is almost no math per byte, so the math units wait. Decode is **memory-bound**.
+
+The chart below is a **roofline**. The sloped part is the memory ceiling, and the flat part is the compute ceiling. They meet at the **ridge**. On an H100, a common NVIDIA data-center GPU, the ridge is near 300 tokens per read. **BF16** in the title is a way to store a number in 2 bytes.
 
 <Ai2PdRoof client:visible />
 
-The consequence: decode is **memory-bound**, prefill is **compute-bound**. A prompt shorter than the ridge (a few hundred tokens) is still on the slope. The attention term and the KV cache (key-value cache, the saved attention data for tokens the model has already read) reads move the real ridge. So treat 295 as a first estimate. The roofline here is our model, in the style Databricks describes.
+### The floor under decode
 
-### The decode floor
+Each decode step reads all the weights. So a step cannot be faster than the weight bytes divided by the memory speed of the GPUs that hold them. For a 70B model on two H100s, that is a few tens of milliseconds per token. No faster math unit changes it.
 
-Every decode step reads all the weights once. When several GPUs share the model (tensor parallel, [GPU Memory Math](/learn/ai/a2-inference-cost/gpu-memory-math/)), each reads its own slice in parallel. So the step time has a floor: the weight bytes divided by the total memory bandwidth of the GPUs that hold them.
+When several GPUs share a model, each reads only its own slice, and all read at the same time. So more GPUs lower the floor. This is a floor and not a forecast. Real steps also read the KV cache, the saved attention data for each user, and swap data between GPUs.
 
-This is a floor, not a forecast. The real step also reads the KV cache and talks over NVLink (NVIDIA's fast link between GPUs). For a 70B model in BF16 (~140 GB), the floor is a few tens of milliseconds per token on two H100s. Adding GPUs lowers the floor, because each one reads less. A GPU with faster memory lowers it too.
+### What makes the first token slow
 
-A common mistake is to divide the whole weight size by the bandwidth of one GPU. That assumes the model sits on one GPU, which a 70B BF16 model cannot do. Use the number of GPUs that actually holds it.
+Prefill does work for every prompt token, so TTFT grows with prompt length. For very long prompts it grows faster than a straight line, because attention compares tokens with each other. A prompt of a couple of thousand tokens takes roughly a tenth of a second on a large model at best. A busy server adds waiting time on top.
 
-### The TTFT floor
+## Measure the right thing
 
-Prefill does work for every prompt token, plus the attention score work from [the Attention and Its Cost lesson](/learn/ai/a1-model-function/attention-cost/), which grows with the square of the prompt. So TTFT grows with prompt length, and faster than a straight line for very long prompts. The floor for a 2,000-token prompt on a 70B model is on the order of ~0.1 s (our estimate). Real servers reach a fraction of peak, so TTFT is longer.
-With a short prompt and a long answer, decode takes almost all the time. This is why output length drives latency: the Databricks guide says so too. To speed up a slow answer, first ask for fewer output tokens.
-
-## Measuring: MFU and MBU, not "utilization"
-
-NVIDIA's own docs define the GPU percentage in nvidia-smi. It is the percent of time over the sample period during which one or more kernels was executing. It does not say how much of the math units or the memory bandwidth the kernel used. A decode loop keeps a kernel running all the time. So it reads near 100% while it wastes most of the chip.
+The GPU percentage in `nvidia-smi`, NVIDIA's status tool, is easy to misread. It is the share of time in which some program ran on the GPU. It says nothing about how much of the chip that program used. A decode loop shows near 100% while the math units sit almost idle.
 
 Two better numbers:
 
-- **MFU** (model FLOPs utilization): achieved FLOP/s over peak FLOP/s. Good for prefill and training. Llama 3 405B pre-training reached 38 to 43 percent on H100s (41% at 16K GPUs). That is training, not serving.
-- **MBU** (model bandwidth utilization): achieved bytes/s over peak bytes/s. Here, bytes are weights plus KV cache per step, divided by TPOT. Databricks' example: a 7B BF16 model at 14 ms TPOT moves 14 GB in 14 ms. That is 1 TB/s, so 50% of a 2 TB/s GPU. Good for decode.
+- **MFU** (model FLOPs utilization) is the math done divided by the peak math. Use it for prefill and training.
+- **MBU** (model bandwidth utilization) is the bytes moved divided by the peak bytes the memory can move. Use it for decode.
 
-At batch 1, decode MFU is tiny by design. Judge decode by MBU.
-
-## Numbers
-
-| Fact | Takeaway | Source |
-|---|---|---|
-| H100 ridge point, BF16 dense | About 295 FLOPs/byte | Derived: peak FLOPs over bandwidth |
-| Decode floor | Weight bytes over total GPU bandwidth | Derived |
-| TTFT floor | Grows with prompt length | Derived, with attention |
-| TPOT of 100 ms | 10 tokens/s per user | Databricks |
-| Llama 3 405B training MFU | 38 to 43% | Llama 3 paper |
+For one user, decode MFU is tiny by design. Judge decode by MBU.
 
 ## Trade-offs
 
 | Lever | You gain | You pay | Choose when |
 |---|---|---|---|
-| Shorter prompt | Lower TTFT, cheaper prefill | Less context for the model | Long inputs dominate TTFT |
-| Fewer output tokens | Lower total latency | Shorter answers | Answers are long (decode dominates) |
-| More GPUs per replica | Lower TPOT floor, more KV room | Cost, link traffic | One user needs speed |
-| Higher batch | More tokens/s per GPU | Higher TPOT per user ([Batching and Throughput](/learn/ai/a2-inference-cost/batching-throughput/)) | You serve many users |
-| Lower precision | Fewer bytes per step, so lower TPOT | Quality risk ([Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/)) | Decode is the limit |
+| Shorter prompt | Lower TTFT, cheaper prefill | Less context for the model | Long inputs dominate the wait |
+| Fewer output tokens | Lower total time | Shorter answers | Answers are long |
+| More GPUs per copy of the model | Lower TPOT floor, more KV room | Cost, traffic between GPUs | One user needs speed |
+| More users per step | More tokens per second per GPU | Higher TPOT for each user | You serve many users |
+| Lower precision | Fewer bytes per step, so lower TPOT | Quality risk | Decode is the limit |
+
+[Batching and Throughput](/learn/ai/a2-inference-cost/batching-throughput/) covers the fourth lever, and [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) covers the last.
 
 ## Interview lens
 
 <Callout type="tip">
-Split every latency answer into the two phases: "TTFT is prefill, compute-bound, grows with prompt length. TPOT is decode, memory-bound, set by weight bytes over bandwidth. For 70B on two H100s, that is a few tens of ms per token. So a long answer takes seconds, however short the prompt." Then say which phase you would shorten first.
+Split every latency answer in two: "TTFT is prefill. It is compute-bound and grows with the prompt. TPOT is decode. It is memory-bound, and its floor is the weight bytes over the memory speed. So a long answer takes seconds, however short the prompt is." Then say which phase you would shorten first.
 </Callout>
 
 <Callout type="mistake">
-Do not quote GPU utilization as evidence that a deployment is efficient. Do not say "the GPU is the bottleneck" without naming compute or memory bandwidth. Do not divide the weight size by one GPU's bandwidth when the weights are split over several.
-</Callout>
-
-<Callout type="deep" title="Why a bigger batch does not slow the step much">
-At batch 1, a step takes about the weight bytes over the total bandwidth, whatever the batch is. This holds as long as compute stays below the roof. Going from 1 to 16 tokens per step adds a little KV reading and some math. But the time does not grow 16 times. That is why batching raises throughput nearly for free, until the ridge or the KV cache stops it. The [Batching and Throughput](/learn/ai/a2-inference-cost/batching-throughput/) lesson builds on this.
+Do not use the GPU percentage as proof that a deployment is efficient. Do not say "the GPU is the bottleneck" without naming math or memory speed. When the weights are split over several GPUs, do not divide all of them by the speed of one.
 </Callout>
 
 ## Check yourself
@@ -199,5 +187,4 @@ At batch 1, a step takes about the weight bytes over the total bandwidth, whatev
 
 - [Databricks, LLM Inference Performance Engineering: Best Practices](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices): TTFT, TPOT, MBU, and the batch-size data.
 - [nvidia-smi documentation](https://docs.nvidia.com/deploy/nvidia-smi/index.html): the definition of the utilization counters.
-- [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783): training MFU in section 3.3.2.
 - [NVIDIA H100 Tensor Core GPU](https://www.nvidia.com/en-us/data-center/h100/): bandwidth and the "with sparsity" labels.

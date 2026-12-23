@@ -30,7 +30,7 @@ const steps: Step[] = [
   { caption: 'Row 3. The wrong answers all quote old or invented policy. The model lacks the facts, so this is a yes. Add retrieval: fetch the policy text and put it in the prompt.', path: ['n', 'n', 'y'], active: -1 },
   { caption: 'Re-run the eval after every change. With retrieval the score is 93% (illustrative). The bar is met. Stop here. Rows 4 and 5 cost more and are not needed.', path: ['n', 'n', 'y'], active: -1 },
   { caption: 'A different team: answers are correct but must be strict JSON in a house style that long prompts cannot hold. Rows 1 to 3 are no. Row 4 is yes: fine-tune for behavior and format, not for facts.', path: ['n', 'n', 'n', 'y'], active: -1 },
-  { caption: 'A third team: 20 billion tokens per month, and the data may not leave their network. Rows 1 to 4 are no, row 5 is yes: self-host. The calculator below shows where the cost crossover sits.', path: ['n', 'n', 'n', 'n', 'y'], active: -1 },
+  { caption: 'A third team: 20 billion tokens per month, and the data may not leave their network. Rows 1 to 4 are no, row 5 is yes: self-host.', path: ['n', 'n', 'n', 'n', 'y'], active: -1 },
 ];
 
 const QX = 190;

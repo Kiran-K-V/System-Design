@@ -4,11 +4,11 @@ Read `design/NEXT_LESSONS.md` first. Every rule there applies (lesson contract, 
 
 ## 1. Where things go
 
-- Lesson path: `src/content/lessons/ai/<module-slug>/<lesson-slug>.mdx`. Module and lesson slugs come from `src/lib/ai-syllabus.ts`. Do not rename them.
+- Lesson path: `src/content/lessons/ai/<module-slug>/<lesson-slug>.mdx`. Module and lesson slugs come from `src/lib/ai-syllabus.ts`. If a lesson has a `folder` there, its file is in that folder. Do not rename them.
 - Lesson id: `ai/<module-slug>/<lesson-slug>`, for example `ai/a1-model-function/tokens`.
 - Imports are one level deeper than backend lessons: `../../../../components/lesson/Quiz.tsx`, `../../../../components/anim/lessons/<Name>.tsx`.
 - Components: `src/components/anim/lessons/Ai<module><Name>.tsx`, for example `Ai1BpeMerge.tsx`, `Ai0MethodFlow.tsx`. The prefix stops collisions between parallel writers.
-- Elective modules (optional, last in the track) use ids `ai/e1-classic-ml/<lesson>`, `ai/e2-training/<lesson>`, `ai/e3-inference-deep/<lesson>`. They display as E1, E1.3 (the `label` field in `ai-syllabus.ts`), not A15. A core lesson (A0 to A14) must not require an elective lesson. The build fails if it does. Write a pointer to an elective as plain text, for example "elective E3.4".
+- Elective modules (optional, last in the track) use ids `ai/e1-classic-ml/<lesson>`, `ai/e2-training/<lesson>`, `ai/e3-inference-deep/<lesson>`. On the site they are modules 13 to 15. Fine-tuning (11) and voice, image and video (12) are optional too. A core lesson (site modules 0 to 10) must not require an elective lesson. The build fails if it does. Point to an optional lesson with a link and its title, never a number.
 - The lesson spec (Write, Animate, Prove it, sources) for each lesson is in `AI_SYSTEM_DESIGN_PLAN.md` section 3. Follow it. You may improve an animation idea; do not drop the topic list.
 
 ## 2. Links and requires
@@ -16,7 +16,7 @@ Read `design/NEXT_LESSONS.md` first. Every rule there applies (lesson contract, 
 - AI lesson URL: `/learn/ai/<id without the ai/ prefix>/`. Example: `/learn/ai/a1-model-function/tokens/`.
 - Backend lesson URL: `/learn/backend/<id>/`. Example: `/learn/backend/01-one-machine/latency-numbers/`. Do not use the old `/learn/<id>/` form.
 - `requires` takes full ids. An AI lesson may require a backend lesson (`'01-one-machine/estimation'`) or an earlier AI lesson (`'ai/a0-orientation/ai-design-method'`). Only earlier lessons; the build checks it.
-- Never link forward to an unwritten lesson. Write "lesson A5.1" as plain text.
+- Never link forward to an unwritten lesson. Write its title as plain text, never a lesson number.
 
 ## 3. Overlap with the backend track
 

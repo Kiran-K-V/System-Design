@@ -27,7 +27,7 @@ Read `design/NEXT_LESSONS.md` and `design/AI_LESSONS.md` first. Every rule there
 | A15.2 prompt-optimization | `a4-context/prompts-as-code.mdx`, `a4-context/few-shot-examples.mdx`, `a8-evals/golden-sets.mdx`, `a11-finetuning/reinforcement-finetuning.mdx` (for the GEPA vs RL contrast) |
 | A15.3 model-migration | `a9-llmops/versioning.mdx` (already covers pinned IDs, drift study, format sensitivity, retirement deadlines; do not repeat those field notes), `a8-evals/rollout.mdx`, `a8-evals/online-evals-ab.mdx` |
 | A15.4 debugging-model-behavior | `a1-model-function/tokens.mdx`, `a1-model-function/sampling-decoding.mdx`, `a0-orientation/probabilistic-components.mdx` (mentions batch invariance), `a8-evals/error-analysis.mdx`, `a9-llmops/tracing.mdx` |
-| A15.5 reading-benchmarks | `a8-evals/golden-sets.mdx` (contamination, SWE-bench), `a1-model-function/scaling-laws.mdx` (model choice), `a5-rag/embedding-models.mdx` (MTEB leaderboard) |
+| A15.5 reading-benchmarks | `a8-evals/golden-sets.mdx` (contamination, SWE-bench), `a1-model-function/forward-pass.mdx` (model choice), `a5-rag/embedding-models.mdx` (MTEB leaderboard) |
 
 ## 4. Visuals
 

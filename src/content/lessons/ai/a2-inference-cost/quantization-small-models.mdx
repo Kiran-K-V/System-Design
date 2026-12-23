@@ -1,116 +1,85 @@
 ---
-summary: 'A model stores its weights as numbers. Storing each in fewer bytes (2 down to 1 or 0.5) shrinks memory and the bytes read for each token. A 70B model drops from two H100s to one. Quality loss is real and you must measure it.'
+summary: 'Storing each weight in fewer bytes shrinks memory and the bytes read for each token. A 70B model drops from two GPUs to one. The price is quality, and only your own test can tell you how much. A smaller model is the other way to save.'
 requires: ['ai/a2-inference-cost/gpu-memory-math', 'ai/a2-inference-cost/prefill-decode']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import Math from '../../../../components/lesson/Math.astro';
 import Ai2QuantWalk from '../../../../components/anim/lessons/Ai2QuantWalk.tsx';
 
 ## The problem
 
-An AI language model is a huge pile of numbers. Engineers call those numbers **weights**. The model learned them during training, and it reads them every time it answers. A "70B" model has 70 billion weights.
+A 70B model has 70 billion **weights**, the numbers it learned in training. In the usual format they take 140 GB. An H100, a common GPU for AI work, has 80 GB of memory. So you rent two, and little room is left for the KV cache, the saved attention data that each user needs ([GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/)).
 
-A GPU (graphics processing unit, a chip built to do the heavy math of AI) keeps the weights in its own memory. An H100 is a popular AI chip from NVIDIA, and it has 80 GB of memory. Most models store each weight in BF16 (a way to store a number in 16 bits, which is 2 bytes). A bit is one on/off switch, and a byte is 8 bits. So 70 billion weights times 2 bytes is about 140 GB (the [GPU Memory Math](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson).
+The weights also set the speed. In **decode**, the phase where the model writes its answer, the GPU reads every weight for each token. The math units wait for memory to deliver those bytes ([Prefill vs Decode](/learn/ai/a2-inference-cost/prefill-decode/)).
 
-That does not fit in 80 GB. So you rent two H100s, and the weights fill almost all of that memory. Little is left for the KV cache (the notes the model keeps about the text so far, so it does not redo work) and everything else.
+Fewer weight bytes would help both.
 
-The second cost is speed. Decode is the step where the model writes its answer one token at a time. A token is a small piece of text, about a word or part of one. For each token, the GPU reads every weight once.
+## Naive solution: buy more GPUs
 
-Picture a fast cook who must wait for a delivery truck before each dish. The cook is not slow. The truck is. In the same way, decode waits for memory to deliver bytes, not for arithmetic. Engineers say decode is limited by memory bandwidth, which means how many bytes per second memory can deliver (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson). TTFT is the time to first token. TPOT is the time per output token.
-
-A step cannot finish faster than the time to read the weights. Fewer bytes per weight means less to read and less to store.
-
-## First idea: buy more GPUs
-
-You can add cards. Eight H100s hold the 70B model with room to spare. Each card costs money every hour whether it is busy or not (the [Self-host vs API](/learn/ai/a2-inference-cost/self-host-vs-api/) lesson). Splitting a model across cards also adds talk between them, like a team that must pass notes before each answer.
-
-Buying cards is the right answer when you need the best quality. But it is not the only lever. The model's numbers do not have to be stored in 16 bits.
+More cards give more room and a faster read. Each one also costs money every hour, busy or not. The GPUs must also swap results at every layer. This is the right answer when quality is the limit. It is not the only lever.
 
 ## The mechanism: store fewer bits per weight
 
-Think of a ruler. A ruler with a mark every millimeter lets you write a length very exactly. A ruler with a mark every centimeter is smaller and simpler, but you must round each length to the nearest mark.
+Think of a ruler. With a mark every millimeter, you can write a length very exactly. With a mark every centimeter, the ruler is simpler, but you must round each length to the nearest mark.
 
-Models work the same way. **Quantization** means storing each weight with fewer bits and rounding it to the nearest value the format can hold. The format sets how many different values a weight can take. A 16-bit format has 65,536 values. An 8-bit format has 256. A 4-bit format has 16. A scale factor (one multiplier) stretches that small set of values over the range of the weights.
+**Quantization** does this to weights. It stores each one with fewer bits and rounds it to the nearest value that the format can hold. A **scale factor**, one multiplier for a group of weights, stretches that small set of values over the range the weights use.
 
-The names in the table below are formats. FP means floating point (a way to store numbers that can be tiny or huge). INT means integer (a way to store whole numbers). So FP16 is floating point in 16 bits, INT8 is whole numbers in 8 bits, and INT4 is whole numbers in 4 bits. FP8 is floating point in 8 bits.
+The format names say what kind of number it is and how many bits it has. **BF16** and **FP8** are floating point, which can hold very large and very small numbers. **INT8** and **INT4** are whole numbers.
 
-Memory follows directly from bytes per parameter. A parameter is another word for one weight.
-
-<Math block tex="\text{weight bytes} = \text{parameters} \times \text{bytes per parameter}" />
-
-| Precision | Bytes per parameter | Distinct values | 70B model | Fits on 80 GB cards |
+| Format | Bytes per weight | Distinct values | 70B model | On 80 GB cards |
 |---|---|---|---|---|
-| BF16 or FP16 | 2 | about 65,000 | 140 GB | 2 cards, 20 GB free |
+| BF16 | 2 | about 65,000 | 140 GB | 2 cards, 20 GB free |
 | INT8 or FP8 | 1 | 256 | 70 GB | 1 card, 10 GB free |
 | INT4 | 0.5 | 16 | 35 GB | 1 card, 45 GB free |
 
-The sizes are parameters times bytes. The "free" figures are card memory minus the weights. They count weights only. Scale factors, the temporary numbers made while the model runs, and working space take more. So the real INT4 size is a bit larger than the table says.
+The free memory is what the KV cache can use. So the INT8 row fits on one card, but it has little room for long inputs or many users.
 
-Free memory is where the KV cache lives. Each token of context adds to the KV cache (the [KV Cache](/learn/ai/a2-inference-cost/kv-cache/) lesson). Context is the text the model is reading, such as your question and the earlier chat. More free memory means room for more tokens of cache. The INT8 card runs, but it has little room for long contexts or many users. This lesson counts the KV cache at BF16. Quantizing it is a separate choice.
-
-### See the rounding
-
-Weights are ordinary numbers with decimals. Rounding them moves each one a little. Step through it with made-up weights.
+Step through the rounding with made-up weights.
 
 <Ai2QuantWalk client:visible />
 
-### Pick a model and a precision
+### Smarter ways to round
 
-1. **70B on one H100.** INT8 and INT4 fit. BF16 does not.
-2. **405B (405 billion weights).** In BF16 it needs more memory than one server with 8 GPUs holds. In INT4 it shrinks to a few cards.
-3. **Mixtral, an open model that holds 47 billion weights but uses only 13 billion for each token.** Memory follows the 47B total, not the 13B used per token (the [GPU Memory Math](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson).
+Plain rounding loses a lot at 4 bits. Better methods round with more care, and none of them trains the model again from the start.
 
-## Smarter ways to round
+- **GPTQ** rounds the weights in order and adjusts the ones that are left, to cancel the error so far.
+- **AWQ** finds the small share of weights that matter most, about 1%, and protects them.
+- **FP8** keeps floating point in 8 bits. The H100 also does FP8 math at twice its BF16 speed, so prefill, the phase that reads the prompt, gets faster too.
 
-Rounding each weight to the nearest value is the simplest method. At 4 bits it loses more than you would like. So researchers built smarter methods. Each one below comes from a research paper, and we quote only what the paper states.
+### What you gain, and what you pay
 
-- **GPTQ** rounds weights to 3 or 4 bits after the model is already trained, with no retraining. It rounded a 175B model in about 4 hours of GPU time. The authors say the accuracy loss is negligible, but the abstract gives no number.
-- **AWQ** protects the roughly 1% of weights that matter most, so they lose less in the rounding. The authors report that this greatly reduces the rounding error. They also report faster inference than the 16-bit version.
-- **FP8** keeps floating-point form in 8 bits. A paper found that 8-bit training matched 16-bit quality on the tasks it tested. NVIDIA also lists the H100's peak FP8 arithmetic speed at twice its BF16 speed. That matters most for prefill, the step where the model reads your whole prompt. Prefill is limited by arithmetic, not by memory.
+When memory is the limit, step time follows the bytes read. So the byte ratio is the best case: at most 2 times faster for 8 bits, and at most 4 times for 4 bits. Real servers get less. The GPU must turn the small values back into bigger numbers before the math, and it still reads the KV cache.
 
-### What you gain and what you do not know
+The price is quality. Rounding changes the model's output, and how much depends on the model and the task. So run your **eval**, a fixed set of questions with scored answers, at each precision. Look at the cases that matter, and not only at the average.
 
-When memory delivery is the limit, step time follows the bytes read. Going from 2 bytes to 0.5 bytes cuts the read to a quarter. So the byte ratio is the best case for the decode speedup.
+## The other way: a smaller model
 
-Real servers get less than the best case. Before the GPU does arithmetic, it must turn the small stored values back into bigger numbers. That work is called dequantization, and it costs time. The server also still reads the KV cache. Any speedup a paper reports comes from its own test setup, not yours.
+You can also start with fewer weights. A smaller model that trained longer on more data can be good enough for a narrow task. The optional [Scaling Laws and Model Choice](/learn/ai/e2-training/scaling-laws/) lesson shows why. Every saving above comes with it: less memory, fewer bytes per step, fewer GPUs.
 
-What you pay is quality. Rounding changes the model's output. **Quality loss depends on your model and task.** Run your eval at each precision (the [AI Design Method](/learn/ai/a0-orientation/ai-design-method/) lesson). An eval is a test: you ask the model many questions and score the answers. Look at the cases that matter, not only the average score.
+**Distillation** trains a small model to copy a large one, as a student learns from a teacher's answers. It fits a stable task with many examples. The optional [Distillation and Training Data](/learn/ai/a11-finetuning/distillation-data/) lesson covers it.
 
-## Small models: another way to save
-
-The other way to cut bytes is to start with fewer parameters. A model trained longer on more data can reach a good quality level at a small size (the [Scaling Laws and Model Choice](/learn/ai/a1-model-function/scaling-laws/) lesson). Its weights are fewer, so every effect above comes along. These effects are less memory, fewer bytes per step, and fewer GPUs. You can also combine the two: a quantized small model.
-
-**Distillation** trains a small model to copy a larger one. Picture a student who learns by studying a teacher's answers. DistilBERT, a small language model from 2019, was 40% smaller and 60% faster than the model it copied, and it kept most of that model's language understanding. That is an old result on a small model. So treat it as a pattern, not as a promise for today's models. The [Distillation and Training Data](/learn/ai/a11-finetuning/distillation-data/) lesson covers distillation.
-
-### Real data: Shopify
-
-Shopify runs online stores. Its engineering post describes AI that reads product listings. The post reports 40 million LLM calls and about 16 billion tokens per day. (An LLM is a large language model, the kind of AI that reads and writes text.)
-
-The team made several changes. They fine-tuned open vision models, which means they trained models that can read images further on their own examples. They applied FP8 quantization. They reused earlier work with key-value caching (the KV cache idea from above). They served the models with Triton (a program that runs models for other programs) and a pipeline built on Kafka (a tool that passes messages between programs). They also asked the model to extract only the fields they needed.
-
-Together, these changes cut the typical (median) wait from 2 seconds to 500 ms. GPU usage fell by 40%. Those figures are the company's claims about one system. The post does not split the gains between FP8 and the other changes. So we cannot say how much FP8 alone gave.
+You can combine the two. Shopify reads product listings with tuned open models in FP8, and asks for only the fields it needs. It reports that these and other changes together cut the typical wait from 2 seconds to 500 ms.
 
 ## Trade-offs
 
-| Choice | Gain | Pay | When to choose |
+| Choice | You gain | You pay | Choose when |
 |---|---|---|---|
-| BF16, more GPUs | Best quality for the model | Highest memory and GPU bill | Quality is the limit and you can afford the cards |
-| FP8 or INT8 | Half the memory, faster on supporting hardware | A small quality change to measure | Default first step for self-hosting |
-| INT4 (GPTQ, AWQ) | A quarter of the memory, one card for 70B | A larger quality change to measure, and extra checks on long inputs | Memory is the limit, and your eval still passes |
+| BF16 on more GPUs | The model's full quality | The highest GPU bill | Quality is the limit |
+| FP8 or INT8 | Half the memory, faster steps | A small quality change to measure | The default first step when you self-host |
+| INT4 | A quarter of the memory | A larger quality change to measure | Memory is the limit, and the eval still passes |
 | Smaller model | Cheaper everywhere | A lower quality cap | Narrow tasks at high volume |
-| Distilled model | Large-model behavior at small size | A training pipeline to build and own | A stable task with many examples |
+| Distilled model | Large-model behavior at a small size | A training pipeline to own | A stable task with many examples |
 
 ## Interview lens
 
 <Callout type="tip">
-Say it in words: "At BF16 a 70B model needs two H100s with almost no spare memory. At INT8 it fits on one card with a little spare. At INT4 it leaves plenty of room for the KV cache. Decode reads fewer bytes, so it speeds up by at most the byte ratio. I would pick the precision by running my eval, because quality loss depends on the model and task."
+Say it in this order: "In BF16 a 70B model needs two H100s with little spare memory. INT8 fits on one card, but with little room for the KV cache. INT4 leaves plenty. Decode speeds up by at most the byte ratio. I choose the precision by running our eval at each one."
 </Callout>
 
 <Callout type="mistake">
-Do not quote a quality loss from memory, such as "INT4 loses 1%". You have no source for your model. Do not forget the KV cache when you say "it fits". A model that fits with 10 GB free may not serve long prompts. Do not say a 4x smaller number format gives a 4x faster product. The byte ratio is the best case for decode only.
+Do not quote a quality loss from memory, such as "INT4 loses 1%". It depends on the model and the task. Do not say "it fits" before you count the KV cache. And do not promise a product that is 4 times faster because the numbers are 4 times smaller.
 </Callout>
 
 ## Check yourself

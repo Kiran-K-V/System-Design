@@ -6,6 +6,9 @@ and mentions already inside a markdown link. Usage: python3 linkify.py <repo> [-
 """
 import os, re, sys
 
+# Plan ids (A6.10) stopped matching module positions on 2026-12-23, so this map would link to wrong lessons.
+sys.exit('Retired: link lessons by title. See "Site modules" in AI_SYSTEM_DESIGN_PLAN.md.')
+
 repo = sys.argv[1]
 write = '--write' in sys.argv
 syl = open(os.path.join(repo, 'src/lib/ai-syllabus.ts')).read()

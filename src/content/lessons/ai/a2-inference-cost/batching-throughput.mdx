@@ -1,6 +1,6 @@
 ---
-summary: 'Decode is memory-bound, so many requests can share each read of the weights. Batching lifts throughput a lot while latency per user rises. Continuous batching refills a slot the moment a request finishes. See why it cuts the cost per token.'
-requires: ['ai/a2-inference-cost/kv-cache', '06-async/queues']
+summary: 'Decode waits for memory, so many requests can share each read of the weights. Batching lifts throughput and lowers the cost per token, and each user waits a little longer. Continuous batching fills a slot the moment a request finishes.'
+requires: ['ai/a2-inference-cost/prefill-decode', '06-async/queues']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -11,100 +11,75 @@ import Ai2BatTimeline from '../../../../components/anim/lessons/Ai2BatTimeline.t
 
 ## The problem
 
-[The Prefill vs Decode: TTFT and TPOT lesson](/learn/ai/a2-inference-cost/prefill-decode/) showed that one user at batch 1 uses about 0.3% of an H100's compute ceiling. An H100 is an NVIDIA data-center GPU from 2022, and a GPU is a chip that does many calculations at once. You still pay for the whole GPU, by the hour. A 70B model on two H100s serves only a few dozen tokens per second to a single user. That makes each token very expensive.
+[Prefill vs Decode](/learn/ai/a2-inference-cost/prefill-decode/) showed that one user leaves almost all of a GPU's math units idle. A GPU is the chip that runs the model, and you pay for all of it, by the hour. A large model on two GPUs gives a single user only a few dozen tokens per second. That makes each token very expensive.
 
-The same two GPUs can serve many users at nearly the same step time. This lesson shows how much, what it costs each user, and how the scheduler decides who is in the batch.
+The same two GPUs can serve many users at nearly the same pace. This lesson shows how, and what it costs each user.
 
 ## Naive solution: one request at a time
 
-Serve requests in a queue, one after another. It is simple, and each user gets the fastest possible TPOT (time per output token, how long each later token takes). But each decode step reads 140 GB of weights to produce one token, and the math units sit idle. Cost per token is at its worst. Tail latency also suffers: a request that arrives behind a long one waits for all of it.
-
-The next idea is to group requests. That is **batching**: run several requests through the model in the same pass.
+Put requests in a queue and serve them one after another. It is simple, and each user gets the fastest possible stream. But every step reads all the weights to make one token. A request that arrives behind a long one also waits for all of it.
 
 ## The mechanism: share each read of the weights
 
-Decode is memory-bound: its time is set by reading the weights, not by math. The weights sit in HBM, high-bandwidth memory, the fast memory on a GPU. A step with 1 token and a step with 16 tokens read the same 140 GB. So the extra 15 tokens are nearly free until compute or the KV cache (key-value cache, the saved attention data for tokens the model has already read) becomes the limit. The weights are read once, and every request in the batch uses them.
+**Batching** runs several requests through the model in the same pass. The weights are read once, and every request in the batch uses them. So a step for 16 users takes little longer than a step for one. It is a bus instead of 16 taxis: the trip costs about the same, and more people are on it.
 
-Databricks measured this on one A100 (a 2020 NVIDIA data-center GPU) with MPT-7B, static batching, 512 input and 64 output tokens. Throughput in requests per second is 0.9 at batch 1, 3.2 at batch 4, and 5.3 at batch 8. It is 8.0 at batch 16, 10.5 at batch 32, and 12.5 at batch 64. That is about ~14x more throughput at batch 64.
+Databricks measured a small model on one GPU. A batch of 64 gave about 14 times the throughput of a batch of 1. The measurement shows three things.
 
-Read three things off it.
+1. **Throughput rises fast, then flattens.** Extra tokens are almost free while the GPU waits for memory. Once the math units are full, a bigger batch only makes each step longer.
+2. **Each user waits longer.** The step does more work, so the time between tokens grows.
+3. **There is a best size.** Pick the largest batch that still meets the latency target. It is not the largest batch that runs.
 
-1. **Throughput rises fast, then flattens.** Early doublings add a lot. Later doublings add little. Past the compute-bound point, Databricks says, every doubling of batch size increases latency without increasing throughput.
-2. **Latency per user rises.** Databricks reports several times more latency at batch 64 than at batch 1. A full static batch finishes together, so every user waits for the whole batch.
-3. **There is a knee.** A service picks a batch size that meets its latency target, not the biggest one.
-
-Two more limits stop the batch from growing. The KV cache ([the KV Cache lesson](/learn/ai/a2-inference-cost/kv-cache/)) grows with every user. On 4 x H100 with 70B, the pool holds dozens of 8K-token sequences, but only a handful of 128K-token ones. And the ridge point (295 on an H100) caps how many tokens help.
+Memory sets a second limit. Every user in the batch needs a KV cache, the saved attention data for their text. With long contexts, memory runs out before math does ([GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/)).
 
 <CrossTrackLink id="01-one-machine/throughput-vs-latency">
-Throughput and latency are different numbers, and a queue links them. As load rises, a server does more total work, but each request waits longer. A batch size is the same trade: more work per second, more wait per user. Little's Law ties them together.
+Throughput and latency are different numbers, and a queue links them. As load rises, a server does more total work, but each request waits longer. A batch size is the same trade.
 </CrossTrackLink>
 
 ## Which requests go in the batch
 
-Requests do not all have the same length. That is where the scheduler matters. There are three common styles, as Databricks describes them.
+Answers have different lengths, so the scheduler matters. There are three common styles.
 
-- **Static batching:** the client packs a group and the response returns when every sequence in it is done. The batch is as slow as its longest member.
-- **Dynamic batching**: the server collects requests on the fly for a short window. The server then runs them as a batch. It can be near-optimal for short or uniform responses. Typically it performs worse than static batching on uniform loads.
-- **Continuous batching**: the scheduler decides at every decode step. A finished request leaves at once and a waiting one takes its place. Databricks reports 10x to 20x better throughput than dynamic batching.
+- **Static batching** takes a group and returns when every request in it is done. The batch is as slow as its longest member.
+- **Dynamic batching** collects requests for a short window, then runs them as one batch. The group is still fixed once it starts.
+- **Continuous batching** decides again at every step. A finished request leaves at once, and a waiting one takes its slot.
 
-The animation uses six requests with output lengths 3, 12, 5, 4, 6, and 3 steps on four slots.
+The animation runs six requests on four slots.
 
 <Ai2BatTimeline client:visible />
 
-The same tokens finish in fewer steps under continuous batching, and the slots stay fuller. For a backend engineer this is a worker pool. Static batching is a pool that waits for all its workers to finish before taking new jobs. Continuous batching hands a job to any worker that is free.
+Think of a worker pool. Static batching waits for all workers to finish before it hands out new jobs. Continuous batching gives a job to any worker that is free.
 
-Reported gains depend on the baseline, so do not add them up. Anyscale measured 8x for continuous batching alone over static batching on OPT-13B on one A100 40GB, and up to 23x when paged memory is added (vLLM). The Orca paper reports 36.9x over FasterTransformer on GPT-3 175B at the same latency. Different models, hardware, and baselines. The common point: filling idle slots is worth a large factor.
+Published gains for continuous batching range from about 8 times to more than 20 times. The figure depends on what it is compared with, so never quote one without its baseline. At low traffic the gain shrinks. There is little to fill the slots with, and Databricks notes that dynamic batching can win there.
 
-One caution. At low load there is little to batch. Databricks notes that dynamic batching can beat continuous batching in low-QPS (queries per second) settings. Measure with your own traffic.
+The optional [Continuous Batching Internals](/learn/ai/e3-inference-deep/continuous-batching/) lesson shows how the scheduler works.
 
-### Goodput
+### Goodput: count only the requests that were fast enough
 
-**Goodput** is the rate of requests that meet their latency targets (TTFT, the time to first token, and TPOT), not the raw rate. A server that completes many requests per second but misses the TPOT target on a large share of them has a low goodput. Throughput can rise with batch size while goodput falls once users are too slow. Pick the batch size by goodput.
+**Goodput** is the rate of requests that meet their latency targets. The targets are the time to first token (TTFT) and the time per output token (TPOT). A server can finish many requests per second and still have low goodput, if a large share of them were too slow. Throughput can rise with batch size while goodput falls. So choose the batch size by goodput.
 
-## From throughput to dollars
+## From throughput to cost
 
-The GPU costs the same whether it is busy or idle. So cost per token falls when throughput rises, and rises when the GPU sits idle. Two factors set the cost: tokens per second, and the share of time the GPU has work (utilization).
+A GPU costs the same per hour when it is busy and when it is idle. Two things then set the cost per token: how many tokens per second it makes, and what share of the day it has work. Twice the throughput means half the cost per token. A GPU that is idle half the day makes each token cost twice as much.
 
-Price anchor: Lambda lists an NVIDIA H100 SXM 80 GB at ~$3.99 per GPU per hour on its 8-GPU instance (on-demand; Lambda pricing page, [lambda.ai/pricing](https://lambda.ai/pricing), as of 2026-10-16). Prices change, so check the page.
-
-- **Batch 1 on a 70B model:** the GPUs do almost no useful math per step, so each token carries a huge share of the hourly bill.
-- **Many streams sharing each step:** the same hourly bill is spread over many more tokens, so cost per token falls a lot. This is an upper bound on the gain. The KV reads and the ridge point make real systems slower.
-- **A busy GPU versus a mostly idle one:** the idle GPU costs the same per hour, so each useful token costs several times more.
-
-Doubling throughput halves the cost per token. That is why the scheduler is a cost lever, not only a speed lever. Internals such as Orca's iteration-level scheduling and PagedAttention are elective [Continuous Batching Internals](/learn/ai/e3-inference-deep/continuous-batching/) and [PagedAttention](/learn/ai/e3-inference-deep/paged-attention/).
-
-## Numbers
-
-| Fact | Value | Source |
-|---|---|---|
-| Throughput, batch 1 to 64, MPT-7B on A100 | 0.9 to 12.5 requests/s (14x) | Databricks, Table 2 |
-| Latency rise at batch 64 | several times | Databricks |
-| Continuous vs dynamic batching | 10x to 20x | Databricks |
-| Continuous vs static, OPT-13B | 8x (23x with vLLM) | Anyscale |
-| Cost per token | Falls as throughput rises, rises as the GPU idles | Derived |
+That is why the scheduler is a cost lever and not only a speed lever. [Self-host vs API](/learn/ai/a2-inference-cost/self-host-vs-api/) turns this into a plan.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose when |
 |---|---|---|---|
-| Bigger batch | Throughput, lower cost per token | Higher latency per user, more KV memory | Offline jobs, cost-sensitive traffic |
-| Smaller batch | Low TPOT | High cost per token | Interactive, strict latency target |
+| Bigger batch | Throughput, lower cost per token | Slower stream per user, more KV memory | Offline jobs, cost-sensitive traffic |
+| Smaller batch | A fast stream | High cost per token | Interactive use, strict latency target |
 | Continuous batching | Few idle slots, short requests leave early | A more complex scheduler | Shared servers with mixed lengths |
-| Dynamic batching | Simple | Waits for a window, idle after short requests | Low QPS, uniform responses |
-| Run the GPU busy | Lowest cost per token | No spare capacity for spikes | Steady, predictable load |
+| Dynamic batching | Simple | Waits for a window, idle slots after short requests | Low traffic, similar lengths |
 
 ## Interview lens
 
 <Callout type="tip">
-Tie batching to the roofline: "Decode is memory-bound, so each weight read serves one token at batch 1. Batching shares the read across users, so throughput rises, up to the ridge or the KV cache limit. Each user's latency rises. Continuous batching keeps slots full when lengths differ." Then say that cost per token falls as throughput rises, and state what utilization you assume.
+Tie batching to the limit: "Decode waits for memory, so at batch 1 each read of the weights serves one token. Batching shares the read, so throughput rises until the math units or the KV cache are full. Each user's stream gets slower. Continuous batching keeps the slots full when lengths differ." Then state the utilization you assume for the cost.
 </Callout>
 
 <Callout type="mistake">
-Do not say "more users, same speed for everyone". Per-user TPOT rises with batch size. Do not quote a continuous-batching gain without its baseline. Do not quote a cost per token at full utilization and call it the bill.
-</Callout>
-
-<Callout type="deep" title="Why throughput eventually stops rising">
-The step time is roughly max(time to read weights and KV, time to do the math). While memory dominates, more tokens in the step are almost free. Once the math dominates, each extra token adds its own time. So a doubled batch doubles the step, and throughput stays flat. KV reads grow with batch and context, so the real knee comes earlier than the ridge point suggests.
+Do not say "more users, same speed for everyone". The time per token rises with the batch. Do not quote a cost per token at full load and call it the bill.
 </Callout>
 
 ## Check yourself
@@ -183,7 +158,7 @@ The step time is roughly max(time to read weights and KV, time to do the math). 
       explain: 'The hourly price does not change with load, so fewer tokens means a bigger share of the bill per token. Staying the same would need the token count to stay the same, and it does not.',
     },
     {
-      q: 'Where can dynamic batching beat continuous batching, according to Databricks?',
+      q: 'Where can dynamic batching beat continuous batching?',
       options: [
         'At very high load with long outputs',
         'When lengths differ widely between requests',
@@ -212,4 +187,3 @@ The step time is roughly max(time to read weights and KV, time to do the math). 
 - [Databricks, LLM Inference Performance Engineering: Best Practices](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices): Table 2 and the batching styles.
 - [Anyscale, How continuous batching enables 23x throughput](https://www.anyscale.com/blog/continuous-batching-llm-inference): the 8x and 23x measurements.
 - [Orca: A Distributed Serving System for Transformer-Based Generative Models](https://www.usenix.org/conference/osdi22/presentation/yu): iteration-level scheduling.
-- [Lambda GPU pricing](https://lambda.ai/pricing): the live price behind the example.
