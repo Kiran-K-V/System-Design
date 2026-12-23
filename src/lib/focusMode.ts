@@ -17,6 +17,8 @@ const root = document.documentElement;
 let blocks: HTMLElement[] = [];
 let active: HTMLElement | null = null;
 let frame = 0;
+/** While the read-aloud voice leads, scrolling does not change the block. */
+let locked = false;
 
 const isOn = () => root.dataset.focus === '1';
 const hasLesson = () => !!document.getElementById('focus-btn');
@@ -46,7 +48,7 @@ const setActive = (el: HTMLElement | null) => {
 
 const pick = () => {
   frame = 0;
-  if (isOn() && blocks.length) setActive(blockAtLine(blocks));
+  if (isOn() && !locked && blocks.length) setActive(blockAtLine(blocks));
 };
 
 const schedule = () => {
@@ -92,17 +94,34 @@ const set = (on: boolean) => {
   if (on) {
     setActive(anchorEl);
     pick();
-  } else setActive(null);
+  } else {
+    setActive(null);
+    dispatchEvent(new Event('sd-focus-exit'));
+  }
   paintBar();
+};
+
+/** For read-aloud (src/lib/readAloud.ts). `sd-focus-jump` fires when the reader picks a block, `sd-focus-exit` when focus reading closes. */
+export const activeBlock = () => active;
+export const lessonBlocks = (): readonly HTMLElement[] => blocks;
+export const enterFocus = () => {
+  if (!isOn()) set(true);
+};
+export const lockFocus = (on: boolean) => {
+  locked = on;
+};
+export const followBlock = (el: HTMLElement) => {
+  setActive(el);
+  scrollToBlock(el, 'auto');
 };
 
 const move = (step: 1 | -1) => {
   if (!blocks.length) return;
   const i = active ? blocks.indexOf(active) : -1;
   const next = blocks[Math.max(0, Math.min(blocks.length - 1, i + step))];
-  setActive(next);
-  // Put the block top just above the reading line, so scroll-based picking agrees.
-  scrollToBlock(next, 'auto');
+  // This puts the block top just above the reading line, so scroll-based picking agrees.
+  followBlock(next);
+  dispatchEvent(new Event('sd-focus-jump'));
 };
 
 // Bound once per session: these look the page up fresh, so they survive client-router swaps.
@@ -137,7 +156,9 @@ export function initFocusMode() {
     prose.addEventListener('click', (e) => {
       if (!isOn() || (e.target as HTMLElement).closest('a, button, input, select, textarea, summary')) return;
       const hit = blocks.find((b) => b.contains(e.target as Node));
-      if (hit) setActive(hit);
+      if (!hit) return;
+      setActive(hit);
+      dispatchEvent(new Event('sd-focus-jump'));
     });
   }
   if (once(btn)) btn.addEventListener('click', () => set(!isOn()));
