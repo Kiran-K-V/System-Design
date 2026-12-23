@@ -4,86 +4,74 @@ requires: ['ai/a4-context/prompts-as-code', 'ai/a1-model-function/hallucination-
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
-import Math from '../../../../components/lesson/Math.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Ballpark from '../../../../components/lesson/Ballpark.tsx';
 
 ## The problem
 
-An agent helps with a code repository. In the first turns it is sharp. By turn 25 it forgets a rule from the system prompt. It also re-reads a file it already read. Its answers get slower and more costly. At turn 34 the request fails with an error: the prompt is too long.
+An agent helps with a code repository. In the first turns it is sharp. By turn 25 it forgets a rule from the system prompt and reads a file it already read. Its answers get slower and cost more. At turn 34 the request fails: the prompt is too long.
 
-Nothing leaked and nothing broke. The **context window** filled up. This is the maximum number of tokens the model reads in one request, and the [Why Models Hallucinate, and the Context Window](/learn/ai/a1-model-function/hallucination-context/) lesson introduced it. A chat looks like a stream, but each call is a fresh request that carries the whole history again. So a conversation is a list that only grows, inside a box that does not.
+Nothing broke. The **context window** filled up. That is the maximum number of tokens the model can read in one request. A chat looks like a stream, but each call is a fresh request that carries the whole history again. So a conversation is a list that only grows, inside a box that does not.
 
-This lesson treats the window as a **budget**: a fixed amount of tokens that several parts spend from. You plan the spend, as you plan memory on a server.
+The window is a **budget**. Plan how it is spent, as you plan memory on a server.
 
 ## What spends the budget
 
-Anthropic's context window docs list what counts. These are "the system prompt, every message in `messages` (including tool results, images, and documents), and your tool definitions". The reply counts too, including thinking tokens. Even a cached prompt prefix still occupies the window. Caching changes the price, not the size.
-
-So a request has six spenders:
-
 | Spender | Typical behavior | Who controls it |
 |---|---|---|
-| System prompt | Fixed per route | You |
-| Tool definitions | Fixed per agent; grows with each tool | You |
-| Examples | Fixed or chosen per query (the [Few-shot Examples](/learn/ai/a4-context/few-shot-examples/) lesson) | You |
-| Retrieved documents | Per call, can be large | Your retriever |
-| Chat history | Grows each turn | The user, and the tools |
-| Output reservation | Space kept free for the reply | You, through `max_tokens` |
+| System prompt | Fixed per route | The app |
+| Tool definitions | Fixed per agent, and grows with each tool | The app |
+| Examples | Fixed, or chosen per query | The app |
+| Retrieved documents | Per call, can be large | The retriever |
+| Chat history | Grows each turn | The user and the tools |
+| Reply, including thinking tokens | Must be kept free | The app, through `max_tokens` |
 
-Windows are large now. As of 2026-10-16, Anthropic's docs list a 1M-token window for Claude Sonnet 5.5 and other current models. Current models allow up to 128K output tokens per request. Some older models have a 200K window ([context windows](https://platform.claude.com/docs/en/build-with-claude/context-windows)). Size is not the limit. Quality and cost are.
+A cached prefix still takes its space. Caching changes the price, not the size.
 
 ## Why a big window is not a free one
 
-Anthropic's guide describes context as "a finite resource with diminishing marginal returns". It says that as the token count grows, the model's ability to recall details falls. It also says that this is "a performance gradient rather than a hard cliff". Chroma's study of 18 models (July 2025) reached the same view from tests. It found that performance "grows increasingly unreliable as input length grows". The text gives no accuracy figures. The figures are only in charts. So treat the effect as real and size it on your own task. Anthropic's docs call this **context rot**. Accuracy and recall degrade as the token count grows. This happens even if the task stays the same.
+As of 2026-10-16, Claude Sonnet 5.5 has a window of 1M tokens. Older models have 200K. So the size is often not the limit. Two other things are.
 
-Position matters too. The [Why Models Hallucinate, and the Context Window](/learn/ai/a1-model-function/hallucination-context/) lesson showed the lost-in-the-middle curve. Facts at the start or end of a long prompt are found more often than facts in the middle. So do not just fill the window. Order it. Put the instructions and the most important facts near the edges.
+**Quality.** The model's ability to recall a detail falls as the input grows. Anthropic calls this **context rot**, and describes a slope, not a cliff. Chroma tested 18 models in 2025 and also saw reliability fall with length. Neither gives one safe number, so measure it on your own task. Position matters too: facts at the start or the end are [found more often than facts in the middle](/learn/ai/a1-model-function/hallucination-context/). Put instructions and key facts near the edges.
 
-There is also the cost. Every call re-sends the history. So a 100K-token history costs 100K input tokens on each turn. Unless a cache serves it, that cost applies. And attention work grows with length (the [Attention and Its Cost](/learn/ai/a1-model-function/attention-cost/) lesson).
+**Cost.** Every call sends the history again. A 100K-token history costs 100K input tokens on every turn, unless a cache serves it.
 
-## The failing design: append forever
+## The naive design: append forever
 
-The naive design appends every message and every tool result and sends all of it. Take a 200K window at 6K tokens per turn. The numbers are round figures for a ballpark.
+The app appends every message and every tool result. Take a 200K window and 6K tokens per turn. Then 200 / 6 = 33 turns fit, and the 34th fails.
 
-The arithmetic is short. The turns that fit are:
-
-<Math block tex="\text{turns} = \left\lfloor \frac{W}{t} \right\rfloor = \left\lfloor \frac{200{,}000}{6{,}000} \right\rfloor = 33" />
-
-In words: the window size W divided by the tokens added per turn t, rounded down. This is the best case. System text, tool definitions, and the reply reserve all come out of W first, so the real number is lower. A single big tool result can use thousands of tokens in one turn. Examples are a file dump or a verbose command log. The Claude Agent SDK docs say so. Also, 40K tokens at once cost about 7 turns.
+That is the best case. The system text, the tools, and the reply come out of the window first. And one big tool result, such as a 40K-token log, costs about 7 turns at once.
 
 ## The mechanism: plan the budget
 
-Plan it like capacity. Give each spender a share, a policy for when it is over, and a place on the page.
+**Reserve the output first.** The reply and its thinking tokens need room. If the input alone is larger than the window, the API returns a 400 error. On Claude 4.5 and newer, if the input plus `max_tokens` is larger, the API accepts the request, but the reply can stop early with the reason `model_context_window_exceeded`. A cut JSON reply then looks like a random bug.
 
-**Reserve the output first.** The reply must fit. Thinking tokens count against `max_tokens` and the window. If the input alone exceeds the window, the API returns a 400 error. On Claude 4.5 and newer models, if input plus `max_tokens` exceeds the window, the API still accepts the request. But generation may stop early with `stop_reason: "model_context_window_exceeded"`. A cut-off JSON reply is a bug that looks random. So subtract the reserve before you count the room.
+**Set a priority order.** Decide before the window is full what goes first.
 
-**Set a priority order.** When the budget is tight, something must go. Decide in advance:
+1. Never drop the system prompt, the tools in use, or the current user turn.
+2. Keep the latest few turns and the facts the task needs as long as you can.
+3. Trim old tool output, low-ranked passages, and old chat turns first.
 
-1. Never drop: the system prompt, the tool definitions in use, the current user turn.
-2. Keep as long as you can: the latest few turns, and facts the task needs.
-3. Trim first: stale tool output, low-ranked retrieved passages, old chat turns.
+**Pick a cutting rule per spender.**
 
-**Pick a truncation policy per spender.** A policy is a rule for how to cut:
-
-| Spender | Policy | Risk |
+| Spender | Rule | Risk |
 |---|---|---|
-| Retrieved documents | Keep the top-ranked passages until a token cap | A needed passage ranks low |
-| Tool output | Keep the head and the tail, drop the middle | The key line is in the middle |
-| Chat history | Sliding window of the last N turns | Early decisions vanish |
-| Chat history | Summarize old turns (the [Compaction of Long Conversations](/learn/ai/a4-context/compaction/) lesson) | The summary loses a detail |
-| Tool definitions | Load only the tools the task needs | The model lacks a tool it needs |
+| Retrieved documents | Keep the top passages up to a token cap | A needed passage ranks low |
+| Tool output | Keep the head and the tail | The key line is in the middle |
+| Chat history | Keep the last N turns, or [clear and summarize](/learn/ai/a4-context/compaction/) | An early decision is lost |
+| Tool definitions | Load only the tools the task needs | A needed tool is missing |
 
-Anthropic names a common failure: "bloated tool sets that cover too much functionality". More tools also mean more definition tokens on every call. Aim for the smallest set that covers the task.
+**Move work out of the window.** A [subagent](/learn/ai/a6-agents/subagents/) reads a lot in its own window and returns a short result. A notes file holds decisions, and costs nothing until the agent reads it.
 
-**Offload work to sub-agents.** A sub-agent runs in its own window, reads a lot, and returns a short result. Anthropic reports that such a summary is often 1,000 to 2,000 tokens. The main window pays for the summary only, not for the 30K tokens the sub-agent read.
+## A worked budget
 
-Rule: **keep notes outside the window**. An agent can write decisions and open items to a file and read them back when needed. The file does not spend budget until it is read.
+Take a 200K window.
 
-## Numbers
+- The input holds 3K of system prompt, 9K of tools, 4K of examples, 40K of documents, and 30K of history. That is 86K.
+- The reply reserve is 16K.
+- The headroom is 200 - 86 - 16 = 98K. At 6K per turn, 16 more turns fit.
 
-Work one made-up case. A 200K window holds a 3K system prompt, 9K of tool definitions, and 4K of examples. It also holds 40K of retrieved documents, 30K of history, and a 16K reply reserve. The input is 3 + 9 + 4 + 40 + 30 = 86K. The headroom is 200 - 86 - 16 = 98K. At 6K per turn, 98 / 6 = 16 more turns fit. Raise the documents to 100K and the input is 146K. The headroom is 38K and only 6 turns fit. One retriever setting cut the conversation length by 10 turns.
-
-A window is also a cost line. Claude Sonnet 5.5 charges $2 per million input tokens (as of 2026-10-16, [pricing](https://platform.claude.com/docs/en/about-claude/pricing)). A 150K-token history costs 150,000 / 1,000,000 × $2 = $0.30 of input per turn. That cost applies if nothing is cached. Over 20 such turns that is $6.00, for one user.
+Now raise the documents to 100K. The headroom drops to 38K, and only 6 turns fit. One retriever setting removed 10 turns from the conversation.
 
 <Ballpark
   client:visible
@@ -118,19 +106,19 @@ A window is also a cost line. Claude Sonnet 5.5 charges $2 per million input tok
 
 | Policy | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Append everything | Simple code, full detail | Rot, cost, and a hard stop | Short chats |
-| Sliding window | Predictable size | Early facts are gone | Chats where old turns do not matter |
-| Summarize old turns | Long runs without a hard stop | A summary call, and lost detail | Long agent runs (the [Compaction of Long Conversations](/learn/ai/a4-context/compaction/) lesson) |
-| Sub-agents and notes | Small main window | More moving parts | Tasks with heavy reading |
+| Append everything | Simple, full detail | Lower quality, cost, and a hard stop | Short chats |
+| Sliding window | Predictable size | Early facts are gone | Old turns do not matter |
+| Clear and summarize | Long runs without a hard stop | Extra calls, and lost detail | Long agent runs |
+| Subagents and notes | A small main window | More moving parts | Tasks with heavy reading |
 
 ## Interview lens
 
 <Callout type="tip">
-Give the budget in numbers: "A 200K window, 12K for system and tools, a 16K reply reserve, and 6K per turn gives 28 turns. At 70% full, I clear old tool results. At 75%, I compact." Then say what you protect: system prompt, tool definitions, and the current turn.
+Give the budget in numbers: "A 200K window, 12K for system and tools, a 16K reply reserve, and 6K per turn gives 28 turns. I clear old tool results well before it is full." Then say what you protect: the system prompt, the tool definitions, and the current turn.
 </Callout>
 
 <Callout type="mistake">
-Do not say "we have a 1M window, so we do not need to manage context". Quality falls as the input grows, you pay for every token on each call, and the reply needs reserved space. Also do not count only the input. The output, including thinking, spends the same window.
+Do not say "we have a 1M window, so we do not need to manage context". Quality falls as the input grows, and every call pays for every token. And do not count only the input. The output spends the same window.
 </Callout>
 
 ## Check yourself

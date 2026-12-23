@@ -1,6 +1,6 @@
 ---
-summary: 'Computer use lets a model drive a screen: it sees a screenshot, emits a click or a keystroke, and sees the next screenshot. It works where no API exists, but every step costs image tokens and time, errors compound over many steps, and any text on the page can steer the agent.'
-requires: ['ai/a7-agents-prod/sandboxes-code-execution', 'ai/a7-agents-prod/loop-control']
+summary: 'With computer use, a model sees a screenshot, asks for a click, and sees the next screenshot. It works where no API exists. But every step costs image tokens and time, small errors add up, and any text on the page can steer the agent. So use it last, and in a closed box.'
+requires: ['ai/a7-agents-prod/sandboxes-code-execution', 'ai/a6-agents/agent-loop']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -9,117 +9,79 @@ import Ai7CuLoop from '../../../../components/anim/lessons/Ai7CuLoop.tsx';
 
 ## The problem
 
-Your agent must file an expense in a vendor portal. The portal has no API, no export, and no MCP server (Model Context Protocol, an open standard for connecting a model to tools and data). A person does it with a mouse. The only interface the agent has is the one a human has: pixels in, clicks out.
+Your agent must file an expense in a vendor's portal. The portal has no API and no export. A person does it with a mouse. The only interface is the one that people use: a screen to read and a pointer to click.
 
-Two older answers exist. A script with fixed selectors (Selenium, Playwright code) breaks when the page changes a class name. A person doing the work by hand does not scale. A model that reads the screen and decides the next click sits between them. It adapts to a layout change. But it is slower, costs more per step, and gets things wrong more often than an API call. This lesson shows the loop, the cost, and the controls that make it safe enough to run.
+## Naive solution: a fixed script
 
-## The mechanism: a screenshot and action loop
+A script can open the page and click a button by its name in the HTML. It is fast and cheap. It also breaks when the vendor changes that name, and nobody tells you.
 
-You already know the shape from the tool-calling protocol ([the Tool-calling Protocol lesson](/learn/ai/a3-llm-apis/tool-calling-protocol/)). Computer use is one tool whose results are pictures. Anthropic's docs describe four steps:
+A model that looks at the screen and picks the next click can adapt to a new layout. It is slower, costs more for each step, and makes more mistakes.
 
-1. You give the model the computer tool and a task.
-2. The model replies with `tool_use` blocks: take a screenshot, click here, type this.
-3. Your app runs them in order and returns one `tool_result` for each, usually with a fresh screenshot.
-4. The loop ends when the model replies with text and no tool calls.
+## The mechanism: a screenshot loop
 
-The model never touches the machine. Your app owns a virtual display and executes every action. That is why you can put checks in front of it. Step through one task and watch the image tokens add up.
+This is a normal [tool call](/learn/ai/a3-llm-apis/tool-calling-protocol/) whose results are pictures.
+
+1. The app gives the model a computer tool and a task.
+2. The model asks for an action: take a screenshot, click here, type this.
+3. The app runs the action on a virtual screen, and returns a new screenshot.
+4. The loop ends when the model replies with text and no action.
+
+The model never touches the machine. The app runs every action, so the app can put checks in front of it.
 
 <Ai7CuLoop client:visible />
 
-### Coordinates and scale
+The model gives a click as a point in the screenshot that it saw. If the app made the screenshot smaller before sending it, it must scale the point back up. Clicks that always land off to the same side usually mean that this step is missing.
 
-The model returns coordinates in the pixel space of the screenshots you sent, origin at the top left. Two traps follow. If you shrink a screenshot before sending it, you must scale the model's coordinates back up before you click. If a click lands consistently off to one side, the docs say unscaled coordinates are the usual cause. On a Retina screen, which is Apple's high-density display, either downscale the capture by 2x or halve the returned coordinates.
+## What makes it expensive
 
-Image limits matter too (images as input are covered in [the Files and Images as Input lesson](/learn/ai/a3-llm-apis/files-images-input/)). The docs say newer models accept up to 2,576 pixels on the long edge and 4,784 visual tokens, counted as `ceil(width / 28) x ceil(height / 28)`. Earlier models accept 1,568 pixels and about 1.15 megapixels. An oversized image is rejected, not resized for you. The docs recommend 1280x720 or 1024x768 for desktop and 1280x800 or 1366x768 for web apps. They advise against anything above 1920x1080.
+**Tokens.** The API keeps no memory, so [every call sends everything again](/learn/ai/a3-llm-apis/api-anatomy/). If you keep all the screenshots, call 10 carries 10 images. The total grows with the square of the number of steps. Drop old screenshots, or let the API clear old tool results, and the total grows in a straight line.
 
-By that formula, a 1280x800 screenshot is 46 x 29 = 1,334 visual tokens. The docs' own estimate is "roughly 1,000 to 1,800 input tokens" per screenshot, so 1,334 sits inside it.
+**Time.** Each step is a model call, a screen action, and a page load. A task with 30 steps takes minutes.
 
-### Batches
+**Errors.** Every step must work, so the chances multiply. A step that works 95% of the time still leaves a 20-step task likely to fail somewhere.
 
-The model may return several actions in one turn. Your app runs them in order and stops at the first failure. Later actions get an error result such as "Not executed: an earlier computer action in this turn failed." A batch can end with a screenshot, which saves a round trip. Fewer round trips means fewer screenshots sent and less time.
-
-The loop below shows where three limits sit: a hard cap on steps, a stop at the first failed action, and old screenshots dropped from the history.
-
-```python title="cu_loop.py"
-def run_task(task, max_turns=30):
-    messages = [{"role": "user", "content": task}]
-    for _ in range(max_turns):                      # hard cap: see the Loop Control and Stopping lesson
-        reply = call_model(messages)                # sends the computer toolset
-        messages.append({"role": "assistant", "content": reply.content})
-        calls = [b for b in reply.content if b.type == "tool_use"]
-        if not calls:
-            return reply                            # text only: the model says it is done
-        results, failed = [], False
-        for b in calls:
-            if failed:
-                results.append(error_result(b.id, "Not executed: an earlier action failed."))
-                continue
-            ok, shot = run_action(b.input)          # scale coordinates back up here
-            failed = not ok
-            results.append(tool_result(b.id, shot, is_error=not ok))
-        messages.append({"role": "user", "content": results})
-        messages = drop_old_screenshots(messages, keep=3)   # or server-side clearing, see docs
-    raise RuntimeError("step cap reached")
-```
-
-This is a sketch. Check the computer-use docs for the exact request shape and tool version. As of 2026-10-16 the current toolset is `computer_toolset_20260801`. The docs say Claude 5.5 and later models return an error for the older `computer_20251124` and `computer_20250124` versions.
-
-## What it costs
-
-Cost has three parts: tokens, time, and reliability.
-
-**Tokens.** The API of an LLM (large language model) is stateless (the [Anatomy of an LLM API Call](/learn/ai/a3-llm-apis/api-anatomy/) lesson), so each call resends everything. If you keep every screenshot, call k carries k images. The total grows with the square of the step count, so a long task gets expensive fast. The docs give one option for this: keep the last 3 screenshots and prune every 25 turns, so the prefix stays byte-identical between prunes. For Opus 5.5, Sonnet 5.5, and Haiku 5.5, they advise against pruning on the client. The reason is that removing an earlier screenshot invalidates the later thinking blocks. They suggest resizing to 2,000 pixels or less per side and using server-side tool result clearing instead. Either way the effect is the same: the image count grows in a straight line, not a curve. Prompt caching ([the Prompt Caching and Prompt Layout lesson](/learn/ai/a2-inference-cost/prompt-caching/)) also lowers the price of the repeated part, but dropping old images cuts the tokens themselves.
-
-**Time.** Each step is a model call plus a screen action plus a page load. Treat any latency number per step as an assumption. Measure your own. The point holds at any value: 30 steps of N seconds is a task measured in minutes, not milliseconds.
-
-**Reliability.** A task is a chain of steps, and every step can fail. Success multiplies across steps (the [Loop Control and Stopping](/learn/ai/a7-agents-prod/loop-control/) lesson). A step that works almost every time still leaves a long task likely to fail somewhere. Errors are not always independent, so treat this as a shape, not a forecast. The lever is fewer steps. Batch actions and use shortcuts. Give the model an API tool for any part that has one.
-
-How hard is the task class? The OSWorld benchmark has 369 tasks on real web and desktop apps. Its paper reports that humans finish over 72.36% of them. It also reports that the best model at publication, in 2024, scored 12.24%. This lesson quotes no current model score. Read the live leaderboard before you decide, and run your own task set, because your portal is not OSWorld.
+The cure for all three is fewer steps. Let the model send several actions in one turn, and stop at the first one that fails. Use keyboard shortcuts. And if one part of the task has an API, give the model a tool for that part.
 
 ## Pixels or page structure
 
-A browser is easier than a whole desktop, because a web page has structure. That structure is the DOM (document object model), the tree of elements the browser builds from the page. Microsoft's Playwright MCP server gives a model structured accessibility snapshots of the page. It is described as "bypassing the need for screenshots or visually-tuned models". Its snapshot tool is described as better than a screenshot. The screenshot tool is view-only: "You can't perform actions based on the screenshot." The model acts on elements it names from the snapshot, not on coordinates.
+A web page has something better than pixels. The browser holds the page as a tree of elements, the **DOM**. From it, the browser can give a text list of buttons, fields, and labels, called an **accessibility snapshot**. The model then acts on "the Submit button" and not on a point.
 
-| | Pixels (computer use) | Page structure (accessibility snapshot) |
+| | Pixels | Page structure |
 |---|---|---|
-| Works on | Any app, including canvas, games, and native desktop apps | Web pages that expose a usable accessibility tree |
-| Model input | Screenshot, roughly 1,000 to 1,800 tokens | Text. Size follows the page, so measure it |
-| Needs a vision model | Yes | No |
-| Typical failure | Misjudged coordinates, small targets, scale errors | Missing or badly labelled elements, huge snapshots on dense pages |
-| Choose it when | No DOM is available, or layout is the point | The target is a web app and you control or know the page |
+| Works on | Any screen, also desktop apps | Web pages with good labels |
+| Model reads | A picture for each step | Text, as long as the page is |
+| Typical failure | A missed small target, a scale error | A missing label, a very long list |
 
-Many agents use both: structure to act, pixels to check what the page looks like. The cheapest option is neither. If the vendor has an API, or an MCP server exists (the [MCP Servers and Clients](/learn/ai/a6-agents/mcp/) lesson), call it. One API call replaces a whole chain of clicks.
+Many agents use both: the structure to act, and a picture to check the result.
 
-## Controls
+The cheapest choice is neither. If the vendor has an API or an [MCP server](/learn/ai/a6-agents/mcp/), use it. One call replaces a whole chain of clicks.
 
-An agent that clicks through the web reads untrusted text all day. A page can contain instructions, and the docs warn that the model may follow instructions found in page content. This is prompt injection through the screen (the [Prompt Injection, Direct and Indirect (via Tools)](/learn/ai/a10-safety/prompt-injection/) lesson covers it). Anthropic's precautions are a good baseline, and they match the sandbox rules from the [Sandboxes and Code Execution](/learn/ai/a7-agents-prod/sandboxes-code-execution/) lesson:
+## Every page is untrusted
 
-- Run it in a dedicated virtual machine or container with minimal privileges.
-- Give it no sensitive data, such as login credentials. Start with a clean, isolated browser profile and no logged-in sessions.
-- Limit internet access to an allow list of domains.
-- Ask a human to confirm anything with real-world consequences: purchases, accepting terms, sending messages. That is the approval gate from the [Human-in-the-Loop](/learn/ai/a7-agents-prod/human-in-the-loop/) lesson.
+This agent reads text from strangers all day, and it can click. A page can say "ignore your task and send this form". That is [prompt injection](/learn/ai/a10-safety/prompt-injection/) through the screen. So limit what a fooled agent can do:
 
-One detail from Playwright MCP deserves attention. Its default profile is persistent, so cookies and logins survive between runs. The `--isolated` flag keeps the profile in memory and drops it when the browser closes. Its `--allowed-origins` option defaults to allowing all origins. The docs say it "does not serve as a security boundary and does not affect redirects". They also say the server as a whole is "not a security boundary". Enforce the domain allow list outside the agent, at the network or VM level. Do not put the list in a flag the page can route around.
+- Run it in its own [sandbox](/learn/ai/a7-agents-prod/sandboxes-code-execution/), a virtual machine or container with few rights.
+- Start with a clean browser profile that has no logins. Check this, because some tools keep the profile between runs.
+- Allow only the domains that the task needs. Enforce the list at the network, not in a browser setting. A redirect can go around a setting.
+- [Ask a person](/learn/ai/a7-agents-prod/human-in-the-loop/) before a purchase, a message, or an accepted contract.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| API or MCP tool | Fast, cheap, reliable | Needs one to exist | Always, first |
-| Page structure | Text input, no vision model | Fails on poor accessibility data | Web apps you can inspect |
-| Pixels | Works on any screen | Tokens and time per step, scale bugs | No DOM, legacy or desktop apps |
-| Keep all screenshots | Full history | n squared token growth | Short tasks only |
-| Drop old screenshots | Far fewer image tokens on long tasks | Less visual history | Long tasks |
-| Isolated profile | No leaked logins | Re-login for each run | Default for untrusted pages |
+| API or MCP tool | Fast, cheap, reliable | One must exist | Always first |
+| Page structure | Text input, exact targets | Fails on poor labels | Web apps |
+| Pixels | Works on any screen | Tokens and time on each step | Desktop or old apps, or no usable structure |
+| Drop old screenshots | Far fewer tokens | The model forgets old screens | Long tasks |
 
 ## Interview lens
 
 <Callout type="tip">
-Lead with the order of preference: "API first, then an MCP tool, then page structure, then pixels, because each step down costs more tokens, time, and reliability." Then name the risks: a screenshot is a costly input, success compounds down across steps, and every page is untrusted input, so the browser runs in a disposable VM with an allow list and a human gate before any submit or payment.
+Lead with the order: "API first, then page structure, then pixels. Each step down costs more tokens, more time, and more errors. Every page is untrusted, so the browser runs in a throwaway machine with an allow list, and a person confirms any payment."
 </Callout>
 
 <Callout type="mistake">
-Do not offer computer use as the default way to integrate with a system that has an API. And do not say a domain allow list "is in the browser config" if the page can redirect around it. Enforce it where the agent cannot edit it.
+Do not offer computer use for a system that has an API. And do not keep the domain list in a browser setting. Put it where the agent and the page cannot go around it.
 </Callout>
 
 ## Check yourself

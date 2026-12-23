@@ -51,7 +51,7 @@ const steps: Step[] = [
     llmB: 3,
   },
   {
-    caption: 'Both lanes finish. Top: 5 LLM calls. Bottom: 4. The checkpoint saved one call here. The later the crash, the larger the gap. In the widget below you can move the crash.',
+    caption: 'Both lanes finish. Top: 5 LLM calls. Bottom: 4. The checkpoint saved one call here. The later the crash, the larger the gap.',
     a: ['done', 'done', 'done', 'done', 'done'],
     b: ['done', 'done', 'done', 'done', 'done'],
     cps: 5,

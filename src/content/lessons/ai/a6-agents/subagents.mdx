@@ -1,100 +1,100 @@
 ---
-summary: 'A subagent is a separate agent with a fresh window and a narrow task. It does the noisy work and returns a short summary, so the parent window stays small and independent tasks run at the same time. It costs more tokens in total and fits coupled tasks badly.'
-requires: ['ai/a6-agents/agent-loop', 'ai/a6-agents/tool-design']
+summary: 'A subagent does noisy work in its own window and returns a short result. Several can run at once. This wins for wide, independent reading, and it fails for coupled work, because workers that cannot see each other make choices that do not fit together.'
+requires: ['ai/a6-agents/agent-loop', 'ai/a6-agents/tool-design', 'ai/a4-context/compaction']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import Ai6SubWalk from '../../../../components/anim/lessons/Ai6SubWalk.tsx';
 import Decide from '../../../../components/lesson/Decide.tsx';
+import Ai6SubWalk from '../../../../components/anim/lessons/Ai6SubWalk.tsx';
+import Ai7MultiFan from '../../../../components/anim/lessons/Ai7MultiFan.tsx';
 
 ## The problem
 
-You ask an agent to compare how three services handle authentication, billing, and search. Each topic needs 10 file reads and searches. Done in one window, the agent reads 30 results into one history. Every later call re-reads all of them. The [Context Management for Long-running Agents](/learn/ai/a6-agents/long-running-context/) lesson showed how fast that grows.
+An agent must compare four vector databases on cost, limits, and hosting. It reads page after page into one window. The first database fills the window before the agent reaches the fourth. Every later call re-reads all of it, and the four topics take four times as long as one.
 
-There is a second cost. The three topics do not depend on each other, yet the agent does them one after another. Wall time is the sum of the three.
-
-A subagent addresses both. It is the same idea as a worker process. Give a narrow job to a separate unit with its own memory. Then take back only the result.
+The topics do not depend on each other. So give each one to its own worker.
 
 ## What a subagent is
 
-A **subagent** is a separate agent instance that your main agent starts to handle a focused subtask. The Claude Agent SDK docs list its main benefits. **Context isolation**: each subagent "runs in its own conversation". Also, "intermediate tool calls and results stay inside the subagent; only its final message returns to the parent". **Parallelization**: concurrent subagents finish "in the time of the slowest one rather than the sum of all of them". The docs also list specialized instructions and tool restrictions (source: [Subagents in the SDK](https://code.claude.com/docs/en/agent-sdk/subagents), fetched 2026-10-16).
+A **subagent** is a separate agent that the main agent starts for one narrow task. It has its own window, which starts fresh. Only its final message goes back to the main agent, the parent.
 
-The mapping for a backend engineer: the parent is a coordinator and a subagent is a worker with private memory. The brief is the job message. The final message is the job result. The parent never sees the worker's scratch state. A queue consumer's local variables are likewise not in the message it returns.
+This is a coordinator with worker processes. The brief is the job message, and the final message is the job result. The worker's scratch data stays with the worker.
 
-Two facts about what crosses the boundary matter most. The docs say a fresh subagent receives its own system prompt. It also receives the project CLAUDE.md, tool definitions, and the Agent tool's prompt string. It does not receive "the parent's conversation history or tool results". And "the only content you pass from parent to subagent is the Agent tool's prompt string, so include any file paths, error messages, or decisions the subagent needs directly in that prompt."
+That gives three things:
 
-## Defining one
+- **Isolation.** The parent sees four short summaries, not four hundred pages.
+- **Speed.** Workers run at the same time, so the wait is about that of the slowest one.
+- **Limits.** Each worker gets only the tools it needs. A search worker gets read-only tools, and it can use a cheaper model.
 
-In the SDK, you pass an `agents` map. Each entry is an `AgentDefinition`. The required fields are `description`, which tells the parent when to use it, and `prompt`, which is the subagent's system prompt. Optional fields include `tools` (omit it and the subagent inherits every tool available to subagents), `disallowedTools`, `model`, and `maxTurns`. The parent starts a subagent through the `Agent` tool, so `Agent` must be in the allowed tools. This example follows the docs:
-
-```python title="agent.py"
-from claude_agent_sdk import query, ClaudeAgentOptions, AgentDefinition
-
-options = ClaudeAgentOptions(
-    allowed_tools=["Read", "Grep", "Glob", "Agent"],
-    agents={
-        "code-reviewer": AgentDefinition(
-            description="Expert code review specialist. Use for quality and security reviews.",
-            prompt="You are a code review specialist. Be thorough but concise.",
-            tools=["Read", "Grep", "Glob"],  # read-only: no Edit, Write, or Bash
-            model="sonnet",
-        )
-    },
-)
-# async for message in query(prompt="Review the auth module", options=options): ...
-```
-
-Read-only `tools` is a design choice, not a detail. A tool you leave out "isn't in the subagent's session at all". That makes a subagent a place to isolate a risky tool, such as a shell, from the main agent. A cheaper `model` for a search worker is a cost lever, as the [Planning](/learn/ai/a6-agents/planning/) lesson described for executors.
-
-## Step through a fan-out
+Step through a fan-out.
 
 <Ai6SubWalk client:visible />
 
-## Writing a good brief
+## The brief is the only way in
 
-The brief is the only channel in. A vague brief gives a vague result. Anthropic's multi-agent research team found that "each subagent needs an objective, an output format, guidance on the tools and sources to use, and clear task boundaries". They also logged failures from early versions. One failure was "spawning 50 subagents for simple queries". Other failures were subagents repeating each other's work, and endless searches for sources that did not exist ([source](https://www.anthropic.com/engineering/multi-agent-research-system)).
+The worker does not see the parent's conversation. "Fix the bug we discussed" means nothing to it. File paths, error messages, and earlier decisions must all be in the brief.
 
-A usable brief has four parts:
+A good brief has four parts:
 
-1. **Goal.** One question, one deliverable.
-2. **Output format.** "Return at most 300 words: findings, then file paths." Anthropic reports typical summaries of 1,000 to 2,000 tokens ([Effective context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)). Ask for less if you can.
-3. **Tools and sources.** Where to look, and where not to.
-4. **Stop rule.** A turn cap (`maxTurns`) and a boundary such as "do not edit files".
+1. **Goal.** One question, one result.
+2. **Output format.** "At most 300 words: findings, then file paths."
+3. **Tools and sources.** Where to look, and where not to look.
+4. **Limits.** When to stop, and what not to touch.
 
-For large outputs, Anthropic suggests that subagents store their work in external systems and pass "lightweight references back to the coordinator". This avoids copying a big result through the parent window.
+Without clear limits, workers repeat each other's work. In Anthropic's research system, one worker studied the 2021 chip shortage while two others both studied the supply chains of 2025.
 
-## The cost
+For a large result, the worker writes a file and returns its path. The parent then does not have to carry it.
 
-Subagents are not free. The same Anthropic post says agents use about 4 times the tokens of chat, and multi-agent systems about 15 times. In their research system, an Opus 4 lead with Sonnet 4 subagents "outperformed single-agent Claude Opus 4 by 90.2%". That result is on an internal research eval. They also report that, on a browsing benchmark (BrowseComp), token usage by itself explained 80% of the variance in performance. Read that carefully: part of the gain came from spending more tokens. The 15 times figure is an average for that system, not a law. The 90.2% figure is on their own eval, not yours.
+## The merge needs rules
 
-Where do the extra tokens come from? Three places. Every subagent re-sends its own system prompt and tool definitions. Subagents cannot see each other, so they may repeat work. And the parent still pays for the briefs and the summaries.
+```python title="fan_out.py"
+async def research(question, max_workers=5):
+    plan = (await lead_plan(question))[:max_workers]   # hard cap on fan-out
+    briefs = [make_brief(part) for part in plan]
+    answers = await gather(*[run_subagent(b) for b in briefs], return_exceptions=True)
+    good = [a for a in answers if not isinstance(a, Exception)]
+    return await lead_merge(question, good)            # who wins a disagreement?
+```
 
-But a fan-out can also save tokens. A subagent's window is small, and a small window is cheap to re-read. The assumptions behind this are ours: independent topics of equal size, a parent with a fixed starting context, short briefs, short summaries, and a fixed time per call.
+Decide two things before the first run. What happens when one worker fails? And what happens when two answers disagree?
 
-- One agent: it works through all topics in one window. Every call resends everything read so far, so input grows fast. Time adds up, one call after another.
-- Three subagents: each reads only its own topic, so each window stays small. The parent adds a little for briefs and summaries. Total input is a fraction of the single agent's. Time is shorter too, because the three run at once.
+Cap the fan-out too. An early version of Anthropic's system started 50 subagents for a simple question. Limit how many workers run, how deep they can start their own, and the total spend of the whole tree.
 
-Now suppose the subagents repeat a lot of each other's work. The saving disappears and then reverses. Or suppose each topic needs only one call. Then the parent's fixed cost dominates. Subagents win when each topic is deep and independent. They lose when topics are shallow, overlapping, or coupled.
+## What it costs
 
-## Limits you set
+Each worker sends its own instructions and tool definitions on every call. Workers cannot see each other, so they can do the same reading twice. The parent pays for the briefs and the summaries.
 
-Claude decides on its own how many subagents to start, and a subagent can start its own. The SDK docs give three caps (as of 2026-10-16). Depth defaults to 3 layers of nesting, set by `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`. Concurrency defaults to 20 running at once. This default is set by `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`. At the limit, a spawn call returns `Concurrent subagent limit reached`. Spend is capped by `max_budget_usd` (`maxBudgetUsd` in TypeScript), which counts subagent requests too. Without a budget there is no limit. Set all three in production, as the [Agent Loop](/learn/ai/a6-agents/agent-loop/) lesson argued for single agents. The docs also say that subagents run in the background by default when the call omits `run_in_background`.
+Anthropic reports that its agents use about 4 times the tokens of a chat, and its multi-agent system about 15 times. On its own research test, that system beat a single agent by a wide margin. But it also found that most of the difference in quality came from the number of tokens spent. So subagents are partly a way to spend more on a problem. The task must be worth it.
 
-## When not to use them
+A fan-out can also be cheaper than one agent. A small window is cheap to re-read. Three deep, separate topics cost less in three small windows than in one that keeps growing. That gain is gone when the topics are shallow or overlap.
 
-Anthropic says some domains "are not a good fit for multi-agent systems today". Those are domains where all agents need the same context or have many dependencies between them. They add that most coding tasks have fewer truly parallelizable parts than research does. If step B needs the exact details of step A, a handoff by summary will lose something. Also skip a subagent when the whole task fits in a small window: you pay overhead for nothing. Orchestration patterns for fleets of agents are the topic of the [Multi-agent Orchestration](/learn/ai/a7-agents-prod/multi-agent-orchestration/) lesson.
+<Ai7MultiFan client:visible />
+
+## When it goes wrong
+
+Cognition, the company behind the Devin coding agent, gives the opposite advice: do not build multi-agents. Its example is a small Flappy Bird game split between two workers. One built a background in the style of Super Mario. The other built a bird that did not match it. Each result made sense alone. Neither worker could see the choices the other had made.
+
+The two companies describe different tasks.
+
+- **Wide reading** splits well. The questions are separate, and each answer fits in a short summary.
+- **Coupled work,** such as most coding, does not. Every change depends on names, interfaces, and style chosen elsewhere, and a summary leaves those choices out.
+
+A simple rule follows: **run reads in parallel, and keep writes in one agent.** A read-only subagent that searches the code and reports back still helps a coding agent.
+
+### Handoff is something else
+
+In a **handoff**, one agent passes the whole conversation to another, such as a support bot that sends a user to a billing agent. Only one agent runs at a time. That is routing, not parallel work.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| One agent | Shared context, simple | Window grows, steps run in sequence | Small or tightly coupled tasks |
-| Subagent per topic | Small windows, parallel time | Brief quality, summary loss, start-up tokens | Deep, independent topics |
-| Cheaper model for workers | Lower price per token | Weaker search and reading | Narrow, checkable tasks |
-| Read-only tools for workers | Safer, less damage | Cannot fix what it finds | Search and review |
-| Caps on depth, count, spend | Bounded cost | Some work refused | Always in production |
+| One agent | Consistent choices, one history | A growing window, steps in sequence | Small or coupled tasks, most coding |
+| Parallel subagents | Speed, clean windows, wide coverage | Many more tokens, a merge step | Wide, separate questions of high value |
+| Read-only helper | The main window stays small | A summary can drop a detail | Searching a large codebase |
+| Handoff | A specialist with the full history | No speed-up | Moving a user between roles |
 
 ## Make the call
 
@@ -167,11 +167,11 @@ Use the table on a real requirement. Read the limits first. Then pick.
 ## Interview lens
 
 <Callout type="tip">
-Say it as isolation plus a contract: "A subagent gets a fresh window and only the brief I pass. It returns a short summary, so the parent window stays small and independent work runs in parallel. The brief has a goal, an output format, tools, and a stop rule. It costs more tokens overall. Anthropic reports about 15 times chat for its research system. So I cap depth, concurrency, and spend, and I do not use it for tightly coupled work."
+Say it as a decision: "I fan out when the parts are independent and each answer fits in a summary. Each worker gets a brief with a goal, a format, tools, and limits. I cap the number of workers and the total spend. For coupled work I keep one agent, because parallel workers make choices that conflict."
 </Callout>
 
 <Callout type="mistake">
-Do not claim that subagents always save tokens, or that they always cost more. It depends on depth, independence, and duplicated work. Also do not write a brief like "fix the bug we discussed": the subagent has no history. And do not quote 15 times or 90.2% as universal numbers.
+Do not say "more agents give better results". Much of the gain comes from spending more tokens. And do not promise another company's numbers for your task.
 </Callout>
 
 ## Check yourself
@@ -191,17 +191,6 @@ Do not claim that subagents always save tokens, or that they always cost more. I
       explain: 'The only thing passed from parent to subagent is the prompt string. A fresh subagent does not receive the parent history or tool results, so the brief must carry paths, errors, and decisions.',
     },
     {
-      q: 'Anthropic reports that its multi-agent research system uses many times the tokens of a chat. How should you plan for that on your own task?',
-      options: [
-        'Expect the same ratio on every task, as it is a law',
-        'Budget well above a chat, and measure your own',
-        'Expect equal cost, because subagents split the work',
-        'Expect the cost to fall, because each window is small',
-      ],
-      answer: 1,
-      explain: 'The ratio is an average for one research system, so it shows direction, not a promise. Subagents re-send their own prompts and may repeat work. Small windows can save tokens on deep tasks, but not by rule.',
-    },
-    {
       q: 'Which task is the poorest fit for subagents?',
       options: [
         'Comparing pricing pages of five unrelated vendors',
@@ -213,17 +202,6 @@ Do not claim that subagents always save tokens, or that they always cost more. I
       explain: 'Anthropic says tasks with shared context or many dependencies are a poor fit, and most coding has fewer parallel parts than research. The other three split into independent pieces.',
     },
     {
-      q: 'With SDK defaults, Claude tries to start 25 subagents at once. What happens to the extra calls?',
-      options: [
-        'All 25 run, and only the spend cap can stop them',
-        'The last 5 wait in a hidden queue until others finish',
-        'The extra spawn calls get a "limit reached" result',
-        'The SDK raises an error and ends the whole query',
-      ],
-      answer: 2,
-      explain: 'The default concurrency limit is 20. At the limit the spawn call returns "Concurrent subagent limit reached" as the Agent tool result, and Claude can try again when the count drops.',
-    },
-    {
       q: 'A research task has three deep, independent topics. Why can three subagents use fewer total tokens than one agent doing all three?',
       options: [
         'Subagents skip the system prompt, so they send less',
@@ -233,6 +211,28 @@ Do not claim that subagents always save tokens, or that they always cost more. I
       ],
       answer: 1,
       explain: 'A single agent resends a long, growing history on every call. A subagent re-reads only its own small window. Subagents still send their own system prompts, and they cannot see each other.',
+    },
+    {
+      q: 'Why does a multi-agent research run cost so much more than a single agent on the same question?',
+      options: [
+        'Each subagent has its own context window, so tokens add up across the whole tree',
+        'The lead agent calls a pricier model for every sentence it writes',
+        'Subagents are billed a fixed fee for every start',
+        'Parallel runs stop the provider from caching any prompt',
+      ],
+      answer: 0,
+      explain: 'Every worker reads, searches, and reasons in its own window, so total tokens grow with the number of workers. Much of the quality gain also comes from spending those tokens. There is no start fee, and parallel runs do not disable caching.',
+    },
+    {
+      q: 'A team plans to run a multi-agent system on a cheap, high-volume task. What should they check first?',
+      options: [
+        'Whether the lead agent can start more than five subagents',
+        'Whether subagents can share one long conversation',
+        'Whether the value of each answer covers the much higher token bill',
+        'Whether the final merge step can be skipped',
+      ],
+      answer: 2,
+      explain: 'Multi-agent runs spend many times the tokens of a chat, so they fit tasks whose value covers the cost. Fan-out size, shared conversations, and skipping the merge are not the cost question.',
     },
   ]}
 />
@@ -275,6 +275,7 @@ Do not claim that subagents always save tokens, or that they always cost more. I
 
 ## Further reading
 
-- [Claude Agent SDK: subagents](https://code.claude.com/docs/en/agent-sdk/subagents)
 - [Anthropic: How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)
-- [Anthropic: Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+- [Cognition: Don't Build Multi-Agents](https://cognition.com/blog/dont-build-multi-agents)
+- [Claude Agent SDK: subagents](https://code.claude.com/docs/en/agent-sdk/subagents): what crosses the boundary, and the default caps.
+- [OpenAI Agents SDK: handoffs](https://openai.github.io/openai-agents-python/handoffs/)

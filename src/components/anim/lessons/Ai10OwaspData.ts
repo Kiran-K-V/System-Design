@@ -103,7 +103,7 @@ export const ENTRIES: Entry[] = [
     what: 'Heavy or endless use drains money or capacity, or copies the model.',
     controls: ['Input size limits and rate limits', 'Timeouts and per-user spend caps', 'Limited exposure of logprobs'],
     test: 'Load-test with oversized and looping inputs. Pass only if the cap stops spend at its limit.',
-    lesson: 'a7-agents-prod/loop-control',
+    lesson: 'a6-agents/agent-loop',
   },
 ];
 

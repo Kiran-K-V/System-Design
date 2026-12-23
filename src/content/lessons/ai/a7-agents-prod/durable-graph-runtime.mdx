@@ -1,127 +1,97 @@
 ---
-summary: 'An agent run can last minutes or hours, and a crash must not restart it or fire its tools twice. Durable execution and graph checkpoints let another worker resume, but LLM calls are not deterministic, and replay, interrupts, and retries all re-run work, so tools must be idempotent.'
-requires: ['ai/a6-agents/agents-as-graphs', 'ai/a6-agents/agent-loop', '08-technologies/temporal', '09-patterns/long-running-tasks']
+summary: 'A worker dies at minute 17 of a 20-minute agent run. Starting over pays for every model call again and can send the same email twice. Save the state after each step so another worker can resume, and make every tool safe to repeat, because some work always runs twice.'
+requires: ['ai/a6-agents/agents-as-graphs', '08-technologies/temporal', '09-patterns/long-running-tasks']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
-import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
+import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai7DurWalk from '../../../../components/anim/lessons/Ai7DurWalk.tsx';
 
 ## The problem
 
-A chat reply takes seconds. An agent run is different. It may call the model 30 times, run a dozen tools, and take twenty minutes. Anthropic's write-up of its multi-agent research system describes agents. They "can run for long periods of time, maintaining state across many tool calls".
+An agent run calls the model 30 times, uses a dozen tools, and takes 20 minutes. At minute 17 a deploy replaces the worker. The run is gone.
 
-Machines fail during that time. A deploy replaces the worker. The kernel kills the process for memory. A spot instance is reclaimed. At minute 17 of a 20-minute run the worker is gone. What should happen next?
+"Start over" has two costs. Every model call is paid for again. Worse, the tools fire again. The first try already sent an email to the customer, and the second try sends another one.
 
-"Start over" has two costs. You pay for the model calls again. Worse, the tools fire again. If the first attempt already sent an email, a second attempt may send it twice. Or the second attempt may decide something different and send another one. This lesson is about how to avoid both.
+## Naive solution: retry the whole job
 
-## The naive fix: retry the whole job
+This is the usual answer for [slow work](/learn/backend/09-patterns/long-running-tasks/). Put the job on a queue, and let another worker run it from the top if the first one dies.
 
-The backend track already has the usual answer for slow work. Accept the request, put a job on a queue, and let a worker run it. See [long-running tasks](/learn/backend/09-patterns/long-running-tasks/). If the worker dies, the message becomes visible again and another worker runs the job from the top.
+For a short job that is safe to repeat, that is fine. An agent is different, because a model does not give the same answer twice. The second run can choose other tools in another order. The side effects of the first run are already in the world, and the second run does not know about them.
 
-For a short, idempotent job that is fine. For an agent it is weak, for two reasons.
+So the new worker must resume from where the old one stopped, with the state it had. This is **durable execution**. There are two ways to build it.
 
-1. **Cost.** The job restarts at step 1. Every earlier model call is paid for again.
-2. **Different path.** The model is not deterministic (the [Sampling and Decoding](/learn/ai/a1-model-function/sampling-decoding/) lesson shows why). The second run may choose other tools in another order. The first run's side effects are already in the world, and the second run does not know about them.
-
-What you want is to resume from where the run stopped, with the state it had.
-
-## Durable execution, in brief
+## Way 1: record every result
 
 <CrossTrackLink id="08-technologies/temporal">
-Temporal runs a multi-step process as ordinary code and saves each step in an event history. If the worker dies, a new worker replays the history and continues from the same point. Your code (the workflow) must be deterministic. Every call to the outside world goes in an activity whose result is recorded. Activities retry by policy, so a flaky call does not end the run.
+Temporal runs a multi-step process as ordinary code and saves each step in an event history. If the worker dies, a new worker replays the history and continues from the same point. The workflow code must give the same steps every time. Every call to the outside world goes in an activity, whose result is recorded.
 </CrossTrackLink>
 
-That is the full idea of **durable execution**: run state and history survive a crash, and another worker continues. Read the Temporal lesson for the mechanism. Here we add what is new for agents. One new thing is the step that calls an LLM (large language model), the kind of AI model that reads and writes text.
+A model call can give a new answer each time, so it cannot sit in the workflow code. It goes in an **activity**. The first answer is saved, and a replay reads the saved answer. The model is not called again.
 
-## What changes when the step is an LLM call
+## Way 2: save the state after each step
 
-Temporal checks replay by comparing commands with the history. Its docs say the workflow must make "the same Workflow API calls in the same sequence, given the same input". It must do this each time it runs. An LLM call breaks that rule. Ask twice and you may get two different answers.
+An agent built as a [graph](/learn/ai/a6-agents/agents-as-graphs/) already keeps its state in one object. The runtime saves that object after each round of nodes. This is a **checkpoint**. A new worker loads the last one and goes on.
 
-So the model call does not go in the workflow code. The Temporal docs say to put non-deterministic work such as "API calls, LLM/AI invocations, database queries" in Activities. They "execute outside the replay path and are automatically retried". The activity's result is saved in the history. On replay, the workflow reads the saved answer. It does not call the model again, so the replay is the same as the first run.
-
-Two practical results follow:
-
-- One model call is one activity. Its result is saved once it finishes.
-- A call that is in flight when the worker dies is lost. The activity retries and you pay for it again. That is the unit of loss.
-
-## The graph-runtime way: checkpoints
-
-Agent frameworks built on graphs (the [Agents as Graphs](/learn/ai/a6-agents/agents-as-graphs/) lesson) take a different route. Instead of replaying code against a history, they save the **state** of the graph and restore it. In LangGraph the saver is called a checkpointer. The LangGraph checkpointers guide says: "LangGraph creates a checkpoint at each super-step boundary." A **super-step** is "a single iteration over the graph nodes". Nodes that run in parallel are part of the same super-step. Nodes that run one after another fall into separate ones.
-
-So the right sentence is "a checkpoint per super-step", not "a checkpoint per node". In a plain chain the two are the same thing. With a fan-out, one checkpoint covers the whole parallel group. The same guide adds that as each node in a super-step finishes, its outputs are written to the checkpointer's `checkpoint_writes` table, so a node that finished is not lost when its sibling fails.
+A round is called a **super-step**. In a chain it is one node. When several nodes run in parallel, one checkpoint covers them all.
 
 <Ai7DurWalk client:visible />
 
-The code is short. You pick a saver, compile the graph with it, and give every run a `thread_id`:
+In LangGraph, the graph gets a saver, and every run gets an id:
 
 ```python title="graph.py"
-from langgraph.checkpoint.postgres import PostgresSaver
+graph = builder.compile(checkpointer=postgres_saver)
+config = {"configurable": {"thread_id": "run-8841"}}
 
-with PostgresSaver.from_conn_string(DB_URI) as saver:
-    saver.setup()
-    graph = builder.compile(checkpointer=saver)
-    config = {"configurable": {"thread_id": "run-8841"}}
-    graph.invoke({"task": task}, config)   # worker dies somewhere in here
-    graph.invoke(None, config)             # new worker: continue this thread
+graph.invoke({"task": task}, config)   # the worker dies somewhere in here
+graph.invoke(None, config)             # a new worker continues the same run
 ```
 
-Facts from the LangGraph persistence page that matter in production:
+Two settings matter. A saver that keeps checkpoints in memory loses them with the process, so use a database. And check when the save happens. If the runtime saves in the background, a crash can lose the last step.
 
-- `MemorySaver` and `InMemorySaver` store checkpoints in RAM and lose them when the process restarts. `SqliteSaver` is for development. Use a persistent checkpointer such as `PostgresSaver` in production.
-- A thread is the unit of resume. With `PostgresSaver`, keep `thread_id` values under 255 characters.
-- The checkpointers guide lists three durability modes. `exit` saves only when the graph exits. `async` saves while the next step runs. `sync` saves before the next step starts. In `exit` mode a crash may lose all progress. In `async` mode a crash during the next step may lose the save for the step before it. Check which one you run.
-- Checkpoints pile up. Set a retention policy. The page gives no number of days.
+## Some work always runs twice
 
-## Where work runs twice
+Resuming does not continue on the exact line where the run stopped. It continues from the last saved point. So some code runs again:
 
-A restored run does not continue exactly where it stopped. It continues from the last saved point, and some code runs again. Three cases matter.
+- **The step that was running.** Its result was never saved, so it starts from its first line. If it had already sent the email, the email goes again.
+- **A step that waited for a person.** When the answer comes, the whole node [starts again](/learn/ai/a7-agents-prod/human-in-the-loop/), and so does any code before the pause.
+- **A replay for debugging.** In LangGraph, running an old checkpoint again calls the model and the tools again. In Temporal, a replay only reads the recorded results. Know which one you have before you replay a run that sends email.
 
-**The node that was in flight.** Its output was never saved, so it runs again from its first line. If it makes an LLM call, you pay again. If it already sent an email before the crash, the email goes again.
+Resume is **at least once**, not exactly once.
 
-**Interrupts.** When a node waits for a person (the [Human-in-the-Loop](/learn/ai/a7-agents-prod/human-in-the-loop/) lesson), the LangGraph docs say "the runtime restarts the entire node from the beginning" on resume. Code before `interrupt()` runs again. The docs say side effects before it "should (ideally) be idempotent".
+### Make the tools safe to repeat
 
-**Replay for debugging.** You can re-run a thread from an old checkpoint to see what went wrong. Or you can fork it with `update_state`, which "creates a new checkpoint that branches from the specified point". The time-travel page is blunt: "Replay re-executes nodes — it doesn't just read from cache." It adds that "LLM calls, API requests, and interrupts fire again and may return different results." This is the opposite of Temporal replay. In Temporal, a replay reads recorded activity results. In a graph runtime, replay runs the nodes.
-If node 5 crashes after send and before checkpoint, with no idempotency key, the email goes out twice. Add the key and the mail API drops the repeat. This is why the plan for any durable agent starts with the tools.
+A tool is [idempotent](/learn/backend/03-api-design/idempotency/) when calling it twice has the same effect as calling it once. The caller sends a unique key, and the other side drops the repeat. Build the key from something that stays the same on a retry, such as the run id plus the step name. Do not build it from the time or from text that the model wrote.
 
-## Idempotent tools
+If the other side does not accept a key, put the side effect in its own node. Then a checkpoint is saved just before it, and less work repeats.
 
-A tool is **idempotent** when calling it twice has the same effect as calling it once. Backend lesson [idempotency](/learn/backend/03-api-design/idempotency/) covers the pattern: the caller sends a unique key and the server remembers it. For an agent, derive the key from something stable. The key can be the run id plus the node name, or the id of the tool call. Do not derive it from the time or from model text, which changes on retry.
+## Parallel steps need a merge rule
 
-Two other fixes work without server support. Put the side effect in its own node, so a checkpoint is saved right before it. Or write "intent saved" and "done" markers and check them first. A durable runtime makes retries safe only if the tools tolerate them.
-
-## Fan-out, join, and subgraphs
-
-Graph runtimes also give you parallel work. A node with several outgoing edges starts all its targets in the next super-step. The `Send` API handles the case where the number of branches is not known ahead. One node produces a list. A later node runs once per item with its own input.
-
-Join needs a merge rule. Each state key has a reducer. The LangGraph graph docs say the default reducer "ignores the left argument and replaces the state value with the right argument". If three parallel nodes write one key, one write replaces the others unless you define a reducer. For example, a reducer can append to a list. Do not depend on which write wins.
-
-A **subgraph** is "a graph that is used as a node in another graph". By default it inherits the parent's checkpointer for a single call and has no memory of earlier calls. With `checkpointer=True` it keeps its own history on the thread. Interrupts in a nested subgraph still reach the top-level graph.
+A graph can run several nodes at once and join them. If three nodes write the same field, the default is that one write replaces the others. Give the field a rule, such as "append to the list". Never depend on which write comes last.
 
 ## Deploys while agents run
 
-A deploy is the other cause of dead workers. Temporal replay requires the same calls in the same sequence. So changing workflow code under an open run can break it. Graph checkpoints hold state. So a change to node names or state shape can also leave old checkpoints that do not fit. Anthropic's approach: "we use rainbow deployments to avoid disrupting running agents". In a **rainbow deployment**, old and new versions run side by side. Traffic shifts gradually, so a run that started on the old version finishes there.
+A deploy is the most common reason that a worker dies. It can also break a resume: the new code may not fit the old saved state. A **rainbow deployment** runs the old and new versions side by side. Runs that started on the old version finish there, and new runs go to the new one.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Retry whole job | No new system | Repeat cost, repeat side effects | Short, idempotent runs |
-| Graph checkpoints | State restored at a step, built into the graph | Node re-runs, replay fires LLM calls again, state-shape changes | The agent is already a graph |
-| Temporal-style history | Recorded results, timers, retry policy | Determinism rules, code versioning | Long runs with many external calls |
-| Idempotency keys | Safe retries for any recovery | Work on every tool | Always, for side effects |
-| Rainbow deploys | Running agents finish on their version | Two versions live, more capacity | Runs last longer than a deploy |
+| Retry the whole job | No new system | Repeated cost and side effects | Short runs that are safe to repeat |
+| Graph checkpoints | Resume at a step, part of the graph | Nodes run again, state must fit new code | The agent is already a graph |
+| Recorded history | Results are never recomputed, timers and retries | Strict rules for workflow code | Long runs with many outside calls |
+| Idempotency keys | Any retry is safe | Work on every tool | Always, for side effects |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "An agent run is a long workflow. I checkpoint state at each super-step, resume by thread id, and keep model calls out of deterministic replay. A node in flight runs again, so every tool takes an idempotency key. I deploy with rainbow rollouts so running agents are not cut off." That names the mechanism, the loss unit, and the safety rule.
+Say: "I save state after each step and resume by run id. The step in flight runs again, so every tool with a side effect takes an idempotency key. Old and new versions run side by side during a deploy, so running agents are not cut off."
 </Callout>
 
 <Callout type="mistake">
-Do not say "checkpoint per node" as if it were a law, and do not say replay is free. In a graph runtime, replay re-runs nodes and calls the model again. Also do not assume resume means exactly-once. It means at-least-once, and your tools make it safe.
+Do not say that a durable runtime gives you exactly-once. It gives you at-least-once, and the tools make it safe. And do not assume that a replay is free or harmless.
 </Callout>
 
 ## Check yourself

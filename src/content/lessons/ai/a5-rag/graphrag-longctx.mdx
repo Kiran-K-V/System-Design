@@ -1,95 +1,84 @@
 ---
-summary: 'Top-k RAG answers local questions and fails on global ones such as "what are the main themes?". GraphRAG builds an entity graph and community summaries to answer them, at a heavy indexing cost. Then compare the cost per query of a huge prompt against a few retrieved chunks, and decide when to pick which.'
-requires: ['ai/a5-rag/reranking-rewriting', 'ai/a1-model-function/hallucination-context', 'ai/a4-context/long-documents']
+summary: 'Vector search finds a fact in one passage. It fails on questions about a whole document or a whole corpus. Compare the designs that read everything: one long cached prompt, map-reduce, and a graph of summaries built ahead of time.'
+requires: ['ai/a5-rag/reranking-rewriting', 'ai/a2-inference-cost/prompt-caching', 'ai/a4-context/context-budgeting']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import Ai5GraphWalk from '../../../../components/anim/lessons/Ai5GraphWalk.tsx';
 import Decide from '../../../../components/lesson/Decide.tsx';
+import Ai4LongWalk from '../../../../components/anim/lessons/Ai4LongWalk.tsx';
+import Ai5GraphWalk from '../../../../components/anim/lessons/Ai5GraphWalk.tsx';
 
 ## The problem
 
-A legal team indexes 800 contracts. They ask two questions. First: "What penalty does Acme owe if it delivers late?" Second: "What are the top risks across all our contracts?"
+A legal team indexes 800 contracts and asks two questions. "What penalty does Acme owe if it delivers late?" And then: "What are the top risks across all our contracts?"
 
-The first question lives in one or two chunks. Vector search finds them. The second question lives in no chunk. It is a statement about the whole set. Top-k search returns the 5 chunks most similar to the words "top risks". Those chunks come from whichever contracts happen to use that phrase. The answer looks confident and covers 5 chunks of 800 contracts.
+The answer to the first one is in one or two chunks, and vector search finds them. The answer to the second one is in no chunk. It is a statement about the whole set. Search returns the 5 chunks closest to the words "top risks". The answer sounds confident, and it covers 5 chunks out of 800 contracts.
 
-The GraphRAG paper (Edge et al., Microsoft) states this directly: "RAG fails on global questions directed at an entire text corpus", with "What are the main themes in the dataset?" as the example ([arXiv 2404.16130](https://arxiv.org/abs/2404.16130)). RAG means retrieval-augmented generation: finding relevant documents and putting them in the prompt.
+So the first thing to ask is how much text the answer depends on:
 
-This lesson covers two ways around it. One is to build a summary structure at index time (GraphRAG). The other is to skip retrieval and put everything in the prompt (long context). Then it compares both with plain RAG on cost.
+- **Local:** a few passages hold the answer. Use RAG (retrieval-augmented generation), which finds passages and puts them in the prompt.
+- **Whole document:** the answer needs all of one text.
+- **Whole corpus:** the answer needs all of many texts.
 
-## Naive solution: top-k and hope
+This lesson is about the last two.
 
-Raise k. Send 50 chunks, or 200. This helps a little and does not fix the shape of the problem. A question about "all contracts" needs information from every contract. And no k that fits in a prompt covers a corpus of 800. Rerankers (the [Reranking and Query Rewriting](/learn/ai/a5-rag/reranking-rewriting/) lesson) reorder what was retrieved, so they cannot help either.
+## Naive solution: raise k
 
-## The mechanism: GraphRAG
+Send 50 chunks, or 200. It helps a little. But a question about all contracts needs something from every contract, and no k that fits in a prompt covers them. A [reranker](/learn/ai/a5-rag/reranking-rewriting/) only reorders what the search already found, so it cannot help.
 
-GraphRAG moves the work to index time. Step through it.
+## One document: put it all in the prompt
+
+If the text fits in the window, the simplest design is to send all of it. This is **stuffing**. One call, no index, and no missed passage.
+
+It has two costs.
+
+**Money.** Every question pays to read the whole text again. A [prompt cache](/learn/ai/a2-inference-cost/prompt-caching/) makes the later reads cheap. That works when the questions arrive close together and the text before the question never changes. Even with a cache, it costs more per question than a few retrieved chunks. Without one, a corpus-size prompt costs about 100 times more.
+
+**Quality.** Models find facts at the start and the end of a long input more easily than [facts in the middle](/learn/ai/a1-model-function/hallucination-context/). A text that fits is not always a text that is used well.
+
+Three habits help:
+
+1. **Put the document first and the question last.** The large stable part then forms the cached prefix. Anthropic also reports better answers with this order.
+2. **Mark each document** with its own tags and its source, so the model can tell them apart.
+3. **Ask for quotes before the answer.** The model then works from the relevant passages. Anthropic's **citations** feature does this in the API: it returns the exact supporting passages, with pointers that are always valid places in the document. The quoted text does not count as output tokens. The input grows slightly.
+
+## Too long for one prompt: map-reduce
+
+**Map-reduce** splits the text. In the map step, one call per chunk writes a short summary. In the reduce step, one call reads all the summaries and answers. The map calls can run in parallel.
+
+<Ai4LongWalk client:visible />
+
+It has a built-in risk. The call that reads chunk 17 does not know what chunk 3 says. It drops a detail that looks small, and the reduce step cannot bring it back. No general loss rate exists, so measure it: ask questions with known answers, and count the misses.
+
+It is also slow and costly for many questions, because each new question reads every chunk again.
+
+## A whole corpus: summarize ahead of time
+
+**GraphRAG** is map-reduce done once, before any question arrives.
+
+1. **Extract.** A model reads each chunk and lists the entities, such as companies and clauses, and how they relate.
+2. **Build the graph.** Entities become nodes, and relationships become edges.
+3. **Find communities.** A clustering step groups nodes that are closely linked.
+4. **Summarize.** A model writes a summary of each community, and the system stores it.
 
 <Ai5GraphWalk client:visible />
 
-The pipeline in four steps, following the paper and the [GraphRAG docs](https://microsoft.github.io/graphrag/):
+A question can then take two paths. **Global search** asks each community summary for a partial answer and combines them. **Local search** starts at one entity and follows its edges to its neighbors and their text.
 
-1. **Extract.** An LLM (large language model) reads each chunk and lists entities, relationships and key claims.
-2. **Build the graph.** Entities become nodes and relationships become edges.
-3. **Find communities.** A clustering step (the docs name the Leiden technique) groups densely linked nodes, hierarchically.
-4. **Summarize.** An LLM writes a summary of each community, bottom-up. These summaries are stored.
-
-At query time there are two modes. **Global search** is "for reasoning about holistic questions about the corpus" by using the community summaries. Each summary produces a partial answer, and the partial answers are combined. **Local search** is "for reasoning about specific entities". Local search fans out from an entity to its neighbors and their text.
-
-The Microsoft Research blog reports results from pairwise LLM-grader tests. In these tests, the blog says GraphRAG beat a baseline RAG on comprehensiveness and diversity of answers. Faithfulness (measured with SelfCheckGPT) was similar. The test data was in the range of 1 million tokens. The blog gives no numeric win rates in its text, so we give none ([Microsoft Research](https://www.microsoft.com/en-us/research/blog/graphrag-unlocking-llm-discovery-on-narrative-private-data/)). The grader was a model, and the results are from one team's data sets.
-
-### The cost: heavy indexing
-
-Look at the steps. Step 1 is an LLM call over every chunk of the corpus. Step 4 is more LLM calls over all the communities. The Microsoft blog says the LLM processes the entire private dataset to build the graph. Neither the blog nor the docs gave a token or dollar figure, so we give none. Plan to measure it on a sample, then scale. Also plan for rebuilds. If documents change, the entities and summaries that depend on them go stale (the [Freshness and Index Updates](/learn/ai/a5-rag/freshness-updates/) lesson covers update pipelines).
-
-For a backend engineer: it is a **materialized view** of the corpus. You pay to precompute an answer shape, so that a query type that would otherwise scan everything becomes cheap. Like any materialized view, it must be refreshed when the base data changes.
-
-## The alternative: put it all in the prompt
-
-Models now accept very long prompts. Claude's pricing page lists a context window of up to 1M tokens for its current models. The page also says Sonnet 5.5 has no tiered long-context price (as of 2026-10-16, [claude.com/pricing](https://claude.com/pricing)). Why build an index at all? Put the corpus in the prompt and ask.
-
-Three costs answer that. This lesson gives cost first, since it is the one you can derive.
-
-**Cost per query.** Input tokens are billed on every query, so a prompt that carries the whole corpus pays for the whole corpus each time. RAG sends only a few retrieved chunks, so it is far cheaper per query, by about two orders of magnitude (~100x) at this size. Prices are on the [pricing page](https://claude.com/pricing).
-
-A prompt cache changes this ([the Prompt Caching and Prompt Layout lesson](/learn/ai/a2-inference-cost/prompt-caching/)). After the first write, the corpus is read at a deep discount. Cached long context is still dearer per query than RAG, but it can be close enough for many queries on one fixed corpus. It only works when queries arrive inside the cache window (5 minutes by default) and the text before the question is identical every time.
-
-**Quality.** A big window does not mean the model uses all of it well. Lost in the Middle (Liu et al.) found a pattern. Accuracy "is often highest when relevant information occurs at the beginning or end of the input context". For facts in the middle, accuracy is lower (the [Why Models Hallucinate, and the Context Window](/learn/ai/a1-model-function/hallucination-context/) lesson, [arXiv 2307.03172](https://arxiv.org/abs/2307.03172)). Databricks tested long-context RAG with several models, and the old models in the test degraded as context grew. Llama-3.1-405B averaged 0.623 at 16k, 0.594 at 32k and 0.587 at 64k. Claude-3-sonnet refused on copyright grounds in 3.7% of cases at 16k, 21% at 32k and 49.5% at 64k ([Databricks](https://www.databricks.com/blog/long-context-rag-performance-llms)). Those are 2024-era models. Newer models are better at long input, so test the model you will use. The direction is the warning.
-
-On the other side, a 2025 study compared the two directly. It found "LC generally outperforms RAG in question-answering benchmarks, especially for Wikipedia-based questions" (LC means long context), RAG did better on dialogue and general queries, and chunk-based retrieval lagged summarization-based retrieval, which came close to long context ([arXiv 2501.01880](https://arxiv.org/abs/2501.01880)). The abstract does not name the models. It says long context can win on quality. It does not say it wins on cost.
-
-**Latency.** Two times matter: TTFT, the time to first token, and TPOT, the time per output token. A long prompt must be prefilled before the first token, and prefill time grows with the prompt (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson). We have no sourced time for 500K tokens. A cache read can cut the work, and a cache miss will not.
-
-## When to pick which
-
-| Situation | Pick | Why |
-|---|---|---|
-| One document or a small set that fits | Long context | No index, no retrieval misses. Cache it for many queries. |
-| Large or growing corpus, many queries | RAG | Cost per query stays flat as the corpus grows. |
-| Questions about specific facts | RAG, local search | Few chunks hold the answer. |
-| Questions about the whole corpus | GraphRAG global, or map-reduce | No chunk holds the answer. |
-| Corpus changes every hour | RAG | A graph and summaries are costly to rebuild. |
-| Corpus beyond the window | RAG or GraphRAG | It does not fit. |
-
-For whole-document questions on one text that fits, the [Long-document Strategies](/learn/ai/a4-context/long-documents/) lesson shows the map-reduce option. GraphRAG is that idea done at index time, over a corpus.
-
-## Numbers
-
-| Fact | Value | Source |
-|---|---|---|
-| Context window, current Claude models | up to 1M tokens | Anthropic pricing |
-| GraphRAG indexing cost | heavy, no figure found | Qualitative |
+For a backend engineer this is a **materialized view**: a stored answer to an expensive query. It has the same price. Building it means model calls over the whole corpus, and then more calls over every community. When documents change, the summaries that used them go stale and must be [rebuilt](/learn/ai/a5-rag/freshness-updates/). Measure the cost on a sample before you index everything.
 
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
+| Design | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Vector RAG | Cheap per query, local answers | Fails on global questions | Most question-answering |
-| GraphRAG | Global answers, themes | Heavy LLM indexing, rebuilds | Stable corpus, theme questions |
-| Long context | No index, whole-text view | Cost per query, middle-loss risk | One document or a short list |
-| Cached long context | Much lower input cost | Same-prefix rule, 5-minute window | Many queries on one fixed corpus |
+| RAG | Few tokens per question. The cost stays flat as the corpus grows | Fails on whole-text questions | Most questions about facts |
+| One long prompt, cached | No index, no missed passage | More per question, weaker recall in the middle | One document that fits, many questions close together |
+| Map-reduce | Any size, no index | Every question reads everything, details get lost | A rare question over text that does not fit |
+| GraphRAG | Fast answers about the whole corpus | Heavy indexing, and rebuilds | A stable corpus and many theme questions |
+
+Many products need two of these. A cheap classifier sends local questions to RAG and global ones to the summaries.
 
 ## Make the call
 
@@ -167,16 +156,86 @@ Use the table on a real requirement. Read the limits first. Then pick.
 ## Interview lens
 
 <Callout type="tip">
-Classify the question first. "Is it local or global? A local question needs a few chunks, so I use RAG. A global question needs a whole-corpus view, so I use summaries built at index time or a map-reduce." Then say the cost shape out loud: a huge prompt pays for the whole corpus on every query.
+Classify the question first: "Is it local, whole-document, or whole-corpus? A local one gets RAG. One contract and 20 questions gets a cached prompt, with the question last and quotes first. Risks across all contracts get summaries built at index time." Then name the check: questions with known answers, run on each design.
 </Callout>
 
 <Callout type="mistake">
-Do not say long context makes RAG obsolete. With a huge prompt, the cost per query is far higher unless you cache. A large window does not guarantee that the model uses all of it. Do not say GraphRAG is a better RAG for all questions. It targets global ones and costs far more to build.
+Do not say "the window is 1M tokens, so RAG is obsolete". Every question pays for the whole prompt, and recall can fall as it grows. Do not call GraphRAG a better RAG. It serves global questions and costs far more to build.
 </Callout>
 
 ## Check yourself
 
-A GPU is a chip that does many calculations at once.
+<Quiz
+  client:visible
+  questions={[
+    {
+      q: 'A 400-page report must be summarized in full, and the text is far larger than the model window. Which strategy fits best?',
+      options: [
+        'Retrieval of the five best chunks, because it is the cheapest of the four options',
+        'Stuffing the whole report, because one call is the simplest design to build',
+        'Chunk and route, because a router call can pick the key pages for the summary',
+        'Map-reduce: every part must be read, and no single call can hold the text',
+      ],
+      answer: 3,
+      explain: 'A whole-document question needs all parts, and the text does not fit. Map-reduce reads every chunk and merges. Retrieval and routing read only a few chunks and would drop most of the report. Stuffing fails because the text exceeds the window.',
+    },
+    {
+      q: 'Which prompt order does Anthropic recommend for a 100,000-token document and one question?',
+      options: [
+        'Question first, then the document, so the model knows the goal before it reads',
+        'Document first, question last, and ask for quotes before the answer',
+        'Question at the start and again at the end, with no tags around the document',
+        'Document in the middle, with the question split across both of its ends',
+      ],
+      answer: 1,
+      explain: 'The guide says to put long data near the top and the query at the end, and to ask for relevant quotes first. The 30 percent figure is Anthropic\'s own test claim. The order also helps caching, since the long stable part forms the prefix.',
+    },
+    {
+      q: 'A team wants a number for how much information map-reduce loses, to put in a design doc. What is the right move?',
+      options: [
+        'Use 20 percent, since that is a common rule of thumb for summaries',
+        'Quote the OpenAI cookbook figure for the 31-chunk run in the design doc',
+        'Say no sourced rate exists, and measure it with questions of known answers',
+        'Use 0 percent, because each chunk is summarized by the same model as the reduce',
+      ],
+      answer: 2,
+      explain: 'The cookbook warns about detail loss but gives no loss rate. Its 31-chunk figures describe summary length and time. Any fixed percentage would be invented. Measure with a golden set on your own documents.',
+    },
+    {
+      q: 'Why is GraphRAG indexing costly?',
+      options: [
+        'It trains a new embedding model on the corpus',
+        'It stores every chunk three times in the graph',
+        'It needs a GPU to run the nearest-neighbor search',
+        'LLM calls over chunks and communities',
+      ],
+      answer: 3,
+      explain: 'Entity extraction is an LLM call over the whole corpus, and summaries are more LLM calls. It does not train an embedding model. The sources give no cost figure, so measure a sample.',
+    },
+    {
+      q: 'Why does a long-context prompt that holds the whole corpus cost far more per query than RAG, when both use the same model?',
+      options: [
+        'Long context uses a pricier model tier for any prompt over 100K',
+        'The whole corpus is billed as input tokens on every query',
+        'RAG is free, because retrieved chunks are not billed',
+        'Long context forces the model to write much longer answers',
+      ],
+      answer: 1,
+      explain: 'Input tokens are billed on every call, so carrying the whole corpus costs the whole corpus each time. RAG sends only a few chunks. RAG chunks are billed too, and answer length does not depend on prompt size.',
+    },
+    {
+      q: 'You have one 300K-token manual and 50 questions, all asked within a few minutes. Which is the strongest default?',
+      options: [
+        'Build a GraphRAG index first',
+        'Put the manual in a cached prompt',
+        'Raise top-k to 100 on a vector index',
+        'Split the manual into 100-token chunks',
+      ],
+      answer: 1,
+      explain: 'One document that fits, many queries in a window: the cache makes each query cheap and there are no retrieval misses. GraphRAG is heavy for one document, and tiny chunks lose context.',
+    },
+  ]}
+/>
 
 <Diagnose
   client:visible
@@ -215,70 +274,10 @@ A GPU is a chip that does many calculations at once.
   ]}
 />
 
-<Quiz
-  client:visible
-  questions={[
-    {
-      q: 'Which question does GraphRAG global search target?',
-      options: [
-        'What is the notice period in one named contract?',
-        'What themes run across the corpus?',
-        'Which chunk holds the text of clause 4.2?',
-        'What did the user ask in the previous turn?',
-      ],
-      answer: 1,
-      explain: 'Global search uses community summaries for holistic questions. Questions about one entity, one clause or the chat history are local, and vector retrieval already handles them.',
-    },
-    {
-      q: 'Why is GraphRAG indexing costly?',
-      options: [
-        'It trains a new embedding model on the corpus',
-        'It stores every chunk three times in the graph',
-        'It needs a GPU to run the nearest-neighbor search',
-        'LLM calls over chunks and communities',
-      ],
-      answer: 3,
-      explain: 'Entity extraction is an LLM call over the whole corpus, and summaries are more LLM calls. It does not train an embedding model. The sources give no cost figure, so measure a sample.',
-    },
-    {
-      q: 'Why does a long-context prompt that holds the whole corpus cost far more per query than RAG, when both use the same model?',
-      options: [
-        'Long context uses a pricier model tier for any prompt over 100K',
-        'The whole corpus is billed as input tokens on every query',
-        'RAG is free, because retrieved chunks are not billed',
-        'Long context forces the model to write much longer answers',
-      ],
-      answer: 1,
-      explain: 'Input tokens are billed on every call, so carrying the whole corpus costs the whole corpus each time. RAG sends only a few chunks. RAG chunks are billed too, and answer length does not depend on prompt size.',
-    },
-    {
-      q: 'You have one 300K-token manual and 50 questions, all asked within a few minutes. Which is the strongest default?',
-      options: [
-        'Build a GraphRAG index first',
-        'Put the manual in a cached prompt',
-        'Raise top-k to 100 on a vector index',
-        'Split the manual into 100-token chunks',
-      ],
-      answer: 1,
-      explain: 'One document that fits, many queries in a window: the cache makes each query cheap and there are no retrieval misses. GraphRAG is heavy for one document, and tiny chunks lose context.',
-    },
-    {
-      q: 'A cached long-context prompt is still more expensive per query than RAG. Why might a team pick it anyway for one fixed manual?',
-      options: [
-        'It needs no index, and the model sees the whole text',
-        'It is always cheaper than RAG once the cache is on',
-        'It avoids all middle-of-prompt recall problems',
-        'It lets the model skip reading the cached text',
-      ],
-      answer: 0,
-      explain: 'No index to build or refresh, and no retrieval misses, since the model sees everything. Caching narrows the cost gap, but it does not remove it. Long prompts can still lose facts in the middle, and the model still reads cached text.',
-    },
-  ]}
-/>
-
 ## Further reading
 
 - [From Local to Global: A Graph RAG Approach to Query-Focused Summarization](https://arxiv.org/abs/2404.16130): the GraphRAG paper.
 - [Microsoft GraphRAG documentation](https://microsoft.github.io/graphrag/): indexing steps and the search modes.
-- [Lost in the Middle](https://arxiv.org/abs/2307.03172): accuracy by position in a long prompt.
-- [Databricks: Long Context RAG Performance of LLMs](https://www.databricks.com/blog/long-context-rag-performance-llms): failure rates as context grows.
+- [Anthropic: citations](https://platform.claude.com/docs/en/build-with-claude/citations) and [long-context tips](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices)
+- [Lost in the Middle](https://arxiv.org/abs/2307.03172) and [Context Rot](https://www.trychroma.com/research/context-rot): how recall changes with length and position.
+- [OpenAI Cookbook: summarizing long documents](https://developers.openai.com/cookbook/examples/summarizing_long_documents)

@@ -1,6 +1,6 @@
 ---
-summary: 'A long agent run needs a different interface from a chat reply. Stream the plan and the steps so the run does not look frozen, let users interrupt and steer, make actions undoable with checkpoints, and ask for approval only where it matters, because users approve 97 percent of prompts.'
-requires: ['ai/a3-llm-apis/streaming', 'ai/a3-llm-apis/tool-calling-protocol']
+summary: 'A spinner for six minutes looks like a crash. Show the plan and each step, let the user interrupt and steer, and make actions easy to undo. Say clearly what undo does not cover.'
+requires: ['ai/a3-llm-apis/streaming', 'ai/a7-agents-prod/human-in-the-loop']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -10,104 +10,70 @@ import Ai7UxTimeline from '../../../../components/anim/lessons/Ai7UxTimeline.tsx
 
 ## The problem
 
-A chat reply takes seconds. An agent run can take minutes. In that time the agent reads files, calls tools, edits things, and sometimes goes the wrong way. The user is waiting and has only a spinner to look at.
+An agent run takes six minutes. The screen shows "Thinking..." and nothing else. After one minute the user believes that it is stuck, cancels it, and starts again. The run was fine.
 
-That creates three problems. The user cannot tell if the run is working or stuck. The user cannot stop a wrong turn until it ends. And when it ends with a bad result, the user cannot easily undo it. Good agent UX answers three questions at every moment. The questions are what it is doing, can I change course, and can I take it back.
+Another user waits to the end. The agent took a wrong turn in the first minute, and the result is useless. The user could not stop it, and now cannot undo it.
 
-This lesson covers the interface. The reliability side lives elsewhere: the [Loop Control and Stopping](/learn/ai/a7-agents-prod/loop-control/) lesson stops runaway loops, and the [Human-in-the-Loop](/learn/ai/a7-agents-prod/human-in-the-loop/) lesson gates actions with a human. Here we ask what the human sees.
+A good agent screen answers three questions at every moment. What is it doing? Can I change its course? Can I take it back?
 
-## Naive design: a spinner, then a result
+## Show what it is doing
 
-The simplest agent UI shows "Thinking..." and, at the end, a final answer. It has two failures.
+[Streaming](/learn/ai/a3-llm-apis/streaming/) solves this for a chat reply. A long run needs more than text.
 
-The first is **opacity**. [The Streaming Responses lesson](/learn/ai/a3-llm-apis/streaming/) showed that users feel the time to the first visible output, not the time to the last token. An agent run is that problem at a larger scale. A run with no visible progress looks frozen after a few seconds. Users then cancel or resubmit runs that were working fine.
+- **A plan** says where the run is going. It is short, and a wrong plan is cheaper to catch than a wrong edit.
+- **A list of steps** says where it is now: "Reading config.py", "Running tests". Show the current step in full, and fold the older ones into one line. Show what the agent found, not only what it did.
+- **Time and cost so far.** If the time grows and no new step appears, say so.
 
-The second is **a blind approval gate**. Many designs add a popup before each risky action: "Allow this tool call? Yes / No". It feels safe. Anthropic's data says it often is not. In its post on making auto mode the default in Claude Code (dated 2026-08-07), Anthropic writes: "Data suggests that manual review can become habitual: users approve 97% of permission prompts in Claude Code." The same post reports that "when Claude presents a plan for approval, users reject 39% of them". The numbers are for Claude Code users. They show the shape of the problem, not a law for your product. But a prompt that is approved 97 times in 100 is a rubber stamp. The 3 that matter hide among the 97.
+Build the screen from the run's stream of events and nothing else. Then a reload shows the same rows, and a second device shows them too.
 
-## Show progress: the plan, then the steps
+## Let the user change its course
 
-Anthropic's agent-design guide says: "Prioritize transparency by explicitly showing the agent's planning steps." Two kinds of signals do most of the work.
+**Interrupting** stops the run. **Steering** adds a message while it works: "use Redis, not memory". The agent reads the message at its next step.
 
-A **plan** says where the run is going before it starts. It is short, and the user can reject it cheaply. The 39% plan rejection rate in the Anthropic post suggests users do act on a plan when they see one. That suggests a wrong plan is cheaper to catch than a wrong edit.
+**Undo** needs **checkpoints**: a saved copy of the files before each user prompt. If a turn goes wrong, the user goes back to the last good point.
 
-A **step stream** says where the run is now. Each tool call or file edit becomes one row: "Reading config.py", "Running tests". The rows come from the same events you already stream (the [Streaming Responses](/learn/ai/a3-llm-apis/streaming/) lesson). Group them: show the current step in full and fold the older ones into one line. Show what the agent found, not only what it did, and link sources so the user can check them.
-
-Add **time and cost so far**. A run with a budget cap (the [Loop Control and Stopping](/learn/ai/a7-agents-prod/loop-control/) lesson) can show spend against the cap. Show it in plain units, such as elapsed time and dollars. Do not show a number you did not measure. A cost meter also answers the question "is it stuck". If elapsed time grows and no new step appears, say so.
-
-A small handler turns raw events into rows. The event shape here is made up for illustration. Real SDKs name their events differently. The point of the sketch is the design: the screen is a pure function of the event stream, so a reload or a replay shows the same rows.
-
-```typescript title="progress.ts"
-type AgentEvent =
-  | { type: 'plan'; steps: string[] }
-  | { type: 'step_start'; id: string; label: string }
-  | { type: 'step_end'; id: string; ok: boolean }
-  | { type: 'error'; message: string };
-
-function reduce(rows: Row[], e: AgentEvent): Row[] {
-  switch (e.type) {
-    case 'plan':
-      return [...rows, { kind: 'plan', lines: e.steps }];
-    case 'step_start':
-      return [...rows, { kind: 'step', id: e.id, label: e.label, state: 'running' }];
-    case 'step_end':
-      return rows.map((r) => (r.kind === 'step' && r.id === e.id ? { ...r, state: e.ok ? 'done' : 'failed' } : r));
-    case 'error':
-      return [...rows, { kind: 'error', message: e.message }];
-  }
-}
-```
-
-## Interrupt, steer, and rewind
-
-A user who sees a wrong turn should be able to say so now. **Interrupting** stops the run. **Steering** adds a message that changes it mid-run. In Claude Code, a user can type while the agent works. The docs call this queueing messages while Claude works.
-
-The undo side is **checkpoints**. The Claude Code checkpointing docs say it "automatically captures the state of your code before each prompt you send that starts a turn". Every such prompt creates a new checkpoint. Run `/rewind`, or press Esc twice when the prompt box is empty, to open the rewind menu. The menu lists these actions: restore code and conversation, restore conversation only, and restore code only. It also lists summarize from here and summarize up to here. The docs list the limits too. Rewind does not track files changed by Bash commands. A subagent's edits are usually not restored. Edits made outside the session are normally not captured. The docs say plainly that checkpoints are not a replacement for version control.
-
-Follow one run. It has a steer and a rewind. Notice that the steer message gets no checkpoint of its own. The docs say a message typed mid-turn "has none of its own". Edits made after that message count toward the prompt that started the turn.
+Follow one run with a steer and a rewind.
 
 <Ai7UxTimeline client:visible />
 
-The design lesson: an **undo** is only as good as what it covers. If the agent can change things the checkpoint does not track, the UI must say so. Say so before the run, not after. Prefer reversible actions by default. Write a draft, not a send. Stage a change, not a deploy. Propose a diff, not an overwrite. Put the one-way actions behind a gate.
+An undo is only as good as what it covers. In Claude Code, for example, rewind does not track files changed by shell commands. A sent email has no undo at all. So say what is not covered before the run, not after.
 
-## Approvals that mean something
+Better still, prefer actions that can be undone. Write a draft, not a sent email. Show a change, not an overwrite. Move a file to a trash folder, not to nowhere.
 
-Approval fatigue is easy to see. If users approve almost every prompt, rejections are rare, and the few that matter hide among the many that do not. Anthropic reports that rate for Claude Code users, and I apply it here as an assumption to your product. The lesson is the shape: when almost every prompt is approved, a user stops reading them.
+## Ask rarely, and ask well
 
-Four changes help.
+A popup before every tool call trains people to click yes. [Human-in-the-Loop](/learn/ai/a7-agents-prod/human-in-the-loop/) shows the numbers and the tiers. For the screen, three rules follow:
 
-- **Ask less.** Gate only the actions that are hard to undo or reach outside the sandbox (the [Sandboxes and Code Execution](/learn/ai/a7-agents-prod/sandboxes-code-execution/) lesson). Let reversible ones run, and let rewind cover them.
-- **Show the exact action.** Show the command or the diff, not "Allow this tool?". A reviewer can only judge what they can see.
-- **Make the rare prompt stand out.** If 3 in 40 prompts are risky, style them differently and say why.
-- **Gate the plan.** One plan review replaces many step reviews, and people do read plans: Claude Code users rejected 39% of the plans they were shown (the Anthropic post from the start of this lesson).
+- Ask only before actions that undo cannot cover.
+- Show the exact command or the exact change. "Allow this tool?" gives the user nothing to judge.
+- Make the rare risky prompt look different, and say why it is risky.
 
-Log each decision ([the Agent Identity and OAuth for Tools lesson](/learn/ai/a7-agents-prod/agent-identity-oauth/) audit trail). The log lets you measure your own approval rate and see if it drifts toward 100%.
+## Design the failure screens
 
-## Failure states and correction
+A run can fail in several ways: a tool breaks, the model refuses, a limit stops it, or the user's network drops. "Something went wrong" helps nobody. For each case, say what happened, what was kept, and what the user can do next: retry, edit the prompt, or rewind.
 
-Design the failure screens as carefully as the happy path. A run can fail in at least four ways. The ways are: a tool errors, the model refuses, a limit stops it, or the user's network drops. For each one, the UI should say what happened and what was kept. It should also say what the user can do next: retry, edit the prompt, or rewind. "Something went wrong" tells the user nothing.
+Make a correction cost one click. Each correction is also a label that [improves the tests](/learn/ai/a8-evals/feedback-flywheel/), so log it with the run id.
 
-Make correction cheap. If the user can edit the prompt, regenerate, or mark a step as wrong in one click, they correct small errors early. Each correction is also a labeled signal: log it with the run id for your evals (the [The Feedback Flywheel](/learn/ai/a8-evals/feedback-flywheel/) lesson). Show confidence only if it is calibrated against real outcomes. An unearned "95% sure" teaches users to over-trust.
+Show a confidence number only if you have checked it against real results. A made-up "95% sure" teaches people to stop checking.
 
-That is **trust calibration**. Over-trust means approving without looking. Under-trust means re-doing the agent's work by hand. The right amount of visible signal moves users between the two.
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Spinner only | Clean screen | No trust, cancelled runs | Runs under a few seconds |
-| Plan up front | Cheap review of direction | One more step before work starts | Runs that edit or spend |
-| Full step stream | Users see liveness and detail | Noise, more to read | Long runs, power users |
-| Approve every action | Feels safe | Fatigue, rubber stamps | Almost never |
-| Approve risky actions only | Prompts that get read | You must classify risk | Mixed reversible and one-way actions |
-| Checkpoints and rewind | Cheap undo for tracked changes | Limits: untracked changes remain | Edits to files or state you can snapshot |
+| Spinner only | A clean screen | No trust, cancelled runs | Runs of a few seconds |
+| Plan first | A cheap review of the direction | One more step before work starts | Runs that edit or spend |
+| Full list of steps | The user sees progress | More to read | Long runs |
+| Approve risky actions only | Prompts that people read | Every action must be sorted by risk | A mix of safe and one-way actions |
+| Checkpoints and rewind | Cheap undo | Some changes are not covered | Edits to files or saved state |
 
 ## Interview lens
 
 <Callout type="tip">
-Answer in three layers: "Show progress, so the run is not a black box: a plan, then streamed steps with elapsed time and cost. Allow control: interrupt, steer, and rewind to a checkpoint. Gate only the risky, one-way actions, with the exact command visible. The reason is that users approve 97% of generic prompts and stop reading them." Then say how you would measure it: approval rate, rewind rate, and correction rate.
+Answer in three layers: "Show progress: a plan, then steps with time and cost. Give control: interrupt, steer, and rewind. Gate only the actions that cannot be undone, with the exact command on screen." Then say how you would measure it: how often users approve, rewind, and correct.
 </Callout>
 
 <Callout type="mistake">
-Do not say "add a confirmation dialog" as the whole safety plan. Do not claim undo covers everything: it covers what it tracks. And do not hide failure behind a generic error. Say what was kept and what to do next.
+Do not offer a confirmation dialog as the whole safety plan. Do not say that undo covers everything. And do not hide a failure behind a general error.
 </Callout>
 
 ## Check yourself
@@ -115,17 +81,6 @@ Do not say "add a confirmation dialog" as the whole safety plan. Do not claim un
 <Quiz
   client:visible
   questions={[
-    {
-      q: 'In Claude Code, a user types a message while the agent is working. Which statement about checkpoints is correct?',
-      options: [
-        'The message gets its own checkpoint, so it can be rewound alone',
-        'It has none; its edits join the turn\'s checkpoint',
-        'The message cancels the current checkpoint and creates a new one',
-        'The message is checkpointed only if it contains a file edit request',
-      ],
-      answer: 1,
-      explain: 'Checkpoints are taken for prompts that start a turn. A message typed mid-turn has none of its own, and the edits after it belong to the prompt that started the turn.',
-    },
     {
       q: 'An agent run deletes files with a Bash command (rm). The user opens rewind and restores code. What happens to the deleted files?',
       options: [

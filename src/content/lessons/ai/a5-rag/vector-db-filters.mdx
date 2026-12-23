@@ -1,30 +1,25 @@
 ---
-summary: 'Real queries filter by tenant, date or type. A filter applied after the index scan can return 4 rows when you asked for 10. Learn pre-filter, post-filter and filterable graphs, then choose pgvector, a dedicated database, or a managed service.'
+summary: 'Real searches filter by tenant, date, or type. A filter that runs after the index scan can return 4 rows when you asked for 10, with no error. Learn the three ways to combine a filter with a vector index, then choose where the vectors live.'
 requires: ['ai/a5-rag/ann-indexes']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
-import Ai5FiltPost from '../../../../components/anim/lessons/Ai5FiltPost.tsx';
 import Decide from '../../../../components/lesson/Decide.tsx';
+import Ai5FiltPost from '../../../../components/anim/lessons/Ai5FiltPost.tsx';
 
 ## The problem
 
-A customer opens your support assistant and asks a question. The search must return the 10 chunks nearest to the question, but only chunks that customer is allowed to see. That is a vector search with a **filter**. A filter is a condition on stored fields such as tenant, date, language or document type.
+A customer asks a support assistant a question. The search must return the 10 chunks nearest to the question, but only from that customer's own documents. It returns 3. No error appears, and the model answers from less text than planned.
 
-The [ANN Indexes and Billion-Scale Search](/learn/ai/a5-rag/ann-indexes/) lesson tuned the index for speed and recall with no condition attached. A filter changes the problem. The index knows distances between vectors. It does not know which vectors belong to tenant A.
-
-<CrossTrackLink id="10-advanced/vector-databases">
-Backend the [Vector Databases](/learn/backend/10-advanced/vector-databases/) lesson already showed the trap. In pgvector, the scan uses the approximate index first, then applies the filter. So a condition that matches 10% of rows with `ef_search` 40 leaves about 4 rows. It listed three fixes: iterative index scans, a B-tree index on the filter column, and partial indexes or partitions. This lesson goes through the strategies in order, shows the failure in motion, and adds how to choose a database.
-</CrossTrackLink>
+This is a vector search with a **filter**: a condition on a stored field, such as tenant, date, or language. The [index](/learn/ai/a5-rag/ann-indexes/) knows the distances between vectors. It does not know which vectors belong to tenant A.
 
 ## Naive solution: search, then filter
 
-This is **post-filtering**. Ask the index for its nearest candidates, then drop those that fail the filter. The pgvector README states it plainly: "With approximate indexes, filtering is applied after the index is scanned." Its example: "If a condition matches 10% of rows, with HNSW and the default hnsw.ef_search of 40, only 4 rows will match on average."
+This is **post-filtering**. Ask the index for its nearest candidates, then drop those that fail the filter.
 
-The idea is simple. The index returns a fixed number of candidates. Only the share that matches the filter survives. A tenant that owns 1% of the data would see almost nothing. The failure is silent. The query runs, returns fewer rows than asked, and no error appears. The model downstream answers from less context than you planned.
+The index returns a fixed number of candidates. In pgvector, the vector extension for Postgres, the default is 40. If the filter matches 10% of the rows, about 4 survive. A tenant that owns 1% of the data sees almost nothing.
 
 Step through the failure, then the first fix.
 
@@ -32,27 +27,20 @@ Step through the failure, then the first fix.
 
 ## The mechanism: three strategies
 
-**Pre-filtering.** Find the rows that match the filter first, then search only those. If the match set is small, you can compare the query with every one of them. That is an exact search over a subset, so recall is perfect and the answer always has min(k, matches) rows. The cost is work in proportion to the number of matching rows. The pgvector README says exact indexes "work well for conditions that match a low percentage of rows". Otherwise, the README says approximate indexes "can work better." In Postgres, the start it gives is a B-tree index on the filter column.
+**Keep scanning.** Use the same index, but let the scan continue when too few rows pass. pgvector calls this an **iterative scan**. For a filter that matches 10%, it finds 10 rows after a few hundred candidates. For a very rare match it would need far more, so it stops at a cap and still returns a short list.
 
-**Post-filtering with iterative scans.** Keep the approximate index and let the scan continue when too few rows pass. Version 0.8.0 of pgvector added iterative index scans. You turn them on with `hnsw.iterative_scan`, set to `strict_order` or `relaxed_order`. Strict keeps results in exact order by distance. Relaxed allows them slightly out of order for better recall. The scan stops at `hnsw.max_scan_tuples`, 20,000 by default. At a 10% match it needs only a few hundred candidates for 10 rows. At a very rare match, it would need far more than the cap. The scan stops early, so you get only a couple of rows.
+**Filter first, then compare everything.** Find the matching rows with a normal database index, then compare the query with every one of them. This is **pre-filtering** with an exact search. The result is always complete. The work grows with the number of matching rows, so it fits a small tenant.
 
-**Filterable HNSW.** Check the filter while walking the graph, and only keep matching points. This sounds ideal, but it has a trap. If most points are skipped, the walk can lose its path through the graph.
+**Filter while walking the graph.** An HNSW index is a graph that links each vector to its neighbors. The search can skip points that fail the filter. But if it skips most points, the walk loses its path, because the graph splits into islands. The fix is to add extra links between points with the same field value. Dedicated vector databases such as Qdrant do this when you declare the filter field before you load the data.
 
-Qdrant's article on filterable HNSW shows this. Its author ran a 2019 experiment on his own modified Python HNSW, not on the Qdrant product. With m = 16, precision@10 was 0.85 at one setting of his test parameter and 0.05 at the next. His explanation is that once enough nodes are removed, the graph splits into islands. Then the search cannot cross between them. The fix he proposes is extra edges built within each category, so each category stays connected on its own. Qdrant's docs tell you to create payload indexes on fields you filter by. Ideally, create them before you load data, so the engine can plan around them. Without an index, filtering still returns correct results, but it is not accelerated.
-
-### See the rows returned
-
-Take an index of 1,000,000 rows. The query wants 10 results, and the index scan returns 40 candidates (pgvector's default `ef_search`). Say 10% of the rows match the filter. The post-filter then returns 4 of 10. The iterative scan returns 10, and the exact scan returns 10. Now say only 0.01% of the rows match. The post-filter returns 0.004 rows (essentially none). The iterative scan returns about 2 of 10. The exact scan over 1,000,000 rows compares just 100 vectors and returns 10. At very low selectivity, pre-filtering plus exact scan is the only strategy that returns the full 10. The numbers assume matching rows are spread evenly in the index. A tenant whose data sits in one region of the vector space behaves differently, so measure on your own filters.
+The share of rows that match decides between them. If most rows match, a post-filter is enough. If a tenth match, keep scanning. If almost none match, filter first.
 
 ```sql title="filtered_search.sql"
 -- pgvector 0.8.0 or later
-CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops)
-  WITH (m = 16, ef_construction = 64);
+CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX ON items (tenant_id);          -- exact path for small tenants
 
 SET hnsw.iterative_scan = relaxed_order;    -- keep scanning until enough rows pass
-SET hnsw.max_scan_tuples = 20000;           -- the default cap
-
 SELECT id, content
 FROM items
 WHERE tenant_id = 42
@@ -62,35 +50,23 @@ LIMIT 10;
 
 ## Choosing where vectors live
 
-Three families, and no single winner. These are decision points, not benchmarks.
+**In the main Postgres, with pgvector.** Vectors sit beside the rows, in the same transaction and backup. A tenant filter is an ordinary `WHERE`. The limit is one machine, whose memory the index shares with everything else.
 
-**pgvector in your Postgres.** Vectors sit beside your rows, in the same transaction, backup and permission model. A tenant filter is an ordinary `WHERE`. You get the limits of one node, and the vector index must share memory with everything else. The pgvector README lists vector indexes up to 2,000 dimensions for the `vector` type.
+**In a dedicated vector database.** It is built around filtered search and can spread vectors over many machines. It is one more system to run, and it must stay in sync with the main database.
 
-**A dedicated vector database** such as Qdrant. It is built around filtered search, with payload indexes and a filterable graph, and it can shard vectors across machines. You pay for another system to run, and you must keep it in sync with your source of truth.
+**In a service on object storage**, such as turbopuffer. Storage is cheap and the scale is large. The first query on cold data is slow. Its docs give a median of 874 ms cold and 14 ms cached for 1 million documents (as of 2026-10-16).
 
-**An object-storage-based service** such as turbopuffer. Its docs say object storage is the durable store and a write is durable once it returns. The first query on a namespace reads object storage directly: on 1 million documents, p50 874 ms. After that the namespace is cached on NVMe and the p50 is 14 ms (turbopuffer architecture docs, as of 2026-10-16). Cold queries take 3 to 4 round trips of about 100 ms each. The trade is cost and scale against a slow first query. Both numbers are medians for 1 million documents, so do not read them as p90 or as your latency.
-
-The docs of Pinecone and turbopuffer do not say whether their filters apply before or after the vector search. So ask: how does this system combine my filter with its index, and what happens at 0.1% selectivity? Then run your own filters at your own selectivity and count the rows that come back.
-
-## Numbers
-
-| Fact | Value | Source |
-|---|---|---|
-| Post-filter rows, 10% match, ef_search 40 | about 4 | pgvector README |
-| Iterative scan | from pgvector 0.8.0; cap 20,000 tuples | pgvector README |
-| Filterable-HNSW experiment | precision@10 0.85 to 0.05, m = 16 | Qdrant article, author's 2019 Python test |
-| turbopuffer, 1M docs | p50 874 ms cold, 14 ms cached | turbopuffer docs |
-| Cold query round trips | 3 to 4, about 100 ms each | turbopuffer docs |
+For any of them, ask one question: what happens when the filter matches 0.1% of the rows? Then run your own filters and count the rows that come back.
 
 ## Trade-offs
 
-| Strategy | You gain | You pay | Choose when |
+| Strategy | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Post-filter | One simple index scan | Short results at low selectivity | The filter keeps most rows |
-| Iterative scan | Full results at moderate selectivity | More scanning, a cap on work | Filter keeps 1% or more |
-| Pre-filter and exact | Perfect recall on the subset | Work grows with matching rows | A tenant or partition is small |
-| Filterable graph | Fast at many selectivities | Extra edges and index setup | A dedicated DB with payload indexes |
-| Partition or partial index | An index per tenant | Many indexes to maintain | Few big tenants |
+| Post-filter | One simple index scan | Short results when few rows match | The filter keeps most rows |
+| Iterative scan | Full results for a moderate filter | More scanning, up to a cap | The filter keeps about 1% or more |
+| Pre-filter and exact search | Perfect recall | Work grows with matching rows | The tenant is small |
+| Filterable graph | Fast for many kinds of filter | Extra links and setup | A dedicated database |
+| An index per tenant | Full isolation | Many indexes to maintain | A few big tenants |
 
 ## Make the call
 
@@ -168,11 +144,11 @@ Use the table on a real requirement. Read the limits first. Then pick.
 ## Interview lens
 
 <Callout type="tip">
-Name the failure before you are asked: "A post-filter on an ANN (approximate nearest neighbor) index returns about ef_search x selectivity rows. At 10% that is 4 of 40. So I would use iterative scans or a B-tree index plus exact scan for small tenants. I would also test results at the smallest tenant size." Then say how you pick the store: scale, filter shape, and who runs it.
+Name the failure before you are asked: "A post-filter on a vector index returns only the share of candidates that match. At 10% that is 4 of 40. So I use iterative scans, or an exact scan for small tenants, and I test at the smallest tenant size."
 </Callout>
 
 <Callout type="mistake">
-Do not claim a filter "just works" on a vector index. Do not quote the drop in precision@10 from 0.85 to 0.05 as a Qdrant benchmark. It came from the article author's own 2019 experiment on filterable HNSW. And do not use a tenant filter as your only permission check without testing for results that leak across tenants. The [Permissions in Retrieval](/learn/ai/a5-rag/retrieval-permissions/) lesson covers permissions.
+Do not claim that a filter "just works" on a vector index. And a tenant filter is not a full permission system. [Permissions in Retrieval](/learn/ai/a5-rag/retrieval-permissions/) covers who may read what.
 </Callout>
 
 ## Check yourself
@@ -240,17 +216,6 @@ Do not claim a filter "just works" on a vector index. Do not quote the drop in p
       explain: 'A tiny match set is cheap to scan completely, so recall is perfect and the full k rows return. Exact search is not always faster. It still applies the filter, and the query still needs an embedding.',
     },
     {
-      q: 'The Qdrant filterable-HNSW article reports precision@10 falling from 0.85 to 0.05. How should you cite that number?',
-      options: [
-        'As what the author saw in a 2019 test on his own Python HNSW',
-        'As the precision you should expect from Qdrant in production',
-        'As a standard result that every HNSW index shows',
-        'As proof that pre-filtering is always safer than graph filtering',
-      ],
-      answer: 0,
-      explain: 'It came from the author\'s own modified Python implementation, not from the Qdrant product. It illustrates how removed nodes can split a graph. It is not a production benchmark or a rule for all HNSW indexes.',
-    },
-    {
       q: 'turbopuffer docs give p50 874 ms for a cold query and 14 ms cached, on 1M documents. What do these numbers tell you?',
       options: [
         'The tail is below 874 ms for sure',
@@ -261,12 +226,22 @@ Do not claim a filter "just works" on a vector index. Do not quote the drop in p
       answer: 1,
       explain: 'They are p50 figures for 1 million documents. They say nothing about the tail or other sizes. The docs also say cached queries still make one object-storage round trip for strong consistency.',
     },
+    {
+      q: 'A graph index skips every point that fails the filter while it walks. Why can it miss good matches?',
+      options: [
+        'The filter changes the distance between two vectors',
+        'The matching points lose their links and split into islands',
+        'The database locks the rows that the filter skips',
+        'The query vector must be embedded again for each skip',
+      ],
+      answer: 1,
+      explain: 'The walk moves from neighbor to neighbor. When most neighbors are skipped, no path leads to some of the matches. Extra links between points with the same field value repair the path.',
+    },
   ]}
 />
 
 ## Further reading
 
 - [pgvector README](https://github.com/pgvector/pgvector): the filtering section, iterative scans, defaults.
-- [Qdrant, Filterable HNSW](https://qdrant.tech/articles/filterable-hnsw/): the 2019 experiment and the per-category edges idea.
-- [Qdrant, Filtering](https://qdrant.tech/documentation/concepts/filtering/): payload indexes and unindexed filtering.
-- [turbopuffer, Architecture](https://turbopuffer.com/docs/architecture): object storage, NVMe cache, cold and cached p50.
+- [Qdrant, Filterable HNSW](https://qdrant.tech/articles/filterable-hnsw/): how skipped points split the graph.
+- [turbopuffer, Architecture](https://turbopuffer.com/docs/architecture): object storage and its cache.

@@ -1,90 +1,176 @@
 ---
-summary: 'When a chat outgrows the window, replace old turns with a summary, clear stale tool results first, and keep durable facts in files. Each step saves tokens and risks losing a detail you needed.'
-requires: ['ai/a4-context/context-budgeting']
+summary: 'A long run fills the window, mostly with old tool results. Cap what comes in, clear stale results in batches, keep decisions in a notes file, and summarize only when that is not enough. Each step saves tokens and can lose a detail.'
+requires: ['ai/a4-context/context-budgeting', 'ai/a2-inference-cost/prompt-caching', 'ai/a3-llm-apis/tool-calling-protocol']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
+import Decide from '../../../../components/lesson/Decide.tsx';
+import Ai6CtxWalk from '../../../../components/anim/lessons/Ai6CtxWalk.tsx';
 import Ai4CompactWalk from '../../../../components/anim/lessons/Ai4CompactWalk.tsx';
 import Ai4CompactSim from '../../../../components/anim/lessons/Ai4CompactSim.tsx';
 
 ## The problem
 
-A coding agent has worked for two hours on a refactor. It has read 40 files and run the tests 15 times. The context holds 150,000 tokens and the window is 200,000. It has room for only a few more turns. The refactor needs many more.
+A coding agent has worked for two hours on a refactor. An **agent** is a model that calls tools in a loop until the task is done. This one has read 40 files and run the tests 15 times. Its context holds 150,000 tokens, and the window is 200,000. It has room for only a few more turns, and the refactor needs many more.
 
-The [Context Window Budgeting](/learn/ai/a4-context/context-budgeting/) lesson listed the choices: append forever, drop old turns, or shrink the history. This lesson is about shrinking it well. The goal is to keep what the task needs and drop what it does not, at a cost you can state.
+A chat adds a few hundred tokens per turn. An agent adds far more, because each step ends with a tool result: a file, a search page, a test log. The whole history is sent again on every call. So the cost of a run is the sum of the context at every step, not the final size. Quality also drops as the window fills, as [Context Window Budgeting](/learn/ai/a4-context/context-budgeting/) showed.
 
 ## Naive solutions
 
-**Cut the oldest turns.** This is a sliding window. It is simple and predictable. It also deletes the early turns that hold the task goal, the user's rules, and the decisions made so far. The agent then repeats work or contradicts a past decision.
+**Cut the oldest turns.** This is a sliding window. It is simple, but the early turns hold the goal, the user's rules, and the decisions so far. The agent then repeats work or contradicts itself.
 
-**Stop and start over.** Clear the chat and begin a new session. The agent loses all state and must rediscover it. For a two-hour task that is a large loss.
+**Start over.** The agent loses everything and must find it again.
 
-Both treat all tokens as equal. They are not. A decision ("we use the adapter pattern, not inheritance") is worth far more per token. The 4,000-token output of a test run that passed 20 turns ago is worth far less per token.
+Both treat all tokens as equal. They are not. The decision "we use the adapter pattern, not inheritance" is worth a lot. The 4,000-token log of a test run that passed 20 turns ago is worth almost nothing.
 
-## The mechanism: three levers
+So shrink the history in order of value. Start with the cheap and safe steps, and end with the lossy one.
 
-There are three tools. They go from cheap and safe to costly and lossy, and from client-side to server-side. Use them in that order.
+## Step 1: let less in
 
-**Lever 1: clear stale tool results.** Old tool output is the safest thing to remove. Anthropic's context engineering guide calls tool result clearing the "safest lightest touch" form of compaction. Anthropic's **context editing** feature does this by rule. Once the prompt passes a trigger, the API removes the oldest tool results. It keeps the most recent ones. The strategy `clear_tool_uses_20250919` (a beta feature, as of 2026-10-16) has these defaults in the docs: a trigger of 100,000 input tokens, and the 3 most recent tool uses kept. A cleared result is replaced by placeholder text that tells the model it was removed. You can exclude tools whose output must stay, and set a minimum amount to clear. The tool inputs, meaning the calls themselves, stay unless you turn on clearing for them. Source: [context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing).
+The cheapest token is the one that never enters.
 
-**Lever 2: compaction.** **Compaction** replaces the older turns of a conversation with a summary that the model writes. Anthropic's compaction docs say the summary is written on the server, so you need no summarizer code. With the token-threshold form, the API watches the input size. Per the docs (as of 2026-10-16), the default trigger is 150,000 input tokens. The value must be at least 50,000. `input_tokens` is the only trigger type. When the trigger fires, "the API automatically drops all content blocks prior to the `compaction` block, continuing the conversation from the summary". The docs also describe an on-demand form where your application decides when to compact. Both are beta features, so check the page before you build on them: [compaction](https://platform.claude.com/docs/en/build-with-claude/compaction), [at a token threshold](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold).
+- **Cap tool output.** Return pages, and only the fields the model needs.
+- **Load just in time.** Keep a light pointer, such as a file path or a saved query, and read the content only when the step needs it. A path costs a few tokens. The file can cost thousands. The price is more tool calls, and each one is a model round trip.
+- **Send wide reading elsewhere.** A [subagent](/learn/ai/a6-agents/subagents/) searches in its own window and returns a short summary.
 
-Two details change the design.
+## Step 2: clear old tool results
 
-- **Recent turns.** The threshold form does not keep recent turns by itself. The docs show a `pause_after_compaction` option. The API stops after it writes the summary. Your code then adds the last few messages back after the compaction block. Recent turns stay word for word, and old turns become prose.
-- **Cost.** Compaction is an extra model call. The docs say the top-level `usage` numbers do not include it. You must add up the `usage.iterations` entries to see the true bill.
+Once the agent has used a result, the raw text rarely matters again. Clearing it is the safest cut, because the data is usually not lost. A file can be read again, and a search can be run again.
 
-Claude Code and the Agent SDK compact for you when the window nears its limit. The Agent SDK docs say it keeps recent exchanges and key decisions, and emits a `compact_boundary` message when it happens. They also say that "specific instructions from early in the conversation may not be preserved", and that persistent rules belong in CLAUDE.md, which is re-injected on every request.
+Anthropic's API can do this by rule, with a feature called **context editing**. When the prompt passes a trigger, the API removes the oldest tool results and keeps the newest few. A short placeholder tells the model that a result was removed. As of 2026-10-16 it is a beta feature. Its defaults are a trigger of 100,000 input tokens and the 3 most recent tool uses kept.
 
-**Lever 3: files outside the window.** Write durable facts to a file, and read them back when needed. The memory tool does this. The docs describe a directory of memory files that your application stores. They say that memory "preserves the information that must survive summarization". A progress log, a decisions list, and a checklist are typical. Also keep the raw transcript in your own storage. If the summary loses a fact, you can find it.
+**Clear in batches, not on every step.** A [prompt cache](/learn/ai/a2-inference-cost/prompt-caching/) matches an unchanged prefix. Clearing a little on each step changes the prefix on each step. One big clear changes it once, and then it stays stable until the next trigger. Keep the system prompt and the tool definitions in front, so they stay cached.
+
+## Step 3: write decisions outside the window
+
+Clearing removes the data. It also removes the reason for a decision made from that data. If the agent read a config file at step 8 and chose a library at step 9, that choice must live somewhere that survives.
+
+So the agent writes it to a file: decisions, open items, and a progress log. It reads the file again after a clear, or at the start of a new session. This is the write-ahead log idea from databases. The window is volatile memory, and the notes file is the durable store.
+
+Hard rules need more than that. Put them in a file that the agent runtime adds to every request, such as CLAUDE.md in Claude Code.
+
+Watch one run without these steps and one run with them. The sizes per step are made up for the picture.
+
+<Ai6CtxWalk client:visible />
+
+The plain run resends a bigger history on every call, and it still fails before the task is done. The managed run finishes. If tool results are small, clearing never fires and does nothing. So log the tokens per message type before you choose a step.
+
+## Step 4: compact
+
+Sometimes the history is still too long after clearing. **Compaction** replaces the older turns with a summary that the model writes. It frees the most space, and it loses the most detail.
 
 Step through one compaction.
 
 <Ai4CompactWalk client:visible />
 
-## What is kept, and what is lost
+Three details change the design.
 
-Anthropic describes what Claude Code keeps: "architectural decisions, unresolved bugs, and implementation details". It drops "redundant tool outputs or messages", and after compaction it continues with "the five most recently accessed files". The guide's tuning advice is "Start by maximizing recall". That means capture everything that might matter. Only then raise precision by removing noise. An aggressive summary can drop a detail whose value shows only later.
+- **Trigger early.** The summary is a model call that must read the whole history. At 100% full there is no room for it. Anthropic's threshold form (a beta feature) triggers at 150,000 input tokens by default, as of 2026-10-16.
+- **Keep the last turns word for word.** A summary of the current step is a bad place to continue from. Pause after the summary, then add the last few messages back.
+- **Count the cost.** The summary call costs input and output tokens, and it changes the prefix, so the cache restarts. Every later turn is then much smaller. Compare the total input cost before and after, not only the cache-hit rate.
 
-That is the quality risk. A summary is lossy compression. Typical losses are an exact error string and a file path read at turn 4. Other losses are a number from a table and a rule the user stated once. You cannot see the loss in the summary, because you do not know what the later task will need. Three defenses help.
+### What a summary loses
 
-- Put rules and facts that must survive into a file that is re-read. Examples are CLAUDE.md or a memory file. Do not leave them only in the chat.
-- Give the summarizer instructions on what to keep. The compaction API has an `instructions` parameter, and Claude Code reads a "summary instructions" section in CLAUDE.md.
-- Test it. After a compaction, ask a question that needs an early fact. Count how often the agent gets it right on your task set. A fact that is lost now and then is a real bug in a task with many compactions.
+A summary keeps what its writer thinks is important. Claude Code, for example, keeps architectural decisions, unresolved bugs, and implementation details. It drops repeated tool output.
 
-## Compaction and the prompt cache
+Typical losses are an exact error string, a file path from turn 4, a number from a table, and a rule the user said once. The summary does not show what is missing. Three defenses help:
 
-A cached prefix works only if the start of the prompt is unchanged. Compaction rewrites the history, so the prefix changes. OpenAI's caching guide says compaction "can prevent reuse from the first changed token onward". It also notes that the first request after compaction may reuse less of the cache. It also advises comparing total input cost before and after. The reason is that "fewer input tokens can still save money even when the cache-hit rate falls". Keep the system prompt and tool definitions stable and in front. Then only the history part of the cache restarts. The [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) lesson has the cache mechanics.
+- **Tell the summarizer what to keep.** Ask for too much first, and cut the noise later.
+- **Keep the raw transcript in storage.** It costs no tokens, and a lost fact can be found.
+- **Test it.** After a compaction, ask a question that needs an early fact, and count how often the agent gets it right.
 
-## Numbers
-
-After compaction, the history shrinks to a short summary, and the window has room again. But the trigger fires before the window is full, so the next compaction comes sooner than a full window would suggest. A long task is a saw-tooth: climb, drop, climb.
-
-The summary call is an extra model call that reads the whole old history and writes a short summary. It costs real money once per compaction. In return, every later turn reads far fewer tokens. Prices are on the [pricing page](https://platform.claude.com/docs/en/about-claude/pricing).
-
-The simulator below uses these round numbers. Its model is ours: each turn adds a fixed number of tokens. A share of them is tool results. Clearing removes tool results from all but the last 3 turns. Compaction replaces everything with the summary. A cleared result counts as zero tokens, while the real placeholder costs a few. Turn clearing on, and watch the compaction events become rarer.
+In the simulator, turn clearing on and watch the compactions become rarer. The model is simple: each turn adds a fixed number of tokens, and compaction replaces everything with the summary.
 
 <Ai4CompactSim client:visible />
 
 ## Trade-offs
 
-| Lever | You gain | You pay | Choose it when |
+| Step | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Clear old tool results | Large saving, little risk | The agent cannot re-read the cleared output | Tool output is bulky and old |
-| Compaction | Unbounded chat length | A model call, lost detail, a cache restart | Long tasks with many turns |
-| Memory files | Facts survive any summary | File reads, storage to manage | Facts must last across summaries or sessions |
+| Cap and load just in time | Tokens that never enter | More tool calls, more waiting | Always set a cap. Load late when data is large |
+| Clear old results | A large, cheap cut | The raw data is gone, and the cache prefix changes once | Results are bulky and can be fetched again |
+| Notes file | Decisions survive every cut | A few tokens, and the discipline to write | Any run with more than one clear |
+| Compaction | The most space | A model call, lost detail, a cache restart | Clearing is not enough |
 | Sliding window | No extra call | Early goals and rules vanish | Short, shallow chats |
+
+## Make the call
+
+Use the table on a real requirement. Read the limits first. Then pick.
+
+<Decide
+  client:visible
+  id="long-running-context-coding-run"
+  title="A two-hour coding run"
+  scenario="A coding agent works for two hours. It reads many large files and runs tests, and every result goes back into its window, the text the model reads on each call. Any file can be read again later."
+  limits={[
+    { id: 'c1', kind: 'must', text: 'The run finishes without the window filling up.' },
+    { id: 'c2', kind: 'must', text: 'A choice made early in the run, such as which library to use, is still known near the end.' },
+    { id: 'c3', kind: 'nice', text: 'The window stays small, so each call is cheap.' },
+  ]}
+  steps={[
+    {
+      kind: 'pick',
+      prompt: 'How should the agent manage its window?',
+      decidingLimit: 'c2',
+      answer: 0,
+      options: [
+        {
+          text: 'Clear old tool results in batches once the window passes a set size. Each choice goes to a notes file that the agent rereads after a clear',
+          why: 'Clearing is safe because a used result can be read again. The notes file keeps the choices that clearing would otherwise remove.',
+        },
+        {
+          text: 'Clear old tool results in batches once the window passes a set size, and keep nothing else from them. The agent re-reads files when it needs them',
+          why: 'The window stays small. But nothing records the choice made from a result, so the agent can re-read a file later and decide differently.',
+          rightWhen: 'The run has few choices to keep and clears at most once.',
+        },
+        {
+          text: 'Load every project file into the window at the start, so that the agent never needs a read tool during the run',
+          why: 'It is one fast step. But it fills the window with files the agent may never use, so a long run runs out of room.',
+          rightWhen: 'The whole project is small and fits with plenty of room to spare.',
+        },
+      ],
+    },
+    {
+      kind: 'twist',
+      prompt: 'Which design fits now?',
+      change: { limitId: 'c3', kind: 'must', text: 'The main window stays small even when one task needs a wide search across many files.' },
+      decidingLimit: 'c3',
+      answer: 3,
+      options: [
+        {
+          text: 'The main agent runs the search itself, then clears those results in batches. It keeps its notes file as before',
+          why: 'Clearing comes after the reading. The whole search still passes through the main window first, which breaks the limit.',
+          rightWhen: 'The search is narrow and its results are small.',
+        },
+        {
+          text: 'The main agent runs the search itself, and the clearing size is raised so that all of the reading fits in its own window',
+          why: 'A fuller window can make the model worse at finding the fact it needs. Quality can fall well before the window is full.',
+          rightWhen: 'The window is large and far from full, and the search is not wide.',
+        },
+        {
+          text: 'The main agent runs the search itself, then compacts the whole history into one short summary right afterwards',
+          why: 'Compaction is a lossy summary and an extra model call. It also comes after the reading, so the main window already took all of it.',
+          rightWhen: 'Everything else is spent and the window is close to its limit.',
+        },
+        {
+          text: 'A subagent runs the search in its own window and returns a summary. The main agent keeps clearing and its notes',
+          why: 'The reading happens in the subagent window, so the main window gets only the summary. The notes file still keeps the main agent choices.',
+        },
+      ],
+    },
+  ]}
+/>
 
 ## Interview lens
 
 <Callout type="tip">
-Describe the order: "First I clear old tool results and keep the latest few. Later I compact into a short summary and keep the last few turns verbatim. Rules and decisions live in a memory file that is re-read, and the raw log goes to storage." Then say how you test it: a question per early fact after each compaction.
+Say: "The cost is the sum of the context over all steps, so I attack growth in order. I cap tool output and load files by path. I clear stale results in batches, so the cache prefix stays stable. Decisions go to a notes file, so clearing is safe. I compact last, with room to spare, and keep the last few turns verbatim. Then I test one early fact after each compaction."
 </Callout>
 
 <Callout type="mistake">
-Do not say "we summarize when the window is full". At the limit there is no room to run the summarizer, and the summary call itself must fit. Trigger early. Also do not rely on the summary to carry a hard rule. Put hard rules in a file that is re-injected on every request.
+Do not say "we summarize when the window is full". At the limit there is no room to run the summarizer. Do not trust a summary to carry a hard rule. And do not clear results before the decisions made from them are written down.
 </Callout>
 
 ## Check yourself
@@ -92,17 +178,6 @@ Do not say "we summarize when the window is full". At the limit there is no room
 <Quiz
   client:visible
   questions={[
-    {
-      q: 'Context editing is on with the default tool-result clearing rule, and the prompt has passed its trigger. Which tool results stay, and what happens to the rest?',
-      options: [
-        'The latest few stay and the older ones become placeholder text',
-        'The oldest few stay and the newer ones are deleted without a trace',
-        'All stay, because only compaction ever removes tool results',
-        'None stay, because the rule clears every result once it fires',
-      ],
-      answer: 0,
-      explain: 'Once the trigger passes, the rule keeps the most recent tool uses. Older results are replaced with placeholder text so that the model knows they were removed. Compaction is a different feature, and it is not the only way to cut tool results.',
-    },
     {
       q: 'After a compaction, a task keeps running. Why does the next compaction come before the window is completely full?',
       options: [
@@ -135,6 +210,75 @@ Do not say "we summarize when the window is full". At the limit there is no room
       ],
       answer: 3,
       explain: 'Compaction rewrites the history, so the prefix changes and the next request may reuse less. OpenAI advises comparing total input cost, since fewer tokens can save money even if the hit rate falls. It is not always a net cost, and it does not improve the match.',
+    },
+    {
+      q: 'Clearing replaces a 4,000-token result with a 20-token placeholder. The agent made a design decision from that result. Where must the decision live to survive?',
+      options: [
+        'In a notes file it can re-read',
+        'In the placeholder, which the model keeps',
+        'In the model, which remembers cleared text',
+        'In the system prompt, rewritten each step',
+      ],
+      answer: 0,
+      explain: 'The placeholder holds no detail, and the model cannot recall removed text. A notes file survives. Rewriting the system prompt each step would also change the cached prefix on every call.',
+    },
+    {
+      q: 'Anthropic calls tool result clearing one of the safest lightest-touch forms of compaction. Why is it safer than summarizing the whole history?',
+      options: [
+        'It deletes the whole history in a single step',
+        'Results are re-fetchable and already used',
+        'It raises the prompt cache hit rate on each call',
+        'It keeps every tool result in the window in full',
+      ],
+      answer: 1,
+      explain: 'A used result can often be fetched again, so little is lost for good. A summary may drop a detail that cannot be rebuilt. Clearing does not keep results, and it changes the cached prefix, so it does not raise the hit rate.',
+    },
+    {
+      q: 'Without clearing, an agent run adds a lot of tool output on every turn. In which way does its input cost grow?',
+      options: [
+        'In a straight line, as only new tokens are paid for',
+        'It stays flat, because the cache makes history free',
+        'In a falling curve, as later turns reuse earlier work',
+        'Faster than the turn count, as the history is resent',
+      ],
+      answer: 3,
+      explain: 'Every call resends the whole history, so total input is the sum of ever larger contexts. A cache lowers the price of the repeated prefix, but it does not make the history free.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="ai6-ctx-forgotten-decision"
+  title="The agent that changes its mind"
+  scenario="Illustrative case. A coding agent runs for three hours with clearing on. At step 70 it re-reads auth.py, which it first read at step 8, and picks a different token library than the one it chose at step 9. Tests that passed earlier now fail."
+  facts={[
+    'Clearing trigger: 100,000 tokens. Newest 3 results kept in full.',
+    'Clearings so far: 4. Peak context: 97,000 tokens.',
+    'No notes file or progress file is used.',
+  ]}
+  steps={[
+    {
+      prompt: 'What is the most likely cause?',
+      options: [
+        'The window filled up, so the model could not read new text',
+        'The step 9 choice lived only in cleared text, so it was lost',
+        'The model is too small to keep a library choice for 70 steps',
+        'The system prompt was too long, so it overrode earlier choices',
+      ],
+      answer: 1,
+      explain: 'Peak context was 97,000, well below the window, so the window did not overflow. The reasoning at step 9 sat next to a result that clearing removed. With no notes, nothing recorded the choice.',
+    },
+    {
+      prompt: 'What is the best fix?',
+      options: [
+        'Turn clearing off and let the run use the whole window',
+        'Raise the trigger to 190,000 so clearing happens less often',
+        'Write decisions to a notes file, and re-read it after each clear',
+        'Keep only the newest result in full, so the window stays smaller',
+      ],
+      answer: 2,
+      explain: 'A notes file makes decisions durable, so clearing is safe. Turning clearing off or raising the trigger only delays the problem and raises cost. Keeping fewer results in full loses more context, not less.',
     },
   ]}
 />
@@ -180,8 +324,7 @@ Do not say "we summarize when the window is full". At the limit there is no room
 
 ## Further reading
 
-- [Anthropic, compaction overview](https://platform.claude.com/docs/en/build-with-claude/compaction)
-- [Anthropic, compaction at a token threshold](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)
-- [Anthropic, context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing)
-- [Anthropic, memory tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool)
-- [Claude Agent SDK, how the agent loop works](https://code.claude.com/docs/en/agent-sdk/agent-loop)
+- [Anthropic: Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+- [Anthropic: Effective harnesses for long-running agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)
+- [Anthropic: context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) and [compaction](https://platform.claude.com/docs/en/build-with-claude/compaction): the current triggers and defaults.
+- [Claude Agent SDK: how the agent loop works](https://code.claude.com/docs/en/agent-sdk/agent-loop)
