@@ -2,6 +2,7 @@ import { defineConfig } from 'astro/config';
 import mdx from '@astrojs/mdx';
 import expressiveCode from 'astro-expressive-code';
 import react from '@astrojs/react';
+import sitemap from '@astrojs/sitemap';
 import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
@@ -27,7 +28,13 @@ export default defineConfig({
     '/learn/ai/a4-context/cache-friendly-layout': '/learn/ai/a2-inference-cost/prompt-caching/',
     '/learn/ai/a15-craft/driving-coding-agents': '/learn/backend/13-building-with-ai/driving-coding-agents/',
   },
-  integrations: [react(), expressiveCode(), mdx()],
+  integrations: [
+    react(),
+    expressiveCode(),
+    mdx(),
+    // Leave out the component demo page and the old /learn/<id>/ URLs, which only redirect.
+    sitemap({ filter: (page) => !/\/kit\/|\/learn\/(?!backend\/|ai\/)./.test(page) }),
+  ],
   vite: {
     plugins: [tailwindcss()],
     // phonon-tts starts its own module worker and WebAssembly file by URL. Pre-bundling breaks those paths.
