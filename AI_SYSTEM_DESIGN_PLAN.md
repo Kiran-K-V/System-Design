@@ -14,7 +14,7 @@ The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They
 |---|---|---|---|
 | 0 | How Models Work | 10 | A0 + A1 |
 | 1 | Speed and Cost of a Model Call | 6 | A2 |
-| 2 | Calling Models from Your App | 10 | A3 |
+| 2 | Calling Models from Your App | 9 | A3 |
 | 3 | Prompts and Context | 5 | A4 |
 | 4 | Search and Retrieval (RAG) | 10 | A5 |
 | 5 | How Agents Work | 11 | A6 |
@@ -33,7 +33,10 @@ The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They
 
 **Merged on 2026-12-23, with redirects:** kv-cache (A2.3) into gpu-memory-math (A2.1), and cache-friendly-layout (A4.5) into prompt-caching (A2.5). All six lessons left in A2 were rewritten shorter, so the A2 specs below are out of date.
 
+**Merged later on 2026-12-23, with redirects:** provider-failover (A9.5) into multi-provider-gateway (A3.8), cost-engineering (A9.2) into cost-metering (A3.9), and realtime-apis (A3.10) into speech-pipeline. The other seven A3 lessons were rewritten shorter, so the A3 specs below are out of date.
+
 **Density pass, phase 1 (2026-12-23), with redirects:** long-running-context (A6.9) into compaction (A4.4), long-documents (A4.6) into graphrag-longctx (A5.7), loop-control (A7.2) into agent-loop (A6.1), and multi-agent-orchestration (A7.6) into subagents (A6.10). All lessons left in A4, A6, and A7 were rewritten shorter, so their specs below are out of date. Decisions: `design/DENSITY_PASS.md`.
+
 **Density pass, phase 2 (2026-12-23), with redirects:** model-migration (A15) into versioning (A9.4), and lethal-trifecta (A10.3) into prompt-injection (A10.2). owasp-llm10 is now a checklist page. The other A9 and A10 lessons were rewritten shorter, so their specs below are out of date.
 
 **Density pass, phase 5 (2026-12-24), with redirects:** training-serving-skew (E1.4) into features-store (E1.3), and llama3-reliability (E2) into failures-at-scale (E2).

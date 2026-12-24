@@ -1,5 +1,5 @@
 ---
-summary: 'A batch API takes many requests and returns results within 24 hours at half price. Use it for evals, backfills, and enrichment, never for a user who is waiting. Join results by custom_id, expect partial failures, and keep batch traffic out of your live rate limits.'
+summary: 'A batch API takes many requests and returns the results within 24 hours at half price. Use it when no user is waiting. Join results by id, expect some requests to fail, and make the submit safe to repeat.'
 requires: ['ai/a3-llm-apis/limits-retries-idempotency', '06-async/queues']
 ---
 
@@ -11,163 +11,76 @@ import Ai3BatchWalk from '../../../../components/anim/lessons/Ai3BatchWalk.tsx';
 
 ## The problem
 
-A team must tag 2 million product descriptions with categories. The job is a one-time backfill. Nobody is waiting for any single answer. They write a loop that calls the model once per item.
+A team must tag 2 million product descriptions. It is a one-time job, and nobody waits for any single answer. They write a loop that calls the model once per item.
 
-The loop has three costs. It pays the full price. It competes with the live product for the same rate limits. So a long backfill can push real users into 429 errors. And it needs retry, pacing, and resume code that the team must write and run for days.
+## Naive solution: loop over normal calls
 
-Many LLM (large language model) jobs do not need an answer now. For those, providers offer a batch API: submit a file of requests, come back later, and pay about half. Facts about Anthropic come from its batch, rate limits, and prompt caching pages, fetched on 2026-10-16. Prices are USD per 1M tokens.
+The loop works for 100 items. At 2 million it has three problems.
 
-## Naive solution: loop over sync calls
-
-```
-for item in items: save(call_model(item))
-```
-
-It works for 100 items. At scale it breaks. A crash at item 1,400,000 means a restart from a checkpoint you must have built. Rate-limit retries ([the Rate Limits, Retries, and Idempotency lesson](/learn/ai/a3-llm-apis/limits-retries-idempotency/)) slow it down and make it fragile. A big `max_tokens` and a long call can hit network timeouts. Anthropic's errors page suggests the Batches API for long requests, because you poll for results instead of holding a connection.
+- **It pays full price** for work that has no deadline.
+- **It uses the same rate limits as the live product.** A long job can push real users into 429 errors.
+- **It must survive its own crash.** If it stops at item 1,400,000, someone needs to have built the resume logic.
 
 ## The mechanism: submit, poll, collect, retry
 
 <CrossTrackLink id="06-async/queues">
-A queue decouples the producer from the consumer. The producer adds work and moves on. Workers take work at their own pace. A batch API is a managed queue. You are the producer, and the provider runs the workers and holds the results.
+A queue separates the producer from the consumer. The producer adds work and moves on, and workers take it at their own pace. A batch API is a managed queue: the provider runs the workers and keeps the results.
 </CrossTrackLink>
 
 <Ai3BatchWalk client:visible />
 
-### The lifecycle on Anthropic
+1. **Build the list.** Each request has a `custom_id` that the app chooses, and the normal request body.
+2. **Submit.** One call creates the batch and returns its id.
+3. **Poll.** A scheduled job checks the status every few minutes until the batch has ended.
+4. **Collect.** Download the results and join them on `custom_id`. They can come back in any order.
+5. **Retry.** Each result says whether it succeeded, failed, or expired. Send the ones that did not succeed again.
 
-1. **Build the list.** Each request has a `custom_id` and a `params` object, which is a normal Messages request. The `custom_id` is 1 to 64 characters: letters, digits, hyphen, underscore.
-2. **Submit.** One call creates the batch. A batch is limited to 100,000 requests or 256 MB, whichever comes first. `processing_status` starts as `in_progress`.
-3. **Poll.** Check the status until it is `ended`. The page describes polling. It does not describe a webhook, so check before you design around one. A scheduled job that polls every few minutes is enough.
-4. **Collect.** Stream the results file from `results_url`. It is `.jsonl`, one result per request. Results may come back in any order, so you must join on `custom_id`.
-5. **Handle failures.** Each result is `succeeded`, `errored`, `canceled`, or `expired`. Resubmit the rest.
+Anthropic, OpenAI, and Google all work this way. As of 2026-10-16, all three charge half price and aim to finish within 24 hours. Many batches finish much sooner. Treat 24 hours as the plan, and an early finish as luck.
 
-Time and retention, from the page: most batches finish in under 1 hour. Results are readable when every request has finished or after 24 hours, whichever comes first. A batch expires if it is not complete in 24 hours. Results stay downloadable for 29 days after creation, so copy them into your own store.
+### The larger gain is the separate limit
 
-Rules that cause surprises:
+Half price is easy to see. The second benefit is often worth more. On Anthropic, a batch has its own limits, so it does not use up the tokens per minute of the live product. The nightly job cannot slow down a customer.
 
-- Params are validated asynchronously. A bad request is reported only when the batch ends. Run one request through the normal API first.
-- `max_tokens: 0` is not allowed in a batch. `stream: true` and fast mode (`speed`) are not supported.
-- Errored, canceled, and expired requests are not billed.
-- A batch can go slightly over your workspace spend limit, because of concurrent processing.
-- Processing can slow down with demand. The page warns that more requests may expire after 24 hours in that case.
+The discount also adds to [prompt caching](/learn/ai/a2-inference-cost/prompt-caching/). Requests in a batch run at the same time, so hits are not certain. Mark the same shared start in every request, and choose the 1-hour cache, because a batch can outlast the 5-minute one.
 
-### Separate limits
+## Run it safely
 
-The Message Batches API has its own limits, shared across models. One is a requests-per-minute limit. Another is a cap on batch requests waiting in the queue. The cap is 200,000 on the Start tier, 300,000 on Build, and 500,000 on Scale. The last limit is the 100,000 per batch. These are separate from the RPM, ITPM, and OTPM (requests, input tokens, and output tokens per minute) that your live traffic uses. A backfill in a batch does not drain the live bucket. This is a larger reason to use batch than the discount. The reason applies when you share an organization with a product that has users.
+- **Test one request first.** The provider checks the requests after the submit, so a mistake shows up only when the batch ends. Send one through the normal API.
+- **Submit once.** Creating a batch twice costs twice. Save a job row before the submit, and store the batch id on it. After a crash, look at the row before sending anything.
+- **Use stable ids.** Build `custom_id` from the job and the item, such as `job7:item42`. A retry then overwrites the same row instead of adding a second one.
+- **Split large jobs.** Every provider limits the size of a batch and the number of waiting requests. Submit in waves.
+- **Check for gaps.** Compare the ids that came back with the ids that went in.
+- **Copy the results out.** Providers delete them after some weeks.
 
-### Price
-
-Anthropic charges 50% of the standard price on all usage in a batch. Prices as of 2026-10-16, from the [batch page](https://platform.claude.com/docs/en/build-with-claude/batch-processing) and [claude.com/pricing](https://claude.com/pricing):
-
-| Model | Sync in / out | Batch in / out |
-|---|---|---|
-| Opus 5.5 | $4 / $20 | $2 / $10 |
-| Sonnet 5.5 | $2 / $10 | $1 / $5 |
-| Haiku 5.5 (prompt up to 100K tokens) | $0.10 / $0.50 | $0.05 / $0.25 |
-
-The discount stacks with prompt caching. Cache reads cost 0.05 times the base input price on Opus 5.5 and Sonnet 5.5. On Haiku 5.5, they cost 0.1 times the base price. So a cached batch input token on Sonnet 5.5 costs $0.05 per 1M, down from $2. A batch runs requests concurrently, so cache hits are best effort. The page says hit rates typically run from 30% to 98%. To raise them, put identical `cache_control` blocks in every request. Keep a steady stream, and share as much content as you can. Also consider the 1-hour cache duration. The reason is that a batch can take longer than the 5-minute default lifetime. The [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) lesson covers caching.
-
-The same job can run sync or as a batch. The example has 31,623 requests on Sonnet 5.5 at 1,000 input and 200 output tokens. A higher cache share lowers both costs.
-
-At the Start tier a 10,000-request job finishes in about 10 minutes on sync calls if you spend the whole budget, so batch is not about speed here. It is about cost, and about leaving the live budget alone. For very large jobs sync time grows into hours and days, and you must pace it.
-
-### Other providers
-
-The idea is the same. The numbers differ, so keep them in config, not in code. As of 2026-10-16:
-
-| Provider | Discount | Window | Limits | Results kept |
-|---|---|---|---|---|
-| Anthropic ([page](https://platform.claude.com/docs/en/build-with-claude/batch-processing)) | 50% | 24 h, then expire | 100,000 requests or 256 MB per batch | 29 days |
-| OpenAI ([page](https://developers.openai.com/api/docs/guides/batch)) | 50% | 24 h (the only option now) | 50,000 requests, 200 MB file, 2,000 batches per hour | Output file deleted 30 days after completion |
-| Google Gemini ([page](https://ai.google.dev/gemini-api/docs/batch-api)) | 50% | Target 24 h, expires after 48 h pending or running | Inline total under 20 MB, file up to 2 GB | 6 weeks |
-
-OpenAI says you are charged for tokens consumed by the completed requests of an expired batch. Failed requests go to an error file, and expired ones carry the code `batch_expired`. Output order may not match input order there either. Use `custom_id`.
-
-### Run it safely
-
-A batch job is a distributed job, so give it the properties from [the Rate Limits, Retries, and Idempotency lesson](/learn/ai/a3-llm-apis/limits-retries-idempotency/).
-
-- **Make submit idempotent.** Creating a batch twice costs twice. Save your own job row with a unique `job_id` before you submit. Then store the returned batch id on that row. After a crash, look up the row. Do not submit again if it holds a batch id.
-- **Design the `custom_id`.** Use a stable key such as `job_id:item_id`, within 64 characters. A retry batch then reuses the same ids. A write to your store keyed by `custom_id` overwrites instead of duplicating.
-- **Chunk by limits.** A job bigger than one batch must be split into several. Respect the queue cap, and submit in waves.
-- **Validate first.** Send a handful of requests to the sync API with the same params.
-- **Check completeness.** After download, compare the set of `custom_id` values with your input set. Anything missing or not `succeeded` goes to the retry list.
-
-### When batch fits
+## When batch fits
 
 | Fits | Does not fit |
 |---|---|
-| Evals and regression runs over a golden set | A chat or a form where a user waits |
-| Backfills, re-tagging, re-embedding a corpus | A step in an agent loop that needs the last result |
-| Nightly summaries and enrichment | Anything with a latency target under a few minutes |
-| Bulk classification and extraction | Work that must finish by a fixed time without slack |
+| Evals over a test set | A chat or a form where a user waits |
+| Backfills and re-tagging | A step in an agent loop that needs the last result |
+| Nightly summaries | Work with a deadline shorter than the window |
 
-An agent run is a chain: each step needs the previous answer. Running one step per batch adds up to a day per step. You can batch many independent runs, one step at a time, but the wait per step stays.
-
-<Callout type="deep" title="Batch is a spot-like tier">
-Cheaper capacity that can be late is a common cloud pattern. Spot instances work this way. You get a lower price in return for giving up a promise about when. Treat the 24-hour window as a ceiling, not an estimate, and give your pipeline slack for it.
-</Callout>
-
-## Numbers
-
-| Quantity | Value | Source |
-|---|---|---|
-| Batch discount, all three providers | 50% | provider pages, 2026-10-16 |
-| Anthropic typical finish | under 1 hour for most batches | Anthropic batch page |
-| Anthropic max per batch | 100,000 requests or 256 MB | same page |
-| Anthropic results retention | 29 days from creation | same page |
+An agent run is a chain, because each step needs the answer before it. One step per batch could take a day per step.
 
 ## Trade-offs
 
-| Choice | Gain | Pay | When to choose |
+| Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Sync loop | Instant results, simple | Full price, shares live limits, resume code | Small jobs, user waiting |
-| Batch | Half price, own limits, managed queue | Up to 24 h wait, late validation, partial failures | Evals, backfills, enrichment |
-| Batch with caching | Stacked savings | Prompt layout work, best-effort hits | Many requests share a big prefix |
-| Own queue and paced sync | Control over timing | You build and run it | Jobs with a deadline shorter than the window |
+| Loop of normal calls | Results at once, simple code | Full price, shared limits | Small jobs |
+| Batch | Half price, separate limits | Up to 24 hours, late errors | No user is waiting |
+| Own queue with paced calls | Control over the timing | A system to build and run | The deadline is hours, not a day |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "This job has no user waiting, so I would run it as a batch. It costs 50% less and uses separate limits, so it does not hurt live traffic. I would key each request with a stable custom_id, poll for the status, join results by id, and resubmit failures. I would keep a job row so a restart does not submit twice." Then name the cost: the same job is half price as a batch.
+Say: "No user is waiting, so this is a batch job. It costs half, and it does not use the live rate limits. Each request has a stable id. I join on that id, send failures again, and keep a job row so that a restart does not submit twice."
 </Callout>
 
 <Callout type="mistake">
-Do not use batch for anything a user is waiting on. Do not assume the results are in input order. Do not skip a sync test of the params, because errors come late. And do not forget to copy results out before the retention period ends.
+Do not match results by position, because the order is not promised. And do not submit a large batch before one request has passed through the normal API.
 </Callout>
 
 ## Check yourself
-
-<Diagnose
-  client:visible
-  id="a3-7-order"
-  title="The summaries are on the wrong documents"
-  scenario="A nightly job sends 5,000 documents as one batch. It downloads the results and zips them with the input list by position. A reader notices that many summaries describe a different document. The batch status was ended and every line was succeeded."
-  steps={[
-    {
-      prompt: 'What is the bug?',
-      options: [
-        'Results may arrive in any order, and the job paired them by position',
-        'The model summarized the wrong document because the batch ran in parallel',
-        'The 29-day retention shuffled the results file after the batch ended',
-        'Succeeded results are sorted by output length when the batch ends',
-      ],
-      answer: 0,
-      explain: 'Anthropic says batch results can be returned in any order and may not match the order of creation. Each request ran on its own with the right input. Only the pairing is wrong. Retention does not change order.',
-    },
-    {
-      prompt: 'What is the fix?',
-      options: [
-        'Sort both lists by length before zipping them',
-        'Submit the documents in smaller batches of 100 to keep the order',
-        'Wait 24 hours before download so the file is complete and sorted',
-        'Give each request a stable custom_id and join the results on it',
-      ],
-      answer: 3,
-      explain: 'The custom_id is the only field that ties a result to its request. Join on it and check that every input id appears. Smaller batches and waiting do not promise any order.',
-    },
-  ]}
-/>
 
 <Quiz
   client:visible
@@ -197,18 +110,6 @@ Do not use batch for anything a user is waiting on. Do not assume the results ar
       explain: 'The re-tagging job has no user waiting and tolerates a delay, so it can take the 50% discount and use separate limits. The other three each have a person or a next step waiting, and a batch can take up to 24 hours.',
     },
     {
-      id: 'a3-7-q-billing',
-      q: 'A batch ends with 4 succeeded, 1 errored, and 1 expired request. On Anthropic, which requests do you pay for?',
-      options: [
-        'The 4 succeeded requests only',
-        'All 6, because the batch was submitted as one unit',
-        'The 4 succeeded and the 1 expired, because it was queued',
-        'The 4 succeeded and the 1 errored, because it was processed',
-      ],
-      answer: 0,
-      explain: 'The page says errored, canceled, and expired requests are not billed. OpenAI differs in wording but also charges only for tokens used by completed requests when a batch expires.',
-    },
-    {
       id: 'a3-7-q-validation',
       q: 'You submit 5,000 requests. The params of request 3,412 are invalid. When do you find out?',
       options: [
@@ -231,6 +132,37 @@ Do not use batch for anything a user is waiting on. Do not assume the results ar
       ],
       answer: 1,
       explain: 'Hits in a batch are best effort because requests run concurrently. Identical blocks, steady flow, and the 1-hour lifetime raise the odds. The discounts stack, so caching is not replaced. A 24-hour wait outlasts any cache lifetime.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="a3-7-order"
+  title="The summaries are on the wrong documents"
+  scenario="A nightly job sends 5,000 documents as one batch. It downloads the results and zips them with the input list by position. A reader notices that many summaries describe a different document. The batch status was ended and every line was succeeded."
+  steps={[
+    {
+      prompt: 'What is the bug?',
+      options: [
+        'Results may arrive in any order, and the job paired them by position',
+        'The model summarized the wrong document because the batch ran in parallel',
+        'The 29-day retention shuffled the results file after the batch ended',
+        'Succeeded results are sorted by output length when the batch ends',
+      ],
+      answer: 0,
+      explain: 'Anthropic says batch results can be returned in any order and may not match the order of creation. Each request ran on its own with the right input. Only the pairing is wrong. Retention does not change order.',
+    },
+    {
+      prompt: 'What is the fix?',
+      options: [
+        'Sort both lists by length before zipping them',
+        'Submit the documents in smaller batches of 100 to keep the order',
+        'Wait 24 hours before download so the file is complete and sorted',
+        'Give each request a stable custom_id and join the results on it',
+      ],
+      answer: 3,
+      explain: 'The custom_id is the only field that ties a result to its request. Join on it and check that every input id appears. Smaller batches and waiting do not promise any order.',
     },
   ]}
 />

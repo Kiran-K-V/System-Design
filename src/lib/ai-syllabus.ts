@@ -44,9 +44,8 @@ export const aiSyllabus: ModuleOutline[] = [
       { slug: 'files-images-input', title: 'Files and Images as Input' },
       { slug: 'limits-retries-idempotency', title: 'Rate Limits, Retries, and Idempotency' },
       { slug: 'batch-async-apis', title: 'Batch and Async APIs' },
-      { slug: 'multi-provider-gateway', title: 'Multi-provider Gateway and Fallbacks' },
-      { slug: 'cost-metering', title: 'Cost Metering per Request and per Tenant' },
-      { slug: 'realtime-apis', title: 'Realtime APIs' },
+      { slug: 'multi-provider-gateway', title: 'Model Gateway and Failover' },
+      { slug: 'cost-metering', title: 'Measuring and Cutting Model Cost' },
     ],
   },
   {
@@ -129,8 +128,6 @@ export const aiSyllabus: ModuleOutline[] = [
     title: 'Operating AI in Production',
     lessons: [
       { slug: 'tracing', title: 'Tracing and Observability' },
-      { slug: 'cost-engineering', title: 'Cost Engineering' },
-      { slug: 'provider-failover', title: 'Provider and Region Failover' },
       { slug: 'versioning', title: 'Versioning and Switching Models' },
       { slug: 'debugging-model-behavior', title: 'Debugging Model Behavior', folder: 'ai/a15-craft' },
       { slug: 'incident-response', title: 'Incident Response for Model Regressions' },

@@ -1,6 +1,6 @@
 ---
-summary: 'Meter cost from the usage fields of each response, not from estimates. Price each token class from a dated price table, tag every call with tenant and feature, and set budgets and alerts on the ledger.'
-requires: ['ai/a3-llm-apis/api-anatomy', 'ai/a2-inference-cost/prompt-caching']
+summary: 'Record what each call cost, by tenant and feature, from the usage fields the provider returns. Then pull the levers in order: a smaller model, a prompt cache, shorter output, batching, and routing. Judge every lever by cost per successful task.'
+requires: ['ai/a3-llm-apis/api-anatomy', 'ai/a2-inference-cost/prompt-caching', 'ai/a3-llm-apis/multi-provider-gateway']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -11,140 +11,222 @@ import Math from '../../../../components/lesson/Math.astro';
 
 ## The problem
 
-The invoice from your model provider is one number. It says nothing about which customer, which feature, or which agent loop caused it. Finance asks why the bill doubled in March. You cannot answer.
+The invoice from a model provider is one number. It doubled in March. Finance asks two questions: "Who spent this?" and "Can it cost less without getting worse?"
 
-A backend engineer knows the same pain from cloud bills. The fix there is tags and a cost-allocation report. LLM (large language model) cost has the same shape. There is one twist: the unit is tokens, and a token has four prices, not one.
+The invoice answers neither. It does not name a customer, a feature, or the agent loop that ran all night.
 
-Scale shows why it matters. A product serves 5 million requests a month. Each has 3,000 input tokens and 500 output tokens. The model is Claude Sonnet 5.5. Its prices are $2 input and $10 output per million tokens, as of 2026-10-16. That is 15 billion input tokens and 2.5 billion output tokens. The bill is $30,000 + $25,000 = **$55,000 a month**. A 10% error in your estimate is $5,500.
+This lesson takes the questions in order. First measure the cost, then cut it. One product runs through the whole lesson: 5 million requests a month, each with 3,000 tokens in and 500 tokens out.
 
 ## Naive solution: estimate, then divide the invoice
 
 Two shortcuts fail.
 
-- **Estimate tokens before the call.** You count characters, or you call a token-counting endpoint. Anthropic's docs say the count is "an estimate" and that the result may differ by a small amount. Worse, the tokenizer changes. Claude 4.7 and later models "use a newer tokenizer. The same input text produces approximately 30 percent more tokens than on earlier models." An old count used for a new model is 30% too low.
-- **Divide the invoice by request count.** This gives an average. One tenant with long prompts and one with short prompts get the same price. Nobody can act on it.
+- **Count tokens before the call.** The count is an estimate, and it changes with the model. Claude 4.7 and later models produce about 30% more tokens from the same text than earlier ones. A forecast made on the old model is wrong on the new one.
+- **Divide the invoice by the number of requests.** A tenant with long prompts and a tenant with short prompts get the same cost. Nobody can act on that.
 
-Both ignore the cache. A call that reads 8,000 tokens from a prompt cache costs a small share of one that does not. The details are in the [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) lesson.
+## Part 1: measure
 
-## The mechanism
+### Read the meter, not an estimate
 
-### Step 1: meter from the usage object
+Every response carries a `usage` object with the counts the provider bills. The tokens fall into classes, and each class has its own price:
 
-Every response reports what the provider bills. For Anthropic, the fields are `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`. The prompt caching docs define `input_tokens` as tokens "after the last cache breakpoint", not the whole prompt. The total prompt is:
+<Math block tex="\text{cost} = \text{input} \cdot p_{\text{in}} + \text{cache write} \cdot p_{\text{write}} + \text{cache read} \cdot p_{\text{read}} + \text{output} \cdot p_{\text{out}}" />
 
-<Math block tex="n_{\text{total in}} = n_{\text{read}} + n_{\text{write}} + n_{\text{in}}" />
+In words: multiply each count by its price, and add the four results.
 
-In words: cached reads, plus cache writes, plus the plain input tokens. Each class has its own price. Cost of one request:
+On Anthropic, `input_tokens` holds only the tokens after the last cached part. A meter that reads only that field misses the cached tokens. [Anatomy of an LLM API Call](/learn/ai/a3-llm-apis/api-anatomy/) shows the fields.
 
-<Math block tex="c = \frac{n_{\text{in}}\, p_{\text{in}} + n_{\text{write}}\, p_{\text{write}} + n_{\text{read}}\, p_{\text{read}} + n_{\text{out}}\, p_{\text{out}}}{10^{6}}" />
+### Keep prices as data, with a date
 
-### Step 2: a price table with an "as of" date
-
-Keep prices in data, not in code. Every row needs a provider, a model, a unit, each token-class price, and the date you read it. Prices move, and an old row silently gives wrong numbers. Prices below are USD per million tokens, as of 2026-10-16.
+Prices move, and an old price gives a wrong answer without an error. Store one row per model: each price, and the date it was read. These are USD per million tokens, as of 2026-10-16, from the [Claude pricing page](https://claude.com/pricing).
 
 | Model | Input | Output | Cache write (5 min) | Cache read |
 |---|---|---|---|---|
-| Anthropic Opus 5.5 | $4 | $20 | $5 | $0.20 |
-| Anthropic Sonnet 5.5 | $2 | $10 | $2.50 | $0.10 |
-| Anthropic Haiku 5.5 (prompts up to 100K tokens) | $0.10 | $0.50 | $0.125 | $0.01 |
+| Claude Haiku 5.5 (prompts up to 100K tokens) | $0.10 | $0.50 | $0.125 | $0.01 |
+| Claude Sonnet 5.5 | $2 | $10 | $2.50 | $0.10 |
+| Claude Opus 5.5 | $4 | $20 | $5 | $0.20 |
 
-Source: [claude.com/pricing](https://claude.com/pricing). Haiku 5.5 has a higher tier above 100K prompt tokens ($0.50 input, $2.50 output). So the table needs a prompt-length column for that tier.
+A cache read costs 5% of the input price on Sonnet and Opus, but 10% on Haiku. So store the read price per model. Do not write one discount into the code.
 
-| Model | Input | Cached input | Output |
-|---|---|---|---|
-| OpenAI gpt-6.1-sol | $2.00 | $0.10 | $10.00 |
-| OpenAI gpt-6-luna | $0.10 | $0.01 | $0.50 |
-| OpenAI gpt-5.6-sol | $4.00 | $0.40 | $20.00 |
+### Write one ledger row per call
 
-Source: [developers.openai.com/api/docs/pricing](https://developers.openai.com/api/docs/pricing), standard text prices for prompts up to 272K tokens, as of 2026-10-16. Look at the cached column. Cached input is 5% of input for gpt-6.1-sol and 10% for gpt-5.6-sol. Anthropic's read price is 5% for Opus 5.5 and Sonnet 5.5 but 10% for Haiku 5.5. So store the cache price per model. Do not hard-code one multiplier.
+The [gateway](/learn/ai/a3-llm-apis/multi-provider-gateway/) sees every call, so it is the best place to write the row. Each row holds the request id, time, tenant, feature, run id, model, the four token counts, and the dollars.
 
-### Step 3: tag each call and write a ledger row
+Keep the token counts, not only the dollars. If a price was wrong, the past can be computed again. Sum the rows by tenant, feature, or run to answer Finance.
 
-At the gateway (the [Multi-provider Gateway and Fallbacks](/learn/ai/a3-llm-apis/multi-provider-gateway/) lesson) or in a thin client wrapper, write one row per call. Each row holds the request id, time, tenant, feature, user, run id, provider, and model. It also holds the four token counts and the dollars. Keep the token counts, not only the dollars. If a price was wrong, you can recompute the past. Sum the rows by tenant, feature, or run to get any report.
+Compare the ledger with the invoice each month. A gap means that some traffic went around the gateway, or that failed calls were not recorded.
 
-Reconcile against the invoice each month. The ledger will miss some cases: calls that failed halfway, or traffic that bypassed the gateway. A gap of a few percent is a finding to chase, not to ignore.
+If the tracing tool uses OpenTelemetry names, check one mapping. Its `gen_ai.usage.input_tokens` includes cached tokens, and Anthropic's `input_tokens` does not.
 
-### Step 4: budgets and alerts
+### Put a ceiling on spend
 
-A budget is a number per tenant per month. Two levels work well. The first is an alert at a share of the budget, say 80%. The second is a hard cap that makes the gateway answer 429 for that tenant. The alert tells a human. The cap protects the company.
-Here is a worked example (illustrative). A tenant called Acme has a budget of $20,000 a month. Each request uses Sonnet 5.5 with no cache, 3,000 input tokens and 500 output tokens. The input cost is 3,000 x $2 / 1,000,000 = $0.006. The output cost is 500 x $10 / 1,000,000 = $0.005. So the total is $0.011. Acme at 60,000 requests a day for 30 days is 1.8 million requests, and 1.8M x $0.011 = $19,800. That is 99% of $20,000.
+A loop bug can spend a month of budget in one night. Give each tenant a budget with two levels. At 80%, alert a person. At 100%, the gateway refuses calls from that tenant.
 
-## Numbers
+Providers have a ceiling too. At Anthropic's monthly cap, every call fails until the first of the next month, and retries do not help. Set an internal limit below it, so that the alert comes before the outage.
 
-<Ballpark
-  client:visible
-  title="Monthly cost of 5 million requests"
-  scenario="A product makes 5,000,000 requests a month on Claude Sonnet 5.5. Each has 3,000 input and 500 output tokens. Prices: $2 input, $10 output, $0.10 cache read, per million tokens, as of 2026-10-16."
-  steps={[
-    {
-      prompt: 'Input tokens per month?',
-      unit: 'tokens',
-      answer: 15000000000,
-      within: 1.1,
-      explain: '5,000,000 x 3,000 = 15,000,000,000, or 15 billion.',
-    },
-    {
-      prompt: 'Input cost per month, with no caching?',
-      unit: 'dollars',
-      answer: 30000,
-      within: 1.1,
-      explain: '15,000 million tokens x $2 per million = $30,000.',
-    },
-    {
-      prompt: 'Output cost per month? (2.5 billion output tokens)',
-      unit: 'dollars',
-      answer: 25000,
-      within: 1.1,
-      explain: '5,000,000 x 500 = 2.5 billion tokens, which is 2,500 million. 2,500 x $10 = $25,000. Output is 45% of the $55,000 total.',
-    },
-    {
-      prompt: 'Total per month if 80% of input tokens are cache reads at $0.10 per million?',
-      unit: 'dollars',
-      answer: 32200,
-      within: 1.1,
-      explain: 'Uncached input: 3B tokens x $2 per million = $6,000. Cached: 12B x $0.10 per million = $1,200. Add output $25,000: $32,200. Caching cut the bill 41%, and output is now 78% of what is left.',
-    },
-  ]}
-/>
+## Part 2: find the right unit
 
-For agents, the unit of cost changes. One user task is many model calls, and some tasks fail. Track dollars per run and **dollars per successful task**:
+Cost per request hides waste. Suppose a cheap model fails 3 tasks in 10, and each failure is tried again. The bill counts every attempt. The users count only the answers that worked.
 
-<Math block tex="c_{\text{success}} = \frac{\text{total spend}}{\text{successful tasks}}" />
+<Math block tex="\text{cost per successful task} = \frac{\text{total spend}}{\text{tasks that passed}}" />
 
-If a run costs $0.40 on average and 80% succeed, each success costs $0.40 / 0.8 = $0.50. A cheaper model with a lower success rate can cost more per success.
+If a run costs $0.40 on average and 80% of runs succeed, each success costs $0.50. A model that is cheap per call can be expensive per success.
 
-## Standard names: OpenTelemetry
+This needs a **pass rate**: the share of test tasks that pass a quality check. The set of tasks plus the way to score them is an **eval**. The [Eval-Driven Design](/learn/ai/a8-evals/eval-driven-design/) lesson shows how to build one. Total spend includes more than the main model call: searches, paid tools, a second model that checks the answer, and retries.
 
-OpenTelemetry has a draft set of names for model calls ("semantic conventions" for GenAI, which is generative AI). They help your ledger and your tracing tool agree. On 2026-10-16 the inference span page lists these usage attributes, all marked Development (so they can change):
+## Part 3: cut
 
-- `gen_ai.usage.input_tokens`: "The number of tokens used in the GenAI input (prompt)."
-- `gen_ai.usage.output_tokens`: "The number of tokens used in the GenAI response (completion)."
-- `gen_ai.usage.cache_read.input_tokens`: "The number of input tokens served from a provider-managed cache."
-- `gen_ai.usage.cache_write.input_tokens`: "The number of input tokens written to a provider-managed cache."
+One rule holds for every lever: it ships only when the eval shows that the pass rate holds.
 
-The spec says `gen_ai.usage.input_tokens` should include cached tokens. That clashes with the Anthropic field of the same idea, where `input_tokens` leaves them out. When you map an Anthropic response, send the sum (read + write + input) as `gen_ai.usage.input_tokens`. Send the read and write parts in their own attributes. Page: [client inference spans](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md).
+### 1. Use the smallest model that clears the bar
+
+Pick a **quality bar**, the lowest pass rate the product accepts. Then use the cheapest model above it. This is the largest lever, because the price gap between models is so wide. The same traffic costs $110,000 a month on Opus 5.5, $55,000 on Sonnet 5.5, and $2,750 on Haiku 5.5.
+
+A made-up example: Haiku passes 72% of the test tasks, Sonnet 86%, and Opus 90%. With a bar of 80%, Haiku is out and Sonnet wins. With a bar of 88%, only Opus is left.
+
+### 2. Cache the start that repeats
+
+Most requests begin with the same instructions, tools, and documents. [A prompt cache](/learn/ai/a2-inference-cost/prompt-caching/) charges a small read price for that part. One read already pays back a 5-minute write.
+
+Watch out for bursts. An entry exists only after the first response begins. If 50 requests start together on a cold prefix, all 50 pay the write price. Send one, wait for it to begin, then send the rest.
+
+### 3. Write fewer output tokens
+
+An output token costs five times an input token on these models. In our product, output is 14% of the tokens and 45% of the bill.
+
+Ask for a short format. Return fields instead of prose. Use `max_tokens` as a safety stop only, because a cut answer is a broken answer. Thinking tokens are billed as output too, and [Reasoning Models and Thinking Budgets](/learn/ai/a4-context/reasoning-budgets/) shows how to limit them.
+
+### 4. Batch what nobody waits for
+
+Nightly summaries, evals, and backfills can go through [a batch API](/learn/ai/a3-llm-apis/batch-async-apis/) at half price.
+
+### 5. Route easy requests to a cheaper model
+
+A **router** decides which model handles each request, like a triage nurse. The saving depends on how many requests are easy. The RouteLLM paper aimed to recover 80% of the quality gap between a weak and a strong model. That cut cost 2.49 times on a chat test, but only 1.14 times on a knowledge exam. So measure it on real traffic.
+
+A **cascade** is a related design. It tries the cheap model first and moves up when a check fails. It pays twice on every request that moves up.
+
+### What the levers do together
+
+| Step | Monthly cost |
+|---|---|
+| Opus 5.5, no levers | $110,000 |
+| Sonnet 5.5 | $55,000 |
+| Read 80% of input from the cache | $32,200 |
+| Cut output from 500 to 300 tokens | $22,200 |
+| Batch 30% of requests (assumed share) | $18,870 |
+| Route half to Haiku 5.5 (assumed share) | about $9,900 |
+
+The bill falls by 91%. The order matters. Choosing the model comes first, because it changes the price that every later step multiplies.
+
+Agents need one more limit. One task is many model calls, and each call resends the history. Set a budget per task, not per call.
 
 ## Trade-offs
 
-| Choice | Gain | Pay | When to choose |
+| Lever | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Estimate before the call | Can refuse a call that is too big | Wrong by a few percent or more | A guard, never the bill |
-| Meter from `usage` | Matches the provider's count | Known only after the call | Always, for cost |
-| Meter at the gateway | One place, every provider | Bypass traffic is missed | Several teams or providers |
-| Meter in each service | Works with no gateway | Many copies of the price logic | One service, one provider |
-| Hard cap per tenant | Stops a runaway loop | A real customer can hit it | Free tiers and abuse risk |
+| Smaller model | A far lower price per token | More failures on hard tasks | The eval says it clears the bar |
+| Prompt cache | Cheap reads | A write fee on every miss | Many requests share a long start |
+| Shorter output | Fewer of the expensive tokens | Less detail | Output is a large share of the bill |
+| Batch | Half price | Results arrive later | No user is waiting |
+| Router | A cheap model for easy work | A router to build and watch | Traffic mixes easy and hard |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "I would meter from the usage object of each response, price each token class from a dated table, and write a ledger row tagged with tenant, feature, and run id. Budgets alert at 80% and cap at 100%. I would reconcile against the invoice monthly." Then do one number. Take 5 million requests at 3K in and 500 out on Sonnet 5.5: that is $55,000.
+Say: "I meter from the usage object, price each token class from a dated table, and write a ledger row with tenant, feature, and run id. I judge cost per successful task. Then I pull levers in order: smallest model that clears the eval, prompt cache, shorter output, batch, routing. Budgets alert at 80% and stop at 100%."
 </Callout>
 
 <Callout type="mistake">
-Do not compute cost from `input_tokens` alone: cache reads and writes are missed. Do not charge cache reads at the full input price. Do not reuse token counts from an older model after you switch. And do not keep a price table with no date.
+Do not quote "caching saves 90%" or "routing halves the cost" as facts. The hit rate and the share of easy requests decide both. And do not compare models by price per call when their pass rates differ.
 </Callout>
 
 ## Check yourself
+
+<Ballpark
+  client:visible
+  title="Levers on a 5-million-request month"
+  scenario="5,000,000 requests a month, 3,000 tokens in and 500 out. Prices per million tokens as of 2026-10-16: Opus 5.5 $4 in and $20 out. Sonnet 5.5 $2 in, $10 out, and $0.10 for a cache read."
+  steps={[
+    {
+      prompt: 'What is the monthly cost on Opus 5.5, with no levers?',
+      unit: 'dollars',
+      answer: 110000,
+      within: 1.1,
+      explain: 'Input: 15,000 million tokens x $4 = $60,000. Output: 2,500 million tokens x $20 = $50,000. Total $110,000.',
+    },
+    {
+      prompt: 'Now use Sonnet 5.5, read 80% of input from cache, and cut output to 300 tokens. What is the monthly cost?',
+      unit: 'dollars',
+      answer: 22200,
+      within: 1.1,
+      explain: 'Cache reads: 12,000 million x $0.10 = $1,200. Fresh input: 3,000 million x $2 = $6,000. Output: 5,000,000 x 300 = 1,500 million x $10 = $15,000. Total $22,200.',
+    },
+    {
+      prompt: 'The eval says 86% of tasks pass, and failures are retried until one passes. What is the cost of 1,000 successful tasks?',
+      unit: 'dollars',
+      answer: 5.16,
+      within: 1.1,
+      explain: 'Cost per attempt is $22,200 / 5,000,000 = $0.00444. Divide by 0.86 for the cost per success: $0.00516. For 1,000 successes that is $5.16.',
+    },
+  ]}
+/>
+
+<Quiz
+  client:visible
+  questions={[
+    {
+      id: 'a3-9-q-ledger-row',
+      q: 'A Sonnet 5.5 response reports input_tokens 1,000, cache_read_input_tokens 8,000, cache_creation_input_tokens 0, and output_tokens 500. At $2 input, $0.10 cache read, and $10 output per million, what did it cost?',
+      options: ['$0.0230', '$0.0050', '$0.0108', '$0.0078'],
+      answer: 3,
+      explain: 'Input 1,000 x $2 = $0.0020. Cache read 8,000 x $0.10 = $0.0008. Output 500 x $10 = $0.0050. The total is $0.0078. $0.0230 prices all 9,000 prompt tokens at the full input price, which ignores the cache discount.',
+    },
+    {
+      id: 'a3-9-q-meter-source',
+      q: 'Why meter cost from the usage field of the response and not from your own pre-call token count?',
+      options: [
+        'The usage field is the count the provider bills, and your estimate can be off',
+        'The usage field is free, while counting tokens before the call is a paid feature',
+        'The usage field arrives before the call, so it can block an expensive request',
+        'The usage field includes the price in dollars, so no price table is needed',
+      ],
+      answer: 0,
+      explain: 'Billing follows the provider’s count, which can differ from an estimate, for example after a tokenizer change. Token counting is also free. The usage field arrives after the call, and it holds tokens, not dollars, so you still need a dated price table.',
+    },
+    {
+      id: 'a3-9-q-per-success',
+      q: 'An agent run costs $0.40 on average. 80% of runs finish the task. What is the cost per successful task?',
+      options: ['$0.32', '$0.40', '$0.50', '$0.72'],
+      answer: 2,
+      explain: 'Total spend divided by successes: $0.40 / 0.8 = $0.50. Every failed run still costs money, and the successes must pay for it. $0.32 multiplies instead of dividing.',
+    },
+    {
+      id: 'ai9-cost-cache-break-even',
+      q: 'A 5-minute cache write costs 1.25 times the input price and a read costs 0.1 times. A prefix is used twice within 5 minutes. How does the cached cost compare with no cache?',
+      options: [
+        '1.35 units against 2.0 units, so the cache already wins',
+        '1.25 units against 1.0 unit, so the cache loses',
+        '2.5 units against 2.0 units, since both uses pay the write price',
+        '0.2 units against 2.0 units, since both uses are reads',
+      ],
+      answer: 0,
+      explain: 'The first use writes (1.25) and the second reads (0.1): 1.35 units. With no cache, two uses cost 2.0. The first use is always a write, so the second is the only read. One read is enough to break even.',
+    },
+    {
+      id: 'ai9-cost-router-two-times',
+      q: 'A vendor says a router "cuts costs over 2 times", citing the RouteLLM abstract. What is the best reaction?',
+      options: [
+        'Accept it, since a published paper backs the claim as stated',
+        'Reject it, since routers cannot save money on any real task',
+        'Expect 2 times on every task, but only with the largest model',
+        'Test it on the product’s own evals, since savings vary a lot',
+      ],
+      answer: 3,
+      explain: 'The paper measured 2.49 times on MT-Bench but 1.14 times on MMLU and 1.27 times on GSM8K at the same quality target. Savings depend on how many of your requests are easy. The product’s own eval gives the answer.',
+    },
+  ]}
+/>
 
 <Diagnose
   client:visible
@@ -177,49 +259,10 @@ Do not compute cost from `input_tokens` alone: cache reads and writes are missed
   ]}
 />
 
-<Quiz
-  client:visible
-  questions={[
-    {
-      id: 'a3-9-q-ledger-row',
-      q: 'A Sonnet 5.5 response reports input_tokens 1,000, cache_read_input_tokens 8,000, cache_creation_input_tokens 0, and output_tokens 500. At $2 input, $0.10 cache read, and $10 output per million, what did it cost?',
-      options: ['$0.0230', '$0.0050', '$0.0108', '$0.0078'],
-      answer: 3,
-      explain: 'Input 1,000 x $2 = $0.0020. Cache read 8,000 x $0.10 = $0.0008. Output 500 x $10 = $0.0050. The total is $0.0078. $0.0230 prices all 9,000 prompt tokens at the full input price, which ignores the cache discount.',
-    },
-    {
-      id: 'a3-9-q-otel-map',
-      q: 'An Anthropic response has input_tokens 1,000, cache_read_input_tokens 8,000, and cache_creation_input_tokens 0. The OpenTelemetry spec says gen_ai.usage.input_tokens should include cached tokens. What value do you send?',
-      options: ['1,000', '8,000', '9,000', '9,500'],
-      answer: 2,
-      explain: 'Total prompt tokens are the plain input plus the cache reads plus the cache writes, 1,000 + 8,000 + 0 = 9,000. Sending 1,000 hides the cached part. The read part goes in gen_ai.usage.cache_read.input_tokens.',
-    },
-    {
-      id: 'a3-9-q-per-success',
-      q: 'An agent run costs $0.40 on average. 80% of runs finish the task. What is the cost per successful task?',
-      options: ['$0.32', '$0.40', '$0.50', '$0.72'],
-      answer: 2,
-      explain: 'Total spend divided by successes: $0.40 / 0.8 = $0.50. Every failed run still costs money, and the successes must pay for it. $0.32 multiplies instead of dividing.',
-    },
-    {
-      id: 'a3-9-q-meter-source',
-      q: 'Why meter cost from the usage field of the response and not from your own pre-call token count?',
-      options: [
-        'The usage field is the count the provider bills, and your estimate can be off',
-        'The usage field is free, while counting tokens before the call is a paid feature',
-        'The usage field arrives before the call, so it can block an expensive request',
-        'The usage field includes the price in dollars, so no price table is needed',
-      ],
-      answer: 0,
-      explain: 'Billing follows the provider’s count, which can differ from an estimate, for example after a tokenizer change. Token counting is also free. The usage field arrives after the call, and it holds tokens, not dollars, so you still need a dated price table.',
-    },
-  ]}
-/>
-
 ## Further reading
 
-- [Claude pricing](https://claude.com/pricing): the Anthropic prices above, including the Haiku 5.5 tiers.
-- [OpenAI API pricing](https://developers.openai.com/api/docs/pricing): the OpenAI prices above.
-- [Claude prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): the usage fields and the total input formula.
-- [Claude token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting): the estimate note and the tokenizer change.
-- [OpenTelemetry GenAI client inference conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md): the attribute names.
+- [Claude pricing](https://claude.com/pricing): the prices above. Check them again before you quote one.
+- [Claude token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting): why the count is an estimate, and the tokenizer change.
+- [RouteLLM: Learning to Route LLMs with Preference Data](https://arxiv.org/abs/2406.18665): routing savings for each test.
+- [OpenTelemetry: GenAI client conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md): the attribute names.
+- [How Anthropic built its multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system): why agents multiply the bill.

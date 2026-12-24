@@ -1,5 +1,5 @@
 ---
-summary: 'Users feel the time to the first token, not the time to the last one. Stream the reply over server-sent events, assemble the pieces on the client, parse tool JSON only when its block ends, and plan for errors that arrive after HTTP 200 and for users who leave mid-reply.'
+summary: 'Users feel the time to the first token, not the time to the last one. Stream the reply, act on a tool call only when its block ends, and plan for two edges: an error that arrives after HTTP 200, and a user who leaves in the middle.'
 requires: ['ai/a3-llm-apis/api-anatomy', '02-networking/real-time-transport']
 ---
 
@@ -12,139 +12,111 @@ import Ai3StreamAssemble from '../../../../components/anim/lessons/Ai3StreamAsse
 
 ## The problem
 
-A model writes text one token at a time ([the Sampling and Decoding lesson](/learn/ai/a1-model-function/sampling-decoding/)). A long answer takes many seconds to write. If your server waits for the last token before it answers, the user stares at a spinner.
+A model writes one token at a time. A long answer takes many seconds. If the server waits for the last token before it replies, the user looks at a spinner.
 
-The model does not need to wait. The first token exists after a short delay. So the fix is to send each piece as soon as it exists. This is **streaming**. The new questions are on the edges. They ask what the pieces look like and what breaks when you act on a piece too early. They also ask what happens when the user leaves or the stream fails halfway.
+The first token exists after a short delay. So send each piece as soon as it exists. This is **streaming**.
 
-<CrossTrackLink id="02-networking/real-time-transport">
-HTTP only answers questions. SSE (server-sent events) keeps one HTTP response open. It lets the server write events into that response, one at a time, in a plain text format. It is one-way, runs over normal HTTP, and works through most proxies. LLM (large language model) streaming uses exactly this. This lesson adds what is new for models: the event vocabulary, partial tool JSON, and cancel.
-</CrossTrackLink>
+The basic idea is easy. The hard questions are at the edges. What if the app acts on a piece too early? What if the stream fails halfway? What if the user leaves?
 
 ## What the user feels
 
-Two times matter. **TTFT** (time to first token) is the delay until the first piece of text shows up. **Output speed** is how fast tokens arrive after that, in tokens per second. The time each later token takes is TPOT, time per output token. The [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson explains why the two differ: TTFT is dominated by reading the prompt, and speed by writing the reply.
+Two times matter. **TTFT** (time to first token) is the delay until the first text shows. **Output speed** is how fast the tokens come after that.
 
-Without streaming, the user waits for TTFT plus the whole writing time. With streaming, the wait for something to read is TTFT alone. The total time is the same. The perceived time is not.
-
-At 40 tokens per second the stream outpaces most people's reading. So by the time the user finishes the first lines, more text is usually ready. Streaming turns a long blank wait into a short wait followed by reading. The 40 tokens per second is an assumption. Measure your own provider, model, and prompt size.
+Without streaming, the user waits for both. With streaming, the user waits only for the TTFT, and then reads while the rest is written. The total time is the same. The wait that people notice is much shorter. [Prefill vs Decode](/learn/ai/a2-inference-cost/prefill-decode/) explains what sets each number.
 
 ## The event stream
 
-Set `"stream": true` and the Anthropic API answers with server-sent events. Each event has a name and a JSON body. The docs give this flow:
+<CrossTrackLink id="02-networking/real-time-transport">
+SSE (server-sent events) keeps one HTTP response open and lets the server write events into it. It goes one way, runs over normal HTTP, and passes most proxies. LLM (large language model) streaming uses exactly this.
+</CrossTrackLink>
 
-1. `message_start`: a Message object with empty `content`.
-2. For each content block: `content_block_start`, one or more `content_block_delta`, and `content_block_stop`. Each block has an `index`.
-3. One or more `message_delta` events with top-level changes, such as the `stop_reason`.
-4. A final `message_stop`.
+With `"stream": true`, Anthropic's API sends named events, each with a JSON body:
 
-`ping` events can show up at any point. New event types may be added, so your code must ignore unknown ones. A raw stream, from the docs, looks like this:
+1. `message_start` opens the message.
+2. Each content block sends `content_block_start`, then many `content_block_delta` events, then `content_block_stop`.
+3. `message_delta` brings the stop reason and the token count.
+4. `message_stop` ends the message.
+
+A single delta looks like this:
 
 ```text title="stream.sse"
-event: message_start
-data: {"type": "message_start", "message": {"id": "msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY", "type": "message", "role": "assistant", "content": [], "model": "claude-opus-5-5", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 25, "output_tokens": 1}}}
-
-event: content_block_start
-data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
-
 event: content_block_delta
 data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}
-
-event: content_block_stop
-data: {"type": "content_block_stop", "index": 0}
-
-event: message_delta
-data: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 15}}
-
-event: message_stop
-data: {"type": "message_stop"}
 ```
-
-The `usage` in `message_delta` is **cumulative**. Do not add it to earlier counts. Use the last value. Step through a short stream:
 
 <Ai3StreamSeq client:visible />
 
-OpenAI's Responses API streams too. The docs name `response.created`, `response.output_text.delta` (the text is in `event.delta`), `response.completed`, and `error` as the common events. The idea is the same: a start, many small deltas, an end, and an error channel. Your client code should translate both into one internal event type. So the UI does not care which provider is behind it.
+OpenAI uses other event names for the same shape: a start, many small deltas, an end, and an error. Translate both into one internal event type, so the user interface does not depend on the provider. Ignore unknown events, because providers add new ones.
 
-## Partial JSON is a trap
+## Do not act on half a tool call
 
-Text is forgiving. If you show "Hel" and then "lo!", the user reads "Hello!". Tool calls are not. A tool call arrives as `input_json_delta` events, and each carries a `partial_json` string. The docs say the deltas "are partial JSON strings, whereas the final `tool_use.input` is always an object". You can accumulate the strings and parse once you receive `content_block_stop`.
+Text is forgiving. "Hel" and then "lo!" reads as "Hello!". A tool call is not. Its input arrives as pieces of a JSON string.
 
-The docs add a detail that matters for latency. Current models emit one complete key and value at a time. So the stream can pause for a while mid-call while the model works on the next value. A pause is not a failure.
-
-Try the assembler. Press "Next delta" and watch what each parser says.
+Press "Next delta" and compare what the two parsers say.
 
 <Ai3StreamAssemble client:visible />
 
-Three lessons from it:
+- **A strict parser fails on half a string.** That is a useful signal: the input is not complete.
+- **A tolerant parser always returns something, and it can be wrong.** After one delta it says the city is "San Fra". Use it to show progress, never to start an action.
+- **A dropped stream leaves half a call.** Without `content_block_stop`, do not run the tool.
 
-1. **`JSON.parse` on a partial buffer always throws.** That is fine. It is a signal that you are not done.
-2. **A tolerant partial parser always succeeds, and its value can be wrong.** After the first delta it says the city is "San Fra". If you run the tool on that, you query a city that does not exist. Use a partial parser only for display, such as a progress label, never to trigger an action.
-3. **A dropped stream leaves a half-built call.** Without `content_block_stop`, the input is incomplete. Do not run the tool. The docs say tool-use and thinking blocks cannot be partially recovered, only text blocks can.
+It is like a database transaction. Nothing counts until the commit, and here the commit is `content_block_stop`.
 
-This is the same rule as a database transaction: nothing counts until the commit. Here the commit is `content_block_stop`.
+The same rule covers any reply that must be valid JSON. Show a progress label while it streams, and parse it at the end.
 
 ## Failures after HTTP 200
 
-In a normal REST call, the status code tells you if the call failed. A stream is different. The status line (200) is sent first, before the model has produced anything. A failure later has no status code to use. The Anthropic docs say an error can occur after the API returns a 200 response, and give an example event:
+In a normal call the status code says whether it failed. In a stream, the 200 goes out before the model writes anything. A later failure arrives as an event inside the body:
 
 ```text title="error.sse"
 event: error
 data: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
 ```
 
-An `overloaded_error` is HTTP 529 in a non-streaming call. In a stream it is an event. A client that checks the status once and then reads the body will treat the cut text as the full answer.
-
 <Ai3StreamSeq client:visible mode="error" />
 
-So the stream loop needs three exits: `message_stop` (success), `error` (failure), and the connection closing without either (also failure). Mark partial output as unfinished in the UI.
+So the reading loop has three exits:
 
-**Resume.** The docs describe recovery for an interrupted stream. Save the text you received, then start a new request that asks the model to continue. For Claude 4.5 and earlier, the partial text goes in as the start of an assistant message. For 4.6 and later, prefill is rejected. So you send a user message with the partial text. Add an instruction to continue from where it stopped. Resume costs a new prompt (you pay the input again, less any cache hit). The model may phrase the join differently. For a short answer, retrying the whole request is often simpler.
+- `message_stop` arrived: success.
+- `error` arrived: failure.
+- The connection closed with neither: also failure.
 
-## Cancel when the user leaves
+After a failure, mark the text as unfinished. For a short answer, run the whole call again. For a long one, the app can send the partial text in a new request and ask the model to continue. That costs a second prompt, and the join can be visible in the text. A half-built tool call cannot be continued.
 
-Users close tabs, press Stop, and navigate away. If your server keeps reading the model's stream for nobody, you pay for tokens that no one reads. The fix has two parts.
+## When the user leaves
 
-1. **Detect it.** Your server sees the client connection close, or an explicit cancel request.
-2. **Propagate it.** Close the upstream connection to the provider. In an HTTP proxy this means aborting the outbound request when the inbound one ends. A gateway that forgets this keeps generating.
+Users close tabs and press Stop. If the server keeps reading, tokens are written for nobody.
 
-What does closing the connection stop on the provider side? The Anthropic streaming page and the OpenAI streaming guide do not describe cancellation. So do not promise savings in a design. Measure it: start a long stream, and cancel at 5 seconds. Then compare the output tokens in your usage logs against the full length. If you run the model yourself, aborting a request when the client leaves is a feature you build and test (a self-host decision, the [Self-host vs API](/learn/ai/a2-inference-cost/self-host-vs-api/) lesson).
+1. **Notice it.** The server sees the client connection close, or gets a cancel request.
+2. **Pass it on.** The server closes its own connection to the provider. A gateway that forgets this step keeps the stream running.
 
-If the server stops on disconnect, the unread tokens are never generated. If it does not, you pay for the whole reply.
+Closing the connection does not prove that the provider stops, or that the unread tokens are free. Test it: cancel a long stream after 5 seconds, and compare the billed output tokens with a full run.
 
-## Backpressure and connections
+## Many open connections
 
-A **slow client** reads slower than you write. For text at 40 tokens per second the bytes are tiny, so bandwidth is not the problem. Open connections are. Each stream holds one connection for the whole reply. By Little's law, average concurrency grows with both the arrival rate and the time each request stays open. A long reply therefore means many connections open at once.
+The bytes of a text stream are tiny. The connections are the problem. Each stream holds one connection for the whole reply, so long replies and many users mean many open connections.
 
-- Bound the buffer per client. If a client falls too far behind, drop it. Do not let one slow phone grow your memory.
-- Reverse proxies and CDNs that buffer a response until it ends break streaming. Turn buffering off for the stream route and test through the real path.
-- Idle connections can be dropped by networks. TCP keep-alive helps. The Anthropic errors page recommends TCP keep-alive on direct integrations and says the SDKs set it.
-- For output that can run over 10 minutes, the SDKs refuse non-streaming requests. Use streaming (or the batch API, the [Batch and Async APIs](/learn/ai/a3-llm-apis/batch-async-apis/) lesson).
-
-## Other things streaming changes
-
-- **Moderation.** OpenAI's streaming guide notes that moderation scores are not included with partial output deltas. Checking a partial reply is harder than checking a complete one. If you must block unsafe text, decide whether to hold back a small window of text before you show it.
-- **Structured output.** A reply that must be valid JSON cannot be validated until it ends. Stream a progress indicator, not the raw JSON (the [Structured Output and Constrained Decoding](/learn/ai/a3-llm-apis/structured-output/) lesson).
-- **Tool progress.** While a tool runs, the model is not writing. Show "Searching..." from the `tool_use` block's start, not from its end.
-- **Usage.** The final count comes in `message_delta`. If the stream is cut, you may not get it. Keep your own token estimate as a fallback and reconcile with the provider bill.
+- Limit the buffer for each client, and drop a client that falls far behind.
+- Turn off response buffering in proxies on this route. A proxy that collects the whole response removes the benefit.
+- Set idle timeouts longer than the longest reply.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Stream to the user | Half-second perceived wait | More client code, errors after 200 | Any chat or long text |
-| Block and return whole | Simple code, easy validation | Full wait, 10-minute cap on SDKs | Short labels, background jobs |
-| Stream through your gateway | Control, logging, cancel | A proxy to run and keep unbuffered | Many clients, many providers |
-| Resume a broken stream | Saves re-reading a long reply | A new prompt and a seam in the text | Long text, text blocks only |
-| Retry the whole call | Simple, no seam | Pays for the whole reply again | Short replies, tool calls |
+| Stream to the user | A short wait for the first text | More client code, and errors after 200 | Chat and long text |
+| Return the whole reply | Simple code, easy validation | The full wait | Short labels, background jobs |
+| Continue a broken stream | Keeps the text already written | A second prompt and a visible join | Long text only |
+| Run the call again | No join | Pays for the reply again | Short replies and tool calls |
 
 ## Interview lens
 
 <Callout type="tip">
-Say what the user feels and name both measures: "TTFT is short, then tokens arrive faster than people read. I stream, so the perceived wait is TTFT, not the whole reply. The client treats message_stop as success, and an error event or a closed connection as failure. On disconnect my gateway aborts the upstream call." Then name the one thing you would measure. That one thing is whether a cancel really stops the provider's work.
+Say: "I stream, so the wait the user feels is the time to first token. The client treats message_stop as success. An error event or a closed connection is a failure. When the user leaves, the gateway closes the upstream call." Then name what you would measure: whether a cancel really stops the provider's work.
 </Callout>
 
 <Callout type="mistake">
-Do not act on a partial tool call, and do not trust the HTTP status of a stream. Candidates often say "I will parse the JSON as it streams and call the tool early". A half-arrived value is wrong. Also do not claim "cancelling saves GPU cost" as a fact. A GPU is the chip that runs the model. It depends on the provider, and you should test it.
+Do not plan to run a tool while its JSON is still arriving. Do not trust the HTTP status of a stream. And do not promise that a cancel saves money before you test it.
 </Callout>
 
 ## Check yourself
@@ -164,7 +136,7 @@ Do not act on a partial tool call, and do not trust the HTTP status of a stream.
       explain: 'Streaming changes when the user sees the first text, not how fast the model writes. The total time stays the same. Nothing is written faster, so a big drop in total time is wrong.',
     },
     {
-      q: 'A streamed tool call has delivered {"city": "Par and no content_block_stop yet. A partial JSON parser returns {"city": "Par"}. What should your code do?',
+      q: 'A streamed tool call has delivered {"city": "Par and no content_block_stop yet. A partial JSON parser returns {"city": "Par"}. What should the app do?',
       options: [
         'Run the tool now with "Par" to save time on the call',
         'Fix the city name by guessing the nearest known place',
@@ -191,10 +163,10 @@ Do not act on a partial tool call, and do not trust the HTTP status of a stream.
         'Keep reading to the end, and promise that cost is the same',
         'Abort the upstream call, and promise nothing until you measure',
         'Abort the upstream request, and promise the unread tokens are free',
-        'Send a cancel event to the model, which the docs describe in detail',
+        'Send a cancel event to the model inside the same stream',
       ],
       answer: 1,
-      explain: 'Aborting the upstream call is the part you control. Whether the provider stops generating, and whether the unread tokens are billed, is not stated in the pages read, so measure it. The docs do not describe a cancel event for this API.',
+      explain: 'Aborting the upstream call is the part you control. Whether the provider stops, and whether the unread tokens are billed, depends on the provider, so measure it. The stream goes one way, so there is no cancel event to send.',
     },
     {
       q: 'A chat app streams replies and keeps one connection open per reply. Why do many users with long replies strain the gateway?',

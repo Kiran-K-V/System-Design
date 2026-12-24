@@ -1,6 +1,6 @@
 ---
-summary: 'An LLM gateway puts one internal API in front of several providers. It adds aliases, fallback on 429, 529, and 5xx, routing by cost or capability, tenant keys and quotas, a cache, and logs. A fallback model needs its own eval.'
-requires: ['ai/a3-llm-apis/limits-retries-idempotency', '08-technologies/api-gateway']
+summary: 'A model provider outage is your outage, unless a layer can move the traffic. An LLM gateway gives every service one API, picks the provider, and fails over. The hard part is the backup: it must be tested, warm, and reachable before the day it is needed.'
+requires: ['ai/a3-llm-apis/limits-retries-idempotency', 'ai/a2-inference-cost/prompt-caching', '08-technologies/api-gateway']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -8,142 +8,144 @@ import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai3GwWalk from '../../../../components/anim/lessons/Ai3GwWalk.tsx';
+import FailoverLive from '../../../../components/anim/lessons/FailoverLive.tsx';
 
 ## The problem
 
-Your product calls one model provider. One afternoon the provider is overloaded. Anthropic's error page says a 529 `overloaded_error` "can occur when the API experiences high traffic across all users". Your users see errors. Your retries make the load worse (the [Rate Limits, Retries, and Idempotency](/learn/ai/a3-llm-apis/limits-retries-idempotency/) lesson).
+On 11 December 2024, OpenAI's API was down for 4 hours and 22 minutes. Every product that called only that API was down with it.
 
-Three other pains come from the same root. Each team in the company keeps its own provider key, so you cannot say who spent what. A model upgrade means a code change in ten services. And a tenant with a loop bug can burn the whole account's rate limit.
+A **model provider** is a company that runs models and sells calls to them. A product that rents a model also rents its outages. Three smaller pains come from the same root:
 
-A provider outage is your outage, unless a layer between your code and the providers can absorb it. That layer is a gateway.
+- Each team holds its own provider key, so nobody knows who spent what.
+- A model upgrade means a code change in ten services.
+- One tenant with a loop bug can use up the rate limit of the whole account.
 
-## What you already know
+All four need a layer between the services and the providers. That layer is a gateway.
+
+## The mechanism: one API in front of many providers
 
 <CrossTrackLink id="08-technologies/api-gateway">
-An API gateway is the one front door for client traffic. It ends TLS, checks identity, limits rates, and routes each request to a service. It runs a fixed chain of cheap checks first, so bad traffic never reaches expensive work.
+An API gateway is the one front door for client traffic. It checks identity, limits rates, and routes each request to a service.
 </CrossTrackLink>
 
-An LLM (large language model) gateway is the same idea turned around. It sits on the **outbound** side: between your services and the model providers. It still authenticates, limits, routes, caches, and logs. What changes is that the backends are not copies of one service. They are different vendors with different request formats, prices, and behavior. That is the new part of this lesson.
+An LLM (large language model) gateway is the same idea turned around. It sits on the **outbound** side, between the services and the providers. The backends are not copies of one service. They are different vendors with different formats, prices, and behavior.
 
-## The mechanism
+It does five jobs.
 
-### One internal API and model aliases
+- **Aliases.** A service asks for `chat-main`, not for a model id. The gateway config says which model that means today. A model change is a config edit, not a deploy.
+- **Translation.** An adapter for each provider turns the internal request into that provider's format, and turns the answer back.
+- **Keys and quotas.** Each tenant or team gets its own gateway key. The gateway holds the real provider keys. A tenant over its quota gets a 429 (too many requests) before any provider cost.
+- **Cache.** An exact-match cache returns the stored answer when the whole request repeats. The tenant id must be in the cache key. Without it, one tenant can receive another tenant's answer.
+- **Logs.** One record per call: tenant, alias, the model that really answered, tokens, latency, and whether it fell back. These records also feed [the cost ledger](/learn/ai/a3-llm-apis/cost-metering/).
 
-The gateway exposes one request shape to your code. Inside, an adapter per provider translates to that provider's format and translates the answer back. Your code asks for an **alias** such as `chat-main` or `summarize-cheap`. The gateway config says which provider and model each alias means today.
-
-This is a lookup table you already know from service discovery. It buys two things. A model change is a config edit, not a deploy. And the alias is the unit you evaluate, budget, and report on.
-
-### Fallback on provider errors
-
-Step through one request where the primary provider fails.
+Step through one request where the first provider fails.
 
 <Ai3GwWalk client:visible />
 
-A fallback should fire on errors that another target can fix: 429 (rate limited), 529 (overloaded), 5xx, and timeouts. It should not fire on a 400, because a malformed request fails everywhere. Check the default of your product. Portkey's docs say that without `on_status_codes` "fallback triggers on any non-2xx status code". Cloudflare AI Gateway triggers a fallback "if a model request returns an error", and can also trigger on timeouts. Set the list on purpose.
+## Which failures justify a switch?
 
-Two cases need care.
+**Failover** means moving traffic to a backup when the primary fails. A naive gateway switches on every error. That sends bad requests to be refused twice. Another naive design retries harder on one provider, which adds load to a service that is already overloaded.
 
-- **Spend-cap 429.** Anthropic's errors page says a tier spend-cap 429 has no `retry-after` header and "keeps failing until access resumes". Retrying the same provider cannot work. A second provider can.
-- **Retry multiplication.** The Anthropic SDK retries twice by default. If your gateway also retries, and your app retries, one user request can become many provider calls. Decide which layer owns retries.
+Decide by the kind of error.
 
-### The fallback model needs its own eval
+| What comes back | What it means | Retry the same provider? | Switch? |
+|---|---|---|---|
+| 429 with `retry-after` | Rate limit. It clears in seconds | Yes, after the wait | Only if the wait is too long for the user |
+| 429 with the spend-cap code | Monthly cap. It does not clear | No | Yes, and alert a person |
+| 529, 500, 504, dropped connection | Provider overloaded or broken | Once, after a short wait | Yes |
+| 400 | The request is wrong | No | No, the backup refuses it too |
+| Error event inside a stream | It failed in the middle of the answer | Start again | Yes, and discard the partial text |
 
-Here is the trap. The gateway makes the swap invisible to the app. It does not make the *answers* equal. A prompt tuned on model A runs on model B with different wording, different length, and sometimes a different format.
+The first two rows share a status code. [Rate Limits, Retries, and Idempotency](/learn/ai/a3-llm-apis/limits-retries-idempotency/) shows how to tell them apart. A spend limit that the company set itself is different again. On Anthropic it returns a 400, and it should stop the traffic, not move it.
 
-Tool calls show it clearly. Anthropic returns `tool_use` blocks, OpenAI returns `function_call` items, and Gemini returns `function_call` steps (the [Tool-calling Protocol](/learn/ai/a3-llm-apis/tool-calling-protocol/) lesson). The gateway can translate shapes. But if it translates one parameter badly, a request that worked on A fails on B. Prompt caches also stay with one provider, so the first calls after a failover pay full input price.
+The last row has a hard rule: never join the backup's answer to half of the primary's answer.
 
-So a fallback target is not ready until you run your golden set against it (the [AI Design Method](/learn/ai/a0-orientation/ai-design-method/) lesson). Then check that it clears your quality bar. Otherwise the gateway turns a loud outage into a quiet quality drop. Log which model answered, so that drop is visible.
+### Decide by the clock too
 
-### Routing by cost, latency, or capability
+An **RTO** (recovery time objective) is the longest accepted time between "the primary failed" and "users get answers again". Long timeouts break it. If each attempt waits a full minute and the client retries twice, three minutes pass before the backup is even tried.
 
-Routing picks the target for each request. Three common rules:
+So limit the wait for the **first token**, not for the whole answer. For example: no first token in 5 seconds, give up on this attempt. Then keep one running clock for the whole request, and let only one layer retry.
 
-- **Cheapest capable.** Send easy requests to a small model and hard ones to a strong model. A cascade tries the cheap model first and escalates when a check fails.
-- **Fastest.** Prefer the target with the lowest recent latency.
-- **Strongest.** Prefer the best model, and fall back down the list.
+## Is the backup ready?
 
-This lesson's example uses three Claude models. The prices are real (as of 2026-10-16). The capability levels and latencies are made up, so only the shape of the behavior transfers.
+The gateway makes the switch invisible to the app. It does not make the answers equal. Four things change when another model answers.
 
-A strong model can cost many times more per request than a small one. So the blended cost depends mostly on the share of traffic that can go to the cheap model. Even a modest share cuts the bill a lot. That share is only safe if an eval shows the cheap model clears the bar on those requests. Routing without an eval is a guess.
+- **Quality.** The prompt was tuned for the primary. Run the same **eval**, a fixed set of test cases with a way to score them, on the backup. Write its score next to the primary's score. The [Golden Sets, Synthetic Data, and Contamination](/learn/ai/a8-evals/golden-sets/) lesson shows how to build the set.
+- **Format.** The backup can wrap JSON in a code fence, rename a field, or return a number as text. The status is still 200, and a parser far away fails. Check every answer against its schema at the gateway, and count failures per provider.
+- **Accepted settings.** Providers refuse different parameters, and so do models from one provider. Build the request separately for each target. Send one real request to each target every day.
+- **Side effects.** An agent calls a `refund` tool, and then the provider fails. If the backup starts again from nothing, it can call `refund` a second time. The tool needs an idempotency key, a unique id that makes a repeat harmless.
 
-Prices: [claude.com/pricing](https://claude.com/pricing), as of 2026-10-16.
+A fallback that was never tested turns a loud outage into a quiet quality drop.
 
-### Tenant keys, quotas, cache, and logs
+### The switch costs money
 
-- **Keys and quotas.** Give each tenant (or team or feature) its own gateway key. The gateway holds the real provider keys. A tenant over its quota gets a 429 from the gateway, before any provider cost. This is the token bucket of the [Rate Limiting Algorithms](/learn/backend/07-reliability/rate-limiting/) lesson, applied per tenant and per tokens, not only per request.
-- **Cache.** An exact-match cache hashes the whole request and returns the stored answer on a repeat. Cloudflare's docs say its cache is "based on exact match of the entire request", with a TTL from 60 seconds to one month, and that semantic caching is planned, not shipped. Put the tenant id in the cache key. If you leave it out, one tenant can be served another tenant's answer.
-- **Logs.** Log tenant, alias, the model that really answered, token counts, latency, status, and a `fell_back` flag. Prompts hold user data, so decide retention and redaction first. These records are the input to cost metering (the [Cost Metering per Request and per Tenant](/learn/ai/a3-llm-apis/cost-metering/) lesson).
+A prompt cache lives inside one provider. After a switch the backup starts cold. The first requests pay the full input price plus the cache-write fee.
 
-## Products
+There is a silent version of this. Each model has a shortest prefix that it will cache. An 800-token prefix is cached on Claude Sonnet 5.5, where the minimum is 512 tokens. It is not cached on Sonnet 4.6, where the minimum is 1,024. No error appears. The bill only goes up. Check the minimum before you choose a backup.
 
-All facts below come from each product's docs on 2026-10-16.
+## Switch, probe, and ramp back
 
-| Product | Routing and fallback | Notes |
-|---|---|---|
-| LiteLLM | Strategies named `simple-shuffle` (default), `latency-based-routing`, `least-busy`, `cost-based-routing`, `usage-based-routing`. Priority `order` levels escalate on connection errors, 404, and 429. | Library or proxy you run. Its docs disagree on cooldown and retry defaults, so set your own and test them. |
-| OpenRouter | Hosted. By default spreads load across providers, weighted by the inverse square of price. `sort` or `order` turns that off. `allow_fallbacks` is `true` by default. | `require_parameters` is `false` by default, so a provider can ignore a parameter without an error. Set it to `true` if you rely on tools or a response format. |
-| Portkey | `strategy.mode` set to `fallback` with a target list. Optional `on_status_codes`. | Default is any non-2xx, so list the codes yourself. |
-| Cloudflare AI Gateway | Fallback is an array of request objects. The `cf-aig-step` header says which step answered, 0 for the primary. | Exact-match cache with `cf-aig-cache-status` of `HIT` or `MISS`. |
-| Envoy AI Gateway | Named here only. | Fallback and quota features are not covered here. Read its docs before you rely on it. |
+A **circuit breaker** stops calls to a target that keeps failing, and later tests it with one call. The [circuit breaker](/learn/backend/07-reliability/circuit-breaker/) lesson teaches it. Here it does three things:
+
+1. After several failures in a row, it opens. All traffic goes to the backup.
+2. After a pause, it sends one test request to the primary.
+3. If that works, traffic comes back in small steps.
+
+Watch it open, probe, and ramp. Then break the providers in free play.
+
+<FailoverLive client:visible />
+
+The ramp matters in both directions. Anthropic can answer a sharp jump in traffic with a 429, even under the normal limit. A backup that goes from 0% to 100% in one second can fail for that reason alone.
+
+### Keep a trickle on the backup
+
+A **warm standby** takes no normal traffic. It is cheap and unproven. In an **active-active** setup, both providers always take some traffic, for example 95% and 5%.
+
+The 5% buys four things. The cache stays warm. The rate limits are exercised. Real quality data arrives every day. And the jump at failover is smaller.
+
+The trickle must be steady. A default cache entry on Anthropic lives 5 minutes, and each use renews it. If the prefix is used less often, every request pays the write fee and none gets the cheap read.
+
+### Keep the switch away from the failure
+
+In the December 2024 outage, engineers knew the fix. They could not apply it, because the system they needed to apply it was the one that was overloaded.
+
+So the failover switch must not depend on the provider that fails. Keep the route table in a local file that the gateway can read, and keep a manual override. Run the gateway itself as several stateless copies, because it is now a single point of failure for every model call.
+
+## Routing in normal times
+
+The same route table can choose a model for reasons other than failure: the cheapest model that is good enough, or the fastest one now. Every such route needs an eval that shows the cheaper model clears the bar on that traffic. [Measuring and Cutting Model Cost](/learn/ai/a3-llm-apis/cost-metering/) covers what routing saves.
 
 ## Build or buy
 
-Buy (or adopt open source) first. Aliases, fallback, and key management are solved problems, and a product gives them in a day. Build when one of these holds. Data may not leave your network, and no product fits that rule. You need routing logic tied to your own eval results. Or the gateway must sit inside an existing platform team's proxy. Even then, a thin layer over an open library often beats a from-scratch build. Two cautions apply to both paths. The gateway is a shared hop and a single point of failure, so run it as several stateless copies. And keep business logic out of it, as in the backend lesson.
+Start with a product or an open-source gateway. Aliases, fallback, and key management are solved problems. LiteLLM is a library or proxy you run. OpenRouter is hosted. Portkey and Cloudflare AI Gateway also offer fallback and caching.
+
+Check two defaults before you trust one:
+
+- **When does it fall back?** Portkey falls back on any non-2xx status unless you list the codes. That includes a 400.
+- **Does it drop parameters?** OpenRouter lets a provider ignore a parameter it does not support, unless `require_parameters` is `true`.
+
+Build your own when data may not leave the network, or when routing must follow your own eval results.
 
 ## Trade-offs
 
-A GPU is a chip that does many calculations at once. AI models run on GPUs, so a self-hosted fallback means paying for them.
-
-| Choice | Gain | Pay | When to choose |
+| Design | You gain | You pay | Choose it when |
 |---|---|---|---|
-| One provider, no gateway | Fewest moving parts | Outage is your outage, no per-tenant view | Prototype or internal tool |
-| Gateway with fallback | Survives 429, 529, 5xx | Eval per target, extra hop, format drift | Customer-facing product |
-| Cost routing | Blended cost falls | Quality risk, needs an eval per route | Large share of easy traffic |
-| Exact-match cache | Repeat calls cost nothing | Low hit rate on free text, tenant leak if key is wrong | FAQ-like or batch traffic |
-| Self-hosted fallback | Works when all vendors fail | Ops, weaker model, GPU cost | Strict uptime or privacy rules |
+| One provider, retries only | Simplest. One prompt to tune | Its outage is your outage | Internal tools |
+| Warm standby, tested weekly | A backup at low cost | Cold cache and a big jump at the switch | Minutes of recovery are fine |
+| Active-active, 95 and 5 | A warm, proven backup | Two sets of prompts and tests | Revenue depends on it |
+| Self-hosted backup model | Independent of every vendor | GPUs to run, often weaker quality | Strict data rules |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "I would put an LLM gateway in front of the providers, with aliases so code never names a model. It falls back on 429, 529, and 5xx. But I would only list a fallback model after it passes the same eval. I would log which model answered and meter tokens per tenant." Then say that the cheap share of traffic must be backed by an eval.
+Say: "I put a gateway in front of the providers, with aliases so no service names a model. I sort errors by kind: rate limits wait, overload switches, a bad request stops. The backup has its own eval score, a schema check, and about 5% of live traffic, so it is warm. A circuit breaker opens after repeated failures, and traffic ramps back in steps."
 </Callout>
 
 <Callout type="mistake">
-Do not say "we have a fallback provider, so we are safe" without saying that the fallback was evaluated. Do not retry in the app, the SDK, and the gateway at once. Do not cache without the tenant in the key. And do not fall back on a 400.
+Do not say "we have a fallback model, so we are covered". A backup that was never tested is a second way to fail. Do not fall back on a 400, and do not retry in the app, the client library, and the gateway at the same time.
 </Callout>
 
 ## Check yourself
-
-<Diagnose
-  client:visible
-  id="a3-8-fallback-format"
-  title="Failover worked, but the parser breaks"
-  scenario="A provider outage starts at 14:00. The gateway falls back to a second provider and every request returns 200. At 14:05 the order service starts throwing parse errors on the model's tool calls. Before 14:00 there were none."
-  steps={[
-    {
-      prompt: 'What most likely differs between the two providers?',
-      options: [
-        'The HTTP status code the gateway returns to the order service',
-        'The shape of the tool call and the exact output format the model produces',
-        'The tenant key the order service sends to the gateway',
-        'The cache TTL that the gateway applies to repeat requests',
-      ],
-      answer: 1,
-      explain: 'The 200 shows the transport works. Providers return tool calls in different shapes, and a different model may format fields differently even after translation. The tenant key and cache TTL would not change a parse of the answer.',
-    },
-    {
-      prompt: 'Which fix prevents the next incident?',
-      options: [
-        'Remove the fallback so that errors stay loud and visible',
-        'Retry the failed parse on the same provider until it works',
-        'Evaluate the fallback on the golden set before routing to it',
-        'Raise the primary provider’s rate limit with the vendor',
-      ],
-      answer: 2,
-      explain: 'The fallback was never tested for the output the downstream code needs. An eval on the fallback finds the break before an outage does. Removing it brings the outage back. A retry on the same provider does not touch the cause.',
-    },
-  ]}
-/>
 
 <Quiz
   client:visible
@@ -159,18 +161,6 @@ Do not say "we have a fallback provider, so we are safe" without saying that the
       ],
       answer: 1,
       explain: 'A 529, like a 429 or 5xx, is about the provider’s state, so another target can succeed. A 400 is about the request, so every provider would refuse it. A 401 points at a credential problem you must fix, not a capacity problem. A short 200 is a quality matter, not a fallback trigger.',
-    },
-    {
-      id: 'a3-8-q-blend',
-      q: 'A gateway sends most requests to a cheap model and the hard ones to a strong model. What must hold before this routing is safe?',
-      options: [
-        'The cheap model must have the lowest latency of every target',
-        'An eval must show the cheap model clears the quality bar on that share',
-        'The strong model must be the default for the first request of each user',
-        'Both models must share the same prompt cache on the provider side',
-      ],
-      answer: 1,
-      explain: 'The saving is real only if quality holds on the traffic you route cheaply. Latency does not prove quality. Prompt caches stay with one provider, so they cannot be shared across models.',
     },
     {
       id: 'a3-8-q-cache-key',
@@ -196,14 +186,86 @@ Do not say "we have a fallback provider, so we are safe" without saying that the
       answer: 3,
       explain: 'Format translation fixes the wire shape, not the behavior of the model. A prompt tuned on one model can break a parser or lower quality on another. The other options describe things that are not true or are unrelated.',
     },
+    {
+      id: 'ai9-failover-spend-cap',
+      q: 'Your account reaches its tier spend cap. Calls return 429 with no retry-after header, and the SDK retries twice. What happens, and what should the router do?',
+      options: [
+        'The retries succeed after a few seconds, so the router should wait',
+        'The retries fail too, so the router should fail over and page a human',
+        'The cap resets every hour, so the router should retry on a timer',
+        'The error is the same as a rate limit, so the router should treat it the same',
+      ],
+      answer: 1,
+      explain: 'A spend-cap 429 has no retry-after and keeps failing until access resumes, which is the start of the next month unless you raise the cap. Retries only add delay. It looks like a rate limit, and that is the trap.',
+    },
+    {
+      id: 'ai9-failover-timeout-math',
+      q: 'Each attempt has a long timeout, and the SDK retries twice before the router tries the backup. Why can this break a short recovery time goal?',
+      options: [
+        'The retries do not wait for the provider to answer',
+        'Retries and failover cannot be used together',
+        'The waits stack up before the backup even starts',
+        'Timeouts only apply to the backup provider',
+      ],
+      answer: 2,
+      explain: 'Each failed attempt waits out its full timeout, so the waits add up before the backup is tried. The fix is a short limit on the first token, not a long limit on the whole call. Retries do wait, and they work with failover.',
+    },
+    {
+      id: 'ai9-failover-trickle',
+      q: 'Why send about 5% of normal traffic to a warm standby?',
+      options: [
+        'It makes the primary cheaper, because the provider gives a discount for two vendors',
+        'It lets the backup answer the hardest questions, which improves quality',
+        'It keeps the backup warm and shows its real quality',
+        'It removes the need for a golden set, because real traffic is the test',
+      ],
+      answer: 2,
+      explain: 'A steady trickle keeps the cache alive, exercises rate limits, and gives real quality data, so a switch jumps from 5% to 100%, not from 0%. It does not replace the golden set, which gives a repeatable score.',
+    },
+  ]}
+/>
+
+<Diagnose
+  client:visible
+  id="ai9-failover-format-break"
+  title="Failover worked, but billing broke"
+  scenario="The primary provider is overloaded. The router switches to the backup, and the app shows answers. But the nightly billing job now crashes. The router log shows status 200 for every backup call."
+  facts={[
+    'primary answer: {"amount_cents": 1250, "currency": "USD"}',
+    'backup answer:  ```json {"amountCents": "1250", "currency": "USD"} ```',
+    'billing job: KeyError: amount_cents',
+    'router: status=200 provider=backup schema_check=off',
+  ]}
+  steps={[
+    {
+      prompt: 'What went wrong?',
+      options: [
+        'The backup answered 200, but the answer has a new shape',
+        'The backup is slower, so the billing job ran out of time',
+        'The primary was not really down, so the router switched by mistake',
+        'The backup cache is empty, which corrupts the data',
+      ],
+      answer: 0,
+      explain: 'All three drifts are in the facts: the fence, the key name, and the type. The 200 only says the call finished. An empty cache changes cost and speed, not the shape of the answer.',
+    },
+    {
+      prompt: 'Which control would have caught this before users did?',
+      options: [
+        'A longer timeout for every call to the backup provider',
+        'A schema check in the router, plus a daily real test request',
+        'A larger retry count for every call to the primary provider',
+        'A lower cache minimum for every call to the backup provider',
+      ],
+      answer: 1,
+      explain: 'The schema check rejects a wrongly shaped answer at once and counts it. The daily request test finds the drift in a quiet hour. Timeouts and retries do not change what shape the answer has.',
+    },
   ]}
 />
 
 ## Further reading
 
-- [LiteLLM, Router: load balancing and fallbacks](https://docs.litellm.ai/docs/routing): routing strategy names and priority levels.
-- [OpenRouter, Provider routing](https://openrouter.ai/docs/guides/routing/provider-selection): default load balancing, `allow_fallbacks`, `require_parameters`.
-- [Portkey, Fallbacks](https://portkey.ai/docs/product/ai-gateway/fallbacks): `strategy.mode` and `on_status_codes`.
-- [Cloudflare AI Gateway, Fallbacks](https://developers.cloudflare.com/ai-gateway/configuration/fallbacks/) and [Caching](https://developers.cloudflare.com/ai-gateway/features/caching/).
-- [Claude API errors](https://platform.claude.com/docs/en/api/errors): 429, 529, spend-cap behavior, SDK retries.
-- [Claude pricing](https://claude.com/pricing): the prices used above.
+- [Claude API errors](https://platform.claude.com/docs/en/api/errors) and [rate limits](https://platform.claude.com/docs/en/api/rate-limits): the source for the error table.
+- [Anthropic: prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): minimum lengths, lifetime, and isolation.
+- [OpenAI incident report, 11 December 2024](https://status.openai.com/incidents/01JMYB483C404VMPCW726E8MET)
+- [Portkey: fallbacks](https://portkey.ai/docs/product/ai-gateway/fallbacks) and [OpenRouter: provider routing](https://openrouter.ai/docs/guides/routing/provider-selection): the defaults to check.
+- [LiteLLM: router](https://docs.litellm.ai/docs/routing) and [Cloudflare AI Gateway: caching](https://developers.cloudflare.com/ai-gateway/features/caching/)

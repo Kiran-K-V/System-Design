@@ -1,5 +1,5 @@
 ---
-summary: 'Asking a model for JSON works most of the time, and the failures break parsers. Structured output compiles your schema into a grammar and masks every token that would break it, so the shape is guaranteed. It cannot guarantee the content is true, and truncation or a refusal can still break it.'
+summary: 'Asking a model for JSON works most of the time, and the failures break parsers. Structured output blocks every token that would break the schema, so the shape is guaranteed. It cannot make the content true, and a cut reply or a refusal can still break it.'
 requires: ['ai/a3-llm-apis/api-anatomy', 'ai/a1-model-function/sampling-decoding']
 ---
 
@@ -11,21 +11,21 @@ import Ai3StructRepair from '../../../../components/anim/lessons/Ai3StructRepair
 
 ## The problem
 
-Your code needs a label, a date, or a list of line items, not a paragraph. So you write "Reply with JSON only" in the prompt. In testing it works. In production, one reply in a few hundred starts with "Sure! Here is the JSON:", wraps the JSON in a code fence, calls the field `Label` instead of `label`, or stops in the middle of an object. `JSON.parse` throws and the pipeline stops.
+A pipeline needs a label, a date, or a list of line items, not a paragraph. So the prompt says "Reply with JSON only". In testing it works. In production, one reply in a few hundred starts with "Sure! Here is the JSON:", or calls the field `Label` instead of `label`, or stops in the middle of an object. The parser throws, and the pipeline stops.
 
-The cause is the one from [the Sampling and Decoding lesson](/learn/ai/a1-model-function/sampling-decoding/). The model draws each token from a probability list. A prompt makes the right token likely. It does not make a wrong token impossible. At high volume, even a small failure rate means broken replies every day. This is a **probabilistic component** ([the Probabilistic Components lesson](/learn/ai/a0-orientation/probabilistic-components/)) sitting inside a strict pipeline.
+The model draws each token from a list of probabilities ([Sampling and Decoding](/learn/ai/a1-model-function/sampling-decoding/)). A prompt makes the right token likely. It does not make a wrong token impossible.
 
 ## Naive solution: ask nicely and parse
 
-The simple pattern is: write the format in the prompt, call the model, `JSON.parse` the text, and handle errors. Three habits make it a little better. Show an example of the format. Put a `json` fence in the answer and strip it. Retry on a parse error.
+Show an example of the format, parse the text, and retry on an error.
 
-Retry helps, but every retry is a full extra call. It also repeats the same failure when the cause is systematic, such as a field name the model keeps changing. And a parse error is only the loudest failure. A reply with valid JSON, a missing field, and a wrong type passes `JSON.parse`. Such a reply breaks your code three layers down.
+Each retry is a full extra call. It also repeats the same failure when the cause is systematic, such as a field name the model keeps changing. And a parse error is only the loud failure. Valid JSON with a missing field passes the parser and breaks something later.
 
-## The mechanism: mask the invalid tokens
+## The mechanism: block the invalid tokens
 
-If the problem is that wrong tokens have probability, remove the probability. This is **constrained decoding**. It uses a **grammar**, a set of rules that says which text is valid, and at each step it sets the probability of every token that would break the rules to zero. Then it rescales and samples as usual.
+If the problem is that wrong tokens have some probability, remove that probability. This is **constrained decoding**. The provider turns a JSON schema into a **grammar**, a set of rules that says which text is valid. At each step it sets every token that would break the rules to zero, then samples from the rest.
 
-The Anthropic docs describe it this way: structured outputs compile your JSON schema into a grammar that constrains the output. You send the schema in `output_config.format`:
+The schema goes with the request:
 
 ```json title="anthropic-request.json"
 {
@@ -49,82 +49,58 @@ The Anthropic docs describe it this way: structured outputs compile your JSON sc
 }
 ```
 
-The reply is JSON that matches the schema, in the text block of the response. OpenAI's Responses API sets up the same idea with `text.format`. It takes `type: "json_schema"`, a `name`, the `schema`, and `strict: true`. The shape of the idea is the same: the schema goes with the request, and the decoder is held to it.
-
-Watch what the mask does at each token. The probabilities here are illustrative, but the rule is the real one.
+OpenAI and Gemini offer the same idea under other field names. Watch the mask at each token. The probabilities are illustrative.
 
 <Ai3StructMask client:visible />
 
-Look at how this connects to sampling. Temperature, top-k, and top-p still work on the tokens that remain. The mask only removes options. In the walk, "negative" gained probability. The reason is that the share that belonged to invalid tokens was spread among the valid ones. That means the model still picks the label itself. You only took away the ways to be malformed.
-
-A backend engineer can think of this as a compiler front end. The schema is the grammar. Here, the model is a very fast typist who keeps hitting wrong keys. The grammar is a keyboard that locks the wrong keys.
-
-The mask also lets the server skip work. SGLang's compressed finite state machine (FSM) finds stretches where only one token is possible. An FSM is a machine with a fixed set of states and allowed moves. Such stretches include the `{` and `}` in the walk. The machine fills each stretch in as a block without sampling. Its authors report up to 2 times lower latency and up to 2.5 times higher throughput. The comparison covers two other constrained-decoding stacks. The tests ran on llama-7B on one A10 GPU, an NVIDIA data-center chip that does many calculations at once (LMSYS blog, 2024). Hosted providers do not publish how they do it. Treat the SGLang numbers as one open implementation's result.
+It is like a keyboard that locks the wrong keys. The typist still chooses among the keys that work. So the model still picks the label. Only the ways to break the format are gone.
 
 ## What it costs
 
-- **Compile time.** The first request with a new schema pays to compile the grammar. The Anthropic docs say compiled grammars are cached for 24 hours from last use. The docs also say there is a compile timeout of 180 seconds. OpenAI's guide says the first request with a schema has added latency and later ones do not. A schema that changes on every call pays the compile cost every time. One example is a schema built from user input. Such a schema never gets the cache. Changing only a `name` or `description` does not invalidate the cache, but changing the structure does.
-- **Limits on schemas.** The Anthropic page lists what is not supported: recursive schemas, numeric constraints such as `minimum`, `maximum`, and `multipleOf`, string constraints `minLength` and `maxLength`, array constraints beyond a `minItems` of 0 or 1, and any `additionalProperties` other than `false`. Using an unsupported feature returns a 400 error. Across all strict schemas in one request, the limits are 20 strict tools, 24 optional parameters, and 16 parameters with union types. Past them, you get "Schema is too complex for compilation". Some SDK helpers move unsupported constraints into field descriptions and still validate them after the reply. So a limit you cannot enforce in the grammar can still be enforced in your code.
-- **OpenAI strict rules.** `additionalProperties: false` on every object, every property listed in `required`, and optional fields written as a type that includes `null`.
-- **Providers differ.** Gemini also takes a JSON Schema for structured output. Its page warns that very large or deeply nested schemas may be rejected. The page also says to validate values in your app. Always check the current limits for the provider and model you use.
+- **The first call is slower.** The provider compiles the grammar once and keeps it. Anthropic keeps it for 24 hours after the last use. A schema built from user input changes on every call, so it pays this delay almost every time.
+- **Not every schema is allowed.** Recursive schemas and limits such as `minimum` or `maxLength` are not supported on Anthropic, and very large schemas are refused. Check those rules in the app after the reply.
 
-## Failure modes that remain
+## What can still go wrong
 
-Constrained decoding fixes the **syntax**. Four failures stay.
+The grammar fixes the shape. Four failures stay.
 
-1. **Truncation.** If the reply hits `max_tokens`, the JSON stops mid-object. The Anthropic docs say the output "may be incomplete and not match your schema". The docs also tell you to retry with a higher `max_tokens`. The grammar cannot add the closing brace the token cap cut off. Set the cap from the largest valid reply, not the average one. Treat `stop_reason: "max_tokens"` as a failure before you parse.
-2. **Refusal.** On a refusal the HTTP status is 200 and the stop reason is `refusal`. The docs say the refusal message takes precedence over the schema, and you are billed for the tokens generated. OpenAI adds a `refusal` content part for the same case. Check for it before you parse.
-3. **Enum capitalization.** The docs say the capitalization of `enum` and `const` strings is not guaranteed. A value may differ from your schema in capitalization, typically in the first letter of a word after a space. The reply completes with no error. Compare enum values case-insensitively and avoid values that differ only in capitalization.
-4. **Valid shape, wrong content.** This is the big one. A schema says `label` is one of three words. It cannot say it is the right word. A hacked-account ticket labeled "neutral, not urgent" passes every check. Only an eval (the [Eval-Driven Design](/learn/ai/a8-evals/eval-driven-design/) lesson) or a second check can catch it.
+1. **A cut reply.** If the reply reaches `max_tokens`, the JSON stops in the middle. The grammar cannot add the missing brace. Set the cap from the largest valid reply, not from the average one.
+2. **A refusal.** The model can decline, and the refusal text does not follow the schema. The HTTP status is still 200.
+3. **Different capital letters.** Anthropic does not guarantee the capitalization of `enum` values. Compare them without case.
+4. **A valid shape with wrong content.** This is the big one. The schema says that `label` is one of three words. It cannot say which word is right. A ticket about a hacked account, labeled "neutral, not urgent", passes every check.
 
-One more trap: do not put a field that asks the model to show its step-by-step reasoning in the schema. The tool-definition docs warn that such a parameter may lead to a `reasoning_extraction` refusal. Ask for a short explanation or supporting evidence instead.
+## Validate, repair, and stop
 
-## Validate and repair
+A small loop catches what the grammar does not.
 
-Even with a guarantee, you still validate. Models and providers change, constraints fall outside the grammar, and failures 1 to 4 above get through. The pattern is a small loop:
+1. Read the stop reason first. A refusal or a cut reply skips the parser.
+2. Parse, then check the rules that the grammar cannot hold.
+3. If a check fails, send the error back and ask for corrected JSON. Allow about 2 repairs.
+4. If the repairs run out, return a clear failure. Do not guess.
 
-1. Check `stop_reason` first. `refusal` and `max_tokens` skip the parse.
-2. Parse and validate against the same schema, with your own validator for rules the grammar does not cover.
-3. On a validation failure, send the error back to the model: "Your last reply failed validation: ... Reply with only the corrected JSON." Allow a small number of repairs, such as 2.
-4. If the budget runs out, return a typed failure to the caller. Do not guess.
-
-Each repair is an extra call, so count it in your cost model. Try each failure, and notice which ones a repair loop cannot help with.
+Try each failure, and notice which ones the loop cannot help with.
 
 <Ai3StructRepair client:visible />
 
-The loop has a built-in limit. It fixes shape problems. It does not fix a refusal, and it does not fix a confidently wrong label. Those need a fallback route and an eval. This is also why you should log the failure rate for each class. The classes are truncation, refusal, validation error, and repaired. Track each one as a metric.
-
-<Callout type="deep" title="Does the mask slow generation?">
-It adds work at every token, because the grammar state must be checked and the vocabulary filtered. Hosted providers do not publish the overhead, so measure it on your own calls. The cost grows with reply length, because the check runs once per token. The SGLang result above points the other way for long fixed stretches. For those stretches, skipping forced tokens can make constrained output faster, not slower.
-</Callout>
-
-## Numbers
-
-| Quantity | Value | Source |
-|---|---|---|
-| Grammar cache lifetime (Anthropic) | 24 hours from last use | Anthropic structured outputs page |
-| Grammar compile timeout (Anthropic) | 180 seconds | same |
-| Strict tools per request | 20 | same |
-| Optional parameters, union-type parameters | 24 and 16 | same |
+The loop repairs shape. It does not repair a refusal or a confident wrong label. A wrong label needs an **eval**, a scored set of test cases ([Eval-Driven Design](/learn/ai/a8-evals/eval-driven-design/)). Count each class of failure separately: cut, refused, invalid, repaired.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Prompt only ("reply with JSON") | No schema limits, any provider | A few percent broken replies, retries | Prototypes, free-form text |
-| Structured output (grammar) | Shape guaranteed, no parse retries | Compile on first use, schema limits | Any pipeline that parses the reply |
-| Strict tool use | Valid tool inputs | 20 strict tools, same schema limits | A model that calls your functions |
-| Validate and repair | Catches what the grammar does not | Extra calls, more latency | Always, with a small cap |
-| Semantic check or eval | Catches wrong content | Cost of the second check | When a wrong answer is costly |
+| Prompt only | Works everywhere, no schema limits | Some broken replies, and retries | Prototypes and free text |
+| Structured output | The shape is guaranteed | A slower first call, schema limits | Any pipeline that parses the reply |
+| Validate and repair | Catches rules outside the grammar | Extra calls | Always, with a small limit |
+| A second check or an eval | Catches wrong content | The cost of the check | A wrong answer is expensive |
 
 ## Interview lens
 
 <Callout type="tip">
-Name the layers: "I use structured output so the shape is guaranteed. I check stop_reason before parsing so truncation and refusal are caught. I validate with my own rules, and I allow up to two repairs. Correctness of the content is a separate problem. So I sample outputs against a golden set." Say what each layer catches.
+Name what each layer catches: "Structured output guarantees the shape. The stop reason catches cut replies and refusals. A validator catches rules the schema cannot hold, with up to two repairs. Correct content is a separate problem, so I measure it on a labeled test set."
 </Callout>
 
 <Callout type="mistake">
-Do not say "structured output means the answer is correct". It means the answer parses. A confidently wrong label in a perfect schema is the common production failure. Also do not forget that max_tokens can cut a guaranteed schema in half.
+Do not say "structured output means the answer is correct". It means the answer parses. And do not forget that `max_tokens` can cut a guaranteed shape in half.
 </Callout>
 
 ## Check yourself
