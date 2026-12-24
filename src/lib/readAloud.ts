@@ -146,7 +146,7 @@ const paint = () => {
   bar.dataset.listen = state;
   bar.querySelector('[data-listen-toggle]')!.setAttribute(
     'aria-label',
-    state === 'playing' ? 'Pause reading aloud (l)' : state === 'loading' ? 'Getting the voice. Cancel (l)' : 'Read aloud (l)',
+    state === 'playing' ? 'Pause reading aloud (Space)' : state === 'loading' ? 'Getting the voice. Cancel (Space)' : state === 'idle' ? 'Read aloud (l)' : 'Read aloud (Space)',
   );
   bar.querySelector('[data-listen-status]')!.textContent = state === 'loading' ? 'Getting the voice' : '';
   const rateBtn = bar.querySelector('[data-listen-rate]')!;
@@ -162,6 +162,14 @@ const paintVoices = () => {
   if (help && canSpeak()) help.hidden = true;
   const select = document.querySelector<HTMLSelectElement>('[data-listen-voice]');
   if (!select || !canSpeak()) return;
+  // Two spans, so the styled menu can set the name apart. A plain menu shows them as one line.
+  const row = (name: string, about: string, value: string) => {
+    const option = new Option('', value);
+    option.innerHTML = '<span class="voice-name"></span><span class="voice-sep"> · </span><span class="voice-about"></span>';
+    option.querySelector('.voice-name')!.textContent = name;
+    option.querySelector('.voice-about')!.textContent = about;
+    return option;
+  };
   const group = (label: string, options: HTMLOptionElement[]) => {
     const el = document.createElement('optgroup');
     el.label = label;
@@ -169,8 +177,8 @@ const paintVoices = () => {
     return options.length ? [el] : [];
   };
   select.replaceChildren(
-    ...group('Natural voices', naturalOff ? [] : NATURAL_VOICES.map((v) => new Option(`${v.name} · ${v.about}`, v.id))),
-    ...group('Voices on this device', list.map((v) => new Option(`${v.name} · ${v.lang}`, v.voiceURI))),
+    ...group('Natural voices', naturalOff ? [] : NATURAL_VOICES.map((v) => row(v.name, v.about, v.id))),
+    ...group('Voices on this device', list.map((v) => row(v.name, v.lang, v.voiceURI))),
   );
   const voice = usesNatural() ? undefined : chosenVoice();
   select.value = voice?.voiceURI ?? chosenNatural().id;
@@ -418,7 +426,6 @@ const showSkip = (seconds: number) => {
   skippedAt = now;
   const label = `${Math.abs(skipped)} seconds`;
   el.dataset.dir = seconds < 0 ? 'back' : 'forward';
-  el.querySelector('[data-seek-label]')!.textContent = label;
   document.querySelector('[data-listen-status]')!.textContent = `${seconds < 0 ? 'Back' : 'Forward'} ${label}`;
   // Restart the animation when it is still running.
   el.classList.remove('is-on');
@@ -482,11 +489,30 @@ synth?.addEventListener?.('voiceschanged', paintVoices);
 addEventListener('online', paintVoices);
 addEventListener('offline', paintVoices);
 const SKIP_KEYS: Record<string, number> = { ArrowLeft: -SKIP, ArrowUp: -SKIP, ArrowRight: SKIP, ArrowDown: SKIP };
+/** Things that use Space themselves. */
+const SPACE_OWNERS = 'button, a[href], input, textarea, select, summary, [contenteditable], [role="button"], [tabindex]:not([tabindex="-1"]), dialog[open], astro-island';
+// A mouse click leaves focus on a toolbar control. Space must still mean play or pause there, as in a video player.
+let pointed = false;
+addEventListener('pointerdown', () => (pointed = true), true);
+addEventListener('keydown', (e) => e.key === 'Tab' && (pointed = false), true);
 addEventListener('keydown', (e) => {
   const skip = SKIP_KEYS[e.key];
-  if ((e.key.toLowerCase() !== 'l' && !skip) || e.ctrlKey || e.metaKey || e.altKey || !document.getElementById('listen-btn')) return;
+  const space = e.key === ' ';
+  if ((e.key.toLowerCase() !== 'l' && !skip && !space) || e.ctrlKey || e.metaKey || e.altKey || !document.getElementById('listen-btn')) return;
   const t = e.target as HTMLElement;
-  if (t?.matches?.('input, textarea, select, [contenteditable]') || t?.closest?.('dialog[open]')) return;
+  if (space) {
+    // With no voice on, Space scrolls the page.
+    if (state === 'idle' || e.shiftKey) return;
+    if (t?.closest?.(SPACE_OWNERS)) {
+      if (!pointed || !t.matches('#focus-bar button, #focus-bar select, #listen-btn')) return;
+      t.blur();
+    }
+    e.preventDefault();
+    if (!e.repeat) toggle();
+    return;
+  }
+  // closest, not matches: in the styled voice menu the focused element is an option inside the select.
+  if (t?.closest?.('input, textarea, select, [contenteditable], dialog[open]')) return;
   if (skip) {
     // Diagrams have their own arrow keys. With no voice on, the arrows scroll the page.
     if (e.shiftKey || state === 'idle' || state === 'loading' || t?.closest?.('astro-island')) return;

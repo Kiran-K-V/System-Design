@@ -130,7 +130,7 @@ addEventListener('resize', schedule, { passive: true });
 addEventListener('keydown', (e) => {
   if (!hasLesson() || e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target as HTMLElement;
-  if (t?.matches?.('input, textarea, select, [contenteditable]') || t?.closest?.('dialog[open]')) return;
+  if (t?.closest?.('input, textarea, select, [contenteditable], dialog[open]')) return;
   if (e.key === 'f' || e.key === 'F') set(!isOn());
   else if (!isOn()) return;
   else if (e.key === 'Escape') set(false);
