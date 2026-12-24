@@ -4,7 +4,7 @@
  */
 import type { PhononTTS, SpeechStream } from 'phonon-tts';
 import { Stretch } from './stretch';
-import { NATURAL_VOICES, VOICE_FILES, downloadVoice } from './voiceFiles';
+import { NATURAL_VOICES, VOICE_FILES, downloadEngine, downloadVoice } from './voiceFiles';
 
 const SAMPLE_RATE = 24000;
 /** Silence between two pieces of text, in seconds. */
@@ -62,7 +62,7 @@ export function loadVoice(onProgress: (megabytes: number) => void): Promise<void
   loading ??= (async () => {
     const { PhononTTS } = await import('phonon-tts');
     // The player downloads what is missing, so it still works where the browser has no cache storage.
-    const have = await files.then(
+    const have = await Promise.all([files, downloadEngine()]).then(
       () => true,
       () => false,
     );

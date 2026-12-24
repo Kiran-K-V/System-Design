@@ -109,6 +109,15 @@ const connection = (navigator as Navigator & { connection?: Connection }).connec
 /** The browser asks sites to save data, so a 65 MB voice is not a fair default. */
 export const savesData = () => !!connection?.saveData;
 
+/** The program that runs the voice, about 5 MB. The browser's own cache keeps it, and the player asks for the same URL. */
+export async function downloadEngine() {
+  // Threads need the headers in vercel.json.
+  const threads = crossOriginIsolated && navigator.hardwareConcurrency > 1;
+  const response = await fetch(hasRelaxedSimd() ? (threads ? threadsWasmUrl : wasmUrl) : threads ? threadsSimdWasmUrl : simdWasmUrl);
+  // Read to the end, or the browser may not keep the file.
+  await response.arrayBuffer();
+}
+
 /** Get the voice in the background, so the first press of play does not wait for it. */
 export async function preloadVoice() {
   try {
@@ -118,10 +127,7 @@ export async function preloadVoice() {
     await navigator.locks.request('sd-voice', { ifAvailable: true }, async (lock) => {
       if (!lock) return;
       await downloadVoice();
-      // The browser's own cache keeps this one. The player asks for the same URL.
-      // Threads need the headers in vercel.json.
-      const threads = crossOriginIsolated && navigator.hardwareConcurrency > 1;
-      await fetch(hasRelaxedSimd() ? (threads ? threadsWasmUrl : wasmUrl) : threads ? threadsSimdWasmUrl : simdWasmUrl);
+      await downloadEngine();
     });
   } catch {
     // The press of play tries again, and reports it.
