@@ -1,5 +1,5 @@
 /**
- * The files of the natural voice, about 65 MB, pinned to one version.
+ * The natural voices and their files, pinned to one version. One model of about 65 MB speaks all of them, and a voice adds 0.3 MB.
  * They go into the cache that phonon-tts reads, under the same URLs, so the player finds them there.
  * The model arrives in pieces. A finished piece is kept, so a visit that ends early does not start again from zero.
  */
@@ -14,20 +14,30 @@ const MODEL = 'https://huggingface.co/gradium/phonon-31m-en/resolve/92741c5b07d0
 const WEIGHTS = `${MODEL}/model.q8.gguf`;
 const WEIGHTS_BYTES = 64_512_352;
 
-export const VOICE = 'Easton';
+const VOICES = 'https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices';
+
+/** Calm, clear voices for long listening, out of 30 English ones. The first is the default. `id` is what the browser remembers. */
+export const NATURAL_VOICES = [
+  { id: 'easton', name: 'Easton', about: 'crisp, lively', file: 'LMDIYE0Oa377Qh6Z' },
+  { id: 'preston', name: 'Preston', about: 'steady, focused', file: 'qIxlZ7Ei8KvWlyQH' },
+  { id: 'everly', name: 'Everly', about: 'soft, relaxed', file: 'vjFyp2BcCyTlUmYb' },
+  { id: 'hadley', name: 'Hadley', about: 'even, kind', file: 'bXwrkHhURL1VFJdG' },
+  { id: 'spencer', name: 'Spencer', about: 'British, slow', file: 'JOW0vchyswkQUMDS' },
+  { id: 'bryony', name: 'Bryony', about: 'British, rich', file: 'gfP44RlHwr2kEwk7' },
+];
+export const naturalVoice = (id: string | null) => NATURAL_VOICES.find((v) => v.id === id);
+
 export const VOICE_FILES = {
   model: {
     weights: { q8: WEIGHTS },
     tokenizer: `${MODEL}/tokenizer.json`,
     config: `${MODEL}/config.json`,
-    voices: {
-      [VOICE]: 'https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices/LMDIYE0Oa377Qh6Z.safetensors',
-    },
+    voices: Object.fromEntries(NATURAL_VOICES.map((v) => [v.id, `${VOICES}/${v.file}.safetensors`])),
   },
   wasmUrl,
   simdWasmUrl,
 };
-const SMALL = [VOICE_FILES.model.tokenizer, VOICE_FILES.model.config, VOICE_FILES.model.voices[VOICE]];
+const SMALL = [VOICE_FILES.model.tokenizer, VOICE_FILES.model.config, ...Object.values(VOICE_FILES.model.voices)];
 
 /** The cache name inside phonon-tts 0.10. */
 const CACHE = 'phonon-tts-v1';
@@ -35,9 +45,8 @@ const PIECES_CACHE = 'sd-voice-pieces';
 const PIECE = 4 * 1024 * 1024;
 const LANES = 4;
 
-/** The voice the reader picked: EASTON or a device voice. Empty when they never picked one. */
+/** The voice the reader picked: the id of a natural voice, or a device voice. Empty when they never picked one. */
 export const VOICE_KEY = 'sd-reader-voice';
-export const EASTON = 'easton';
 /** Set when every file is on this device. */
 export const HAVE_KEY = 'sd-easton-downloaded';
 
@@ -110,7 +119,7 @@ export const savesData = () => !!connection?.saveData;
 export async function preloadVoice() {
   try {
     const picked = localStorage.getItem(VOICE_KEY);
-    if (savesData() || /2g/.test(connection?.effectiveType ?? '') || (picked && picked !== EASTON)) return;
+    if (savesData() || /2g/.test(connection?.effectiveType ?? '') || (picked && !naturalVoice(picked))) return;
     // Two open tabs would both download it. The second one leaves it to the first.
     await navigator.locks.request('sd-voice', { ifAvailable: true }, async (lock) => {
       if (!lock) return;

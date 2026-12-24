@@ -29,9 +29,9 @@ const silentWav = () => {
 };
 
 let media: HTMLAudioElement | null = null;
-let controls = { play: () => {}, pause: () => {} };
+let controls = { play: () => {}, pause: () => {}, seek: (_seconds: number) => {} };
 
-/** What to do when something outside the page, such as the lock screen, plays or pauses the media. */
+/** What to do when something outside the page, such as the lock screen, plays, pauses or skips the media. */
 export const onMedia = (handlers: typeof controls) => {
   controls = handlers;
 };
@@ -47,7 +47,11 @@ export const holdMedia = (on: boolean) => {
     media.loop = true;
     // Another app can take the sound, and then only this event tells. It also follows our own pause, which the caller ignores.
     media.addEventListener('pause', () => media!.paused && controls.pause());
-    if ('mediaSession' in navigator) navigator.mediaSession.setActionHandler('play', () => controls.play());
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.setActionHandler('play', () => controls.play());
+      navigator.mediaSession.setActionHandler('seekbackward', () => controls.seek(-10));
+      navigator.mediaSession.setActionHandler('seekforward', () => controls.seek(10));
+    }
   }
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: document.title });

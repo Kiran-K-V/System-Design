@@ -1,10 +1,10 @@
 /**
- * The "Easton" voice: Phonon 31M, an open model that runs in a worker on the reader's own device.
+ * The natural voices: Phonon 31M, an open model that runs in a worker on the reader's own device.
  * voiceFiles.ts downloads it, in the background when it can.
  */
 import type { PhononTTS, SpeechStream } from 'phonon-tts';
 import { Stretch } from './stretch';
-import { VOICE, VOICE_FILES, downloadVoice } from './voiceFiles';
+import { NATURAL_VOICES, VOICE_FILES, downloadVoice } from './voiceFiles';
 
 const SAMPLE_RATE = 24000;
 /** Silence between two pieces of text, in seconds. */
@@ -29,9 +29,12 @@ let tts: PhononTTS | null = null;
 let loading: Promise<void> | null = null;
 let ctx: AudioContext | null = null;
 let sources: AudioBufferSourceNode[] = [];
+/** What each scheduled piece plays: from clock time `at` to `end`, starting `text` seconds into the text. */
+let spans: { at: number; end: number; text: number; rate: number }[] = [];
 /** Goes up on every halt, so a play loop that is still waiting for audio gives up. */
 let run = 0;
 const takes = new Map<string, Take>();
+let voice = NATURAL_VOICES[0].id;
 const made = { audio: 0, ms: 0 };
 /** Playback caught up with generation since the last press of play. Now each text waits for a reserve. */
 let behind = false;
@@ -67,7 +70,7 @@ export function loadVoice(onProgress: (megabytes: number) => void): Promise<void
 }
 
 const generate = (text: string): Take => {
-  const take: Take = { stream: tts!.stream(text, { voice: VOICE }), pcm: [], state: 'running', wake: () => {} };
+  const take: Take = { stream: tts!.stream(text, { voice }), pcm: [], state: 'running', wake: () => {} };
   // The loop below reports a failure, so this promise has nothing to add.
   take.stream.done.catch(() => {});
   void (async () => {
@@ -94,14 +97,24 @@ const generate = (text: string): Take => {
   return take;
 };
 
-/** Generate these texts, in order, and drop everything else. */
-export const prepare = (texts: string[]) => {
+/** Generate these texts, in order. Keep finished audio of the `past` ones, for going back, and drop everything else. */
+export const prepare = (texts: string[], past: string[] = []) => {
+  // After a jump, the text to play now must not wait behind the old queue.
+  const jumped = !takes.has(texts[0]);
   for (const [text, take] of takes) {
-    if (texts.includes(text)) continue;
+    const running = take.state === 'running';
+    if (texts.includes(text) ? !(jumped && running) : past.includes(text) && !running) continue;
     takes.delete(text);
-    if (take.state === 'running') take.stream.cancel();
+    if (running) take.stream.cancel();
   }
   for (const text of texts) if (!takes.has(text)) takes.set(text, generate(text));
+};
+
+/** Speak with this voice from now on. Audio made with another voice is dropped. */
+export const useVoice = (id: string) => {
+  if (id === voice) return;
+  voice = id;
+  prepare([]);
 };
 
 /** True when this device makes audio slower than it plays. */
@@ -114,16 +127,33 @@ export const halt = () => {
     s.stop();
   }
   sources = [];
+  spans = [];
 };
 
-/** Play a prepared text. Resolves true at its end, or false if halt() cut it. Rejects if generation failed. */
-export async function playText(text: string, rate: number): Promise<boolean> {
+/** Seconds into the text that plays now, at normal speed. Undefined when nothing plays. */
+export const position = () => {
+  const now = ctx?.currentTime ?? 0;
+  const span = spans.findLast((s) => s.at <= now) ?? spans[0];
+  return span && span.text + Math.max(0, Math.min(now, span.end) - span.at) * span.rate;
+};
+
+/** Length of a text in seconds, at normal speed. Undefined until it is generated. */
+export const lengthOf = (text: string) => {
+  const take = takes.get(text);
+  return take?.state === 'done' ? take.pcm.reduce((n, pcm) => n + pcm.length, 0) / SAMPLE_RATE : undefined;
+};
+
+/** Play a prepared text, from `from` seconds into it. Resolves true at its end, or false if halt() cut it. Rejects if generation failed. */
+export async function playText(text: string, rate: number, from = 0): Promise<boolean> {
   halt();
   const id = run;
   const audio = ctx!;
   const take = takes.get(text)!;
   const stretch = new Stretch(rate);
   let at = 0;
+  /** Seconds of the text before the next piece. */
+  let done = 0;
+  let heard = from;
   /** Wait for a reserve of audio from piece `i` on, or for the end of the text. */
   const refill = async (i: number) => {
     while (take.state === 'running' && take.pcm.slice(i).reduce((n, pcm) => n + pcm.length, 0) < RESERVE * SAMPLE_RATE) {
@@ -140,7 +170,9 @@ export async function playText(text: string, rate: number): Promise<boolean> {
     source.connect(audio.destination);
     if (at < audio.currentTime) at = audio.currentTime + LEAD;
     source.start(at);
+    spans.push({ at, end: at + buffer.duration, text: heard, rate });
     at += buffer.duration;
+    heard += buffer.duration * rate;
     sources.push(source);
   };
   if (behind) await refill(0);
@@ -151,6 +183,8 @@ export async function playText(text: string, rate: number): Promise<boolean> {
       if (id !== run) return false;
     }
     if (i >= take.pcm.length) break;
+    done += take.pcm[i].length / SAMPLE_RATE;
+    if (done <= from) continue;
     // Out of audio. One longer pause, not a gap after every short piece.
     if (at && at < audio.currentTime && take.state === 'running') {
       behind = true;

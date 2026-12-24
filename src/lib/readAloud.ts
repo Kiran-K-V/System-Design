@@ -2,13 +2,13 @@
  * Read a lesson aloud, on top of focus reading.
  * The natural voice (naturalVoice.ts) speaks by default. The device's own voices are the fallback, and a choice in the voice list.
  * Focus mode owns the current block. This module speaks it, then moves focus to the next one.
- * It waits at quizzes and drills. `l` or the bar button starts and pauses.
+ * It waits at quizzes and drills. `l` or the bar button starts and pauses. The arrow keys skip 10 seconds.
  */
 import { onPage, once } from './page';
 import { activeBlock, enterFocus, followBlock, lessonBlocks, lockFocus } from './focusMode';
 import * as natural from './naturalVoice';
 import { holdMedia, onMedia } from './mediaHold';
-import { EASTON, HAVE_KEY, VOICE_KEY, savesData } from './voiceFiles';
+import { HAVE_KEY, NATURAL_VOICES, VOICE_KEY, naturalVoice, savesData } from './voiceFiles';
 import { rankVoices, speechFor, type Speech } from './speechText';
 import { rangesFor } from './spokenRanges';
 
@@ -28,6 +28,10 @@ const AHEAD = 8;
 const START_TIMEOUT = 6000;
 /** Some engines drop a speak() that comes straight after cancel(). */
 const CANCEL_GAP = 60;
+/** Seconds that one press of an arrow key skips. */
+const SKIP = 10;
+/** Seconds of played audio to keep, so going back does not wait. */
+const KEEP = 60;
 
 const synth: SpeechSynthesis | undefined = window.speechSynthesis;
 
@@ -37,6 +41,10 @@ let speech: Speech = { chunks: [], waits: false };
 /** Where each chunk is on the page. */
 let ranges: (Range | null)[] = [];
 let chunk = 0;
+/** Seconds into the chunk where speech starts or goes on, at normal speed. Device voices always start at 0. */
+let from = 0;
+/** When the device voice started the current chunk. */
+let startedAt = 0;
 /** Goes up on every stop or jump, so late events from an old utterance are ignored. */
 let run = 0;
 /** Held here because Chrome can garbage-collect a live utterance and never fire its end event. */
@@ -72,8 +80,9 @@ const usesNatural = () => {
   if (naturalOff) return false;
   const list = voices();
   const saved = load(VOICE_KEY);
-  return !list.length || saved === EASTON || !(savesData() || list.some((v) => v.voiceURI === saved));
+  return !list.length || !!naturalVoice(saved) || !(savesData() || list.some((v) => v.voiceURI === saved));
 };
+const chosenNatural = () => naturalVoice(load(VOICE_KEY)) ?? NATURAL_VOICES[0];
 const canSpeak = () => !naturalOff || voices().length > 0;
 const rates = () => (usesNatural() ? RATES.filter((r) => r <= NATURAL_MAX_RATE) : RATES);
 const rateNow = () => Math.min(rate, rates().at(-1)!);
@@ -153,10 +162,19 @@ const paintVoices = () => {
   if (help && canSpeak()) help.hidden = true;
   const select = document.querySelector<HTMLSelectElement>('[data-listen-voice]');
   if (!select || !canSpeak()) return;
-  select.replaceChildren(...(naturalOff ? [] : [new Option('Easton (natural)', EASTON)]), ...list.map((v) => new Option(`${v.name} · ${v.lang}`, v.voiceURI)));
+  const group = (label: string, options: HTMLOptionElement[]) => {
+    const el = document.createElement('optgroup');
+    el.label = label;
+    el.append(...options);
+    return options.length ? [el] : [];
+  };
+  select.replaceChildren(
+    ...group('Natural voices', naturalOff ? [] : NATURAL_VOICES.map((v) => new Option(`${v.name} · ${v.about}`, v.id))),
+    ...group('Voices on this device', list.map((v) => new Option(`${v.name} · ${v.lang}`, v.voiceURI))),
+  );
   const voice = usesNatural() ? undefined : chosenVoice();
-  select.value = voice?.voiceURI ?? EASTON;
-  document.querySelector('[data-listen-voice-name]')!.textContent = voice ? shortName(voice.name) : 'Easton';
+  select.value = voice?.voiceURI ?? chosenNatural().id;
+  document.querySelector('[data-listen-voice-name]')!.textContent = voice ? shortName(voice.name) : chosenNatural().name;
   paintLabel();
 };
 
@@ -193,12 +211,13 @@ const open = (next: HTMLElement) => {
   ranges = rangesFor(next, first, speech.chunks);
   mark(null);
   chunk = 0;
+  from = 0;
 };
 
-/** Move to the next block that has something to say. Returns false at the end of the lesson. */
-const advance = () => {
+/** Move to the next block that has something to say, or the one before. Returns false at the end, or the start, of the lesson. */
+const advance = (step: 1 | -1 = 1) => {
   const blocks = lessonBlocks();
-  for (let i = blocks.indexOf(block!) + 1; i < blocks.length; i++) {
+  for (let i = blocks.indexOf(block!) + step; blocks[i]; i += step) {
     open(blocks[i]);
     if (!speech.chunks.length) continue;
     followBlock(blocks[i]);
@@ -218,6 +237,18 @@ const upcoming = (): string[] => {
     waits = s.waits;
   }
   return texts.slice(0, AHEAD + 1);
+};
+
+/** Known once the audio is made. Before that, a guess from the text. */
+const secondsOf = (text: string) => natural.lengthOf(text) ?? text.length / CHARS_PER_SECOND;
+
+/** The texts just before this one, for going back. */
+const recent = (): string[] => {
+  const blocks = lessonBlocks();
+  const texts = speech.chunks.slice(0, chunk);
+  const seconds = () => texts.reduce((n, t) => n + secondsOf(t), 0);
+  for (let i = blocks.indexOf(block!) - 1; i >= 0 && seconds() < KEEP; i--) texts.unshift(...speechFor(blocks[i], i === 0).chunks);
+  return texts;
 };
 
 /** Stop using the natural voice on this page visit, and go on with a device voice if there is one. */
@@ -245,15 +276,17 @@ const speakNatural = async () => {
       if (id !== run) return;
       setState('playing');
     }
-    natural.prepare(upcoming());
+    natural.useVoice(chosenNatural().id);
+    natural.prepare(upcoming(), recent());
     mark(ranges[chunk]);
-    const finished = await natural.playText(speech.chunks[chunk], rateNow());
+    const finished = await natural.playText(speech.chunks[chunk], rateNow(), from);
     if (!finished || id !== run) return;
   } catch {
     if (id === run) dropNatural('The voice did not load. Check your connection, then press play.');
     return;
   }
   chunk++;
+  from = 0;
   if (natural.isTooSlow() && voices().length) dropNatural('');
   else speak();
 };
@@ -295,7 +328,9 @@ const speak = () => {
     timer = window.setTimeout(speak, CANCEL_GAP);
   };
   u.onstart = () => {
-    if (id === run) clearTimeout(timer);
+    if (id !== run) return;
+    clearTimeout(timer);
+    startedAt = performance.now();
   };
   u.onend = () => {
     if (id !== run) return;
@@ -311,6 +346,7 @@ const speak = () => {
     else fail();
   };
   current = u;
+  startedAt = 0;
   clearTimeout(timer);
   timer = window.setTimeout(fail, START_TIMEOUT);
   synth.speak(u);
@@ -351,7 +387,11 @@ const play = () => {
   restart();
 };
 
+/** Seconds into the current chunk. Device voices do not report it, so that is a guess from the clock. */
+const where = () => (current ? (startedAt && (performance.now() - startedAt) / 1000) * rateNow() : (natural.position() ?? from));
+
 const pause = () => {
+  from = usesNatural() ? where() : 0;
   silence();
   setState('paused');
 };
@@ -359,11 +399,64 @@ const pause = () => {
 const toggle = () => (active() ? pause() : play());
 
 const nextRate = () => {
+  if (active() && usesNatural()) from = where();
   const list = rates();
   rate = list[(list.indexOf(rateNow()) + 1) % list.length];
   store(RATE_KEY, String(rate));
   if (active()) restart();
   else paint();
+};
+
+let skipped = 0;
+let skippedAt = 0;
+/** Show the skip at the side it goes to. Quick presses add up, so the reader sees the total. */
+const showSkip = (seconds: number) => {
+  const el = document.getElementById('seek-flash');
+  if (!el) return;
+  const now = performance.now();
+  skipped = now - skippedAt < 800 && Math.sign(skipped) === Math.sign(seconds) ? skipped + seconds : seconds;
+  skippedAt = now;
+  const label = `${Math.abs(skipped)} seconds`;
+  el.dataset.dir = seconds < 0 ? 'back' : 'forward';
+  el.querySelector('[data-seek-label]')!.textContent = label;
+  document.querySelector('[data-listen-status]')!.textContent = `${seconds < 0 ? 'Back' : 'Forward'} ${label}`;
+  // Restart the animation when it is still running.
+  el.classList.remove('is-on');
+  void el.offsetWidth;
+  el.classList.add('is-on');
+};
+
+/** Skip back or forward in time, across paragraphs. A question stops a skip forward, as it stops the voice. */
+const seek = (seconds: number) => {
+  if (state === 'idle' || state === 'loading') return;
+  if (state === 'waiting' && seconds > 0) {
+    play();
+    return;
+  }
+  const start = speech.chunks[chunk];
+  let t = where() + seconds;
+  while (t < 0) {
+    if (!chunk && !advance(-1)) {
+      t = 0;
+      break;
+    }
+    chunk = (chunk || speech.chunks.length) - 1;
+    t += secondsOf(speech.chunks[chunk]);
+  }
+  while (chunk < speech.chunks.length && t >= secondsOf(speech.chunks[chunk])) {
+    t -= secondsOf(speech.chunks[chunk]);
+    chunk++;
+    if (chunk < speech.chunks.length) continue;
+    if (speech.waits || !advance()) t = 0;
+  }
+  from = t;
+  if (!usesNatural()) {
+    from = 0;
+    if (seconds > 0 && speech.chunks[chunk] === start) chunk++;
+  }
+  if (state === 'paused') mark(ranges[chunk] ?? null);
+  else restart();
+  showSkip(seconds);
 };
 
 // Bound once per session: these look the page up fresh, so they survive client-router swaps.
@@ -381,16 +474,26 @@ addEventListener('pagehide', stop);
 onMedia({
   play: () => active() || play(),
   pause: () => active() && pause(),
+  seek,
 });
 addEventListener('sd-voice-ready', paintLabel);
 document.addEventListener('astro:before-swap', stop);
 synth?.addEventListener?.('voiceschanged', paintVoices);
 addEventListener('online', paintVoices);
 addEventListener('offline', paintVoices);
+const SKIP_KEYS: Record<string, number> = { ArrowLeft: -SKIP, ArrowUp: -SKIP, ArrowRight: SKIP, ArrowDown: SKIP };
 addEventListener('keydown', (e) => {
-  if (e.key.toLowerCase() !== 'l' || e.ctrlKey || e.metaKey || e.altKey || !document.getElementById('listen-btn')) return;
+  const skip = SKIP_KEYS[e.key];
+  if ((e.key.toLowerCase() !== 'l' && !skip) || e.ctrlKey || e.metaKey || e.altKey || !document.getElementById('listen-btn')) return;
   const t = e.target as HTMLElement;
   if (t?.matches?.('input, textarea, select, [contenteditable]') || t?.closest?.('dialog[open]')) return;
+  if (skip) {
+    // Diagrams have their own arrow keys. With no voice on, the arrows scroll the page.
+    if (e.shiftKey || state === 'idle' || state === 'loading' || t?.closest?.('astro-island')) return;
+    e.preventDefault();
+    seek(skip);
+    return;
+  }
   e.preventDefault();
   toggle();
 });
@@ -406,6 +509,8 @@ export function initReadAloud() {
     bar.querySelector('[data-listen-rate]')!.addEventListener('click', nextRate);
     bar.querySelector('[data-listen-voice]')!.addEventListener('change', (e) => {
       store(VOICE_KEY, (e.target as HTMLSelectElement).value);
+      // Another voice has other timing, so it takes the sentence from the start.
+      from = 0;
       paintVoices();
       if (active()) restart();
       else paint();
