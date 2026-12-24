@@ -138,8 +138,7 @@ export const leadElements = (block: Element, first: boolean): Element[] => {
     heads.unshift(n);
   }
   if (first) {
-    const h1 = document.querySelector('.lesson-article h1');
-    heads.unshift(...[h1?.querySelector('[data-pagefind-meta]'), h1?.nextElementSibling].filter((el) => !!el));
+    heads.unshift(...document.querySelectorAll('.lesson-article h1 [data-pagefind-meta], .lesson-article [data-lesson-summary]'));
   }
   return heads;
 };

@@ -126,9 +126,9 @@ let lessonChars = 0;
 const paintLabel = () => {
   const el = document.querySelector('[data-listen-label]');
   if (!el || !lessonChars) return;
-  const time = `about ${Math.max(1, Math.round(lessonChars / CHARS_PER_SECOND / rateNow() / 60))} min`;
-  if (!usesNatural()) el.textContent = `Device voice · ${time}`;
-  else el.textContent = load(HAVE_KEY) ? `Natural voice · ${time}` : `Natural voice · ${time} · ${VOICE_MB} MB, first time only`;
+  const time = `${Math.max(1, Math.round(lessonChars / CHARS_PER_SECOND / rateNow() / 60))} min`;
+  if (!usesNatural()) el.textContent = `${time}, device voice`;
+  else el.textContent = load(HAVE_KEY) ? `${time}, natural voice` : `${time}, one-time ${VOICE_MB} MB download`;
 };
 
 const paint = () => {

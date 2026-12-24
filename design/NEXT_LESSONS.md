@@ -204,3 +204,9 @@ Checks: `python3 scripts/quiz-audit.py` reports structure errors for every Decid
 
 Results are stored by the block's `id` in `sd-drills` (`src/lib/mastery.ts`). `Diagnose` also writes there. Keep every drill `id` unique across the site.
 
+
+## Header questions
+
+Each lesson has `questions:` in its frontmatter. The lesson header shows them under "After this lesson you can answer:".
+Write 2 or 3. Each one is a question the lesson answers. 80 characters or fewer, plain words, no arithmetic, never "your".
+Do not copy a sentence from the opening section. A lesson with no `questions:` shows its summary instead.

@@ -6,6 +6,8 @@ const lessons = defineCollection({
   loader: glob({ pattern: '**/*.mdx', base: './src/content/lessons' }),
   schema: z.object({
     summary: z.string(),
+    /** Shown in the lesson header: what the reader can answer after the lesson. */
+    questions: z.array(z.string()).optional(),
     requires: z.array(z.string()).default([]),
   }),
 });
