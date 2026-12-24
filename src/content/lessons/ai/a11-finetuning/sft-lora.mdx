@@ -1,5 +1,5 @@
 ---
-summary: 'Fine-tuning turns the model weights a little at a time using example answers. Training a 70B model this way needs about 1.12 TB for its training state alone. LoRA freezes the weights and trains two thin matrices instead, and QLoRA stores the frozen part in 4 bits, so one GPU is enough.'
+summary: 'Supervised fine-tuning shows a model good answers and changes its weights a little at a time. Changing every weight needs about eight times the memory of serving. LoRA freezes the model and trains a thin side path, and QLoRA also stores the frozen part in 4 bits, so one GPU can be enough.'
 requires: ['ai/a11-finetuning/when-to-finetune', 'ai/a2-inference-cost/gpu-memory-math']
 ---
 
@@ -10,181 +10,95 @@ import Ai11LoraWalk from '../../../../components/anim/lessons/Ai11LoraWalk.tsx';
 
 ## The problem
 
-The [When to Fine-tune](/learn/ai/a11-finetuning/when-to-finetune/) lesson said: fine-tune when the failure is a stuck habit. Now you must do it. You pick an open-weight model with 70 billion weights. You rent a GPU, a chip that does many calculations at once, with 80 GB of memory.
+You have a good reason to fine-tune: the tone of the bot is wrong, and no prompt repairs it. You choose an open model with 70 billion weights. To serve it, you need two GPUs with 80 GB each.
 
-Serving that model in 16-bit numbers takes 140 GB (the [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson). So it already needs two such GPUs just to answer questions. How much does it need to learn?
+You start the training on the same two GPUs. It stops at once: out of memory. Training this model in the simple way needs more than a **terabyte**. Why is learning so much bigger than answering? And how do teams do it on one GPU?
 
-This lesson answers six questions:
+## What training does
 
-1. What does training actually do to the model?
-2. What is supervised fine-tuning, and what data does it use?
-3. Why does the naive way, changing every weight, need so much memory?
-4. How does LoRA train only a tiny part?
-5. How does QLoRA shrink the rest?
-6. Which settings decide whether it works?
-
-## Question 1: what does training do to the model?
-
-Recall the mixing desk from the [When to Fine-tune](/learn/ai/a11-finetuning/when-to-finetune/) lesson: a model is a huge set of **weights**, and each weight is a knob. Training turns the knobs. How does it know which way?
-
-Here is one training step, in plain words.
-
-1. Show the model an example: a prompt and the answer you want.
-2. The model guesses the answer, one word-piece at a time.
-3. Measure how wrong the guess was. That score is the **loss**. A lower loss means a better guess. Think of golf: you want the low score.
-4. For each knob, find which direction to turn it, and how strongly, to lower the loss. That per-knob signal is the **gradient**. Picture standing on a foggy hillside. You cannot see the valley, but you can feel which way the ground slopes under each foot. The gradient is that slope.
-5. Turn every knob a small step downhill. The size of the step is the **learning rate**.
-
-The learning rate is a dial with two ways to go wrong. Too big, and you overshoot the valley and bounce around. Too small, and you creep so slowly that you never arrive.
-
-One concrete step. A weight has a gradient that says the loss rises when the weight rises. So the step nudges that weight down by a small amount. A real run repeats this for 70 billion weights, thousands of times.
-
-The rule that turns gradients into steps is the **optimizer**. The usual choice is **Adam**. Adam does one extra thing: for every weight it also remembers two running averages of recent gradients. They steady the steps, like a heavy ball rolling downhill. Keep this in mind. Those two extra numbers per weight are the source of the memory bill in Question 3.
-
-## Question 2: what is supervised fine-tuning?
-
-How did the model learn to write in the first place? It was **pretrained**: it read a huge amount of text and learned to predict the next word-piece. The result is an autocomplete engine. Ask it a question, and it may continue with more questions, because that is what text on the web does next.
-
-**Supervised fine-tuning (SFT)** is the same training loop, run on a small set of example pairs: a prompt, and the answer you want. "Supervised" means a human or a script supplied the right answer. Think of a well-read new hire. They know a lot, but they have never written one of your support replies. You show them 1,000 good replies. They pick up the house style.
-
-A typical example is one line in a file, like this:
+You show the model a prompt and the answer that you want. This is **supervised fine-tuning**, or **SFT**.
 
 ```json
 {"messages": [
   {"role": "user", "content": "Can I get a refund after 40 days?"},
-  {"role": "assistant", "content": "Our window is 30 days, so this order is outside it. I can offer store credit instead. Want that?"}
+  {"role": "assistant", "content": "Our window is 30 days, so this order is outside it. I can offer store credit. Do you want that?"}
 ]}
 ```
 
-Trainers usually count the loss only on the assistant's words. The model learns to produce the answer, not to repeat the question.
+Then the same step repeats, thousands of times:
 
-Why does this exist? Because pretraining gives knowledge, and SFT gives manners. The LIMA study makes the point with numbers: 1,000 carefully chosen pairs turned a 65-billion-weight model into one whose answers people rated equal or better than GPT-4's in 43% of cases. Their reading: the model already knew the content. The examples taught it which kind of answer to give.
+1. The model guesses the answer.
+2. Measure how wrong it was. This number is the **loss**. Low is good.
+3. Find for each weight which direction makes the loss smaller. This is the **gradient**. Think of a hill in fog: you cannot see the valley, but you feel the slope under your feet.
+4. Move each weight a small step in that direction. The size of the step is the **learning rate**. Too large, and you jump over the valley. Too small, and you never arrive.
 
-So the training data is the product. 200 reviewed examples that show exactly the habit you want beat 20,000 sloppy ones.
+The base model already has the knowledge. The examples teach it your style. So quality matters more than number: 200 checked examples are better than 20,000 careless ones.
 
 ## The naive way: change every weight
 
-The simplest plan is to run the loop above on all 70 billion weights. This is **full fine-tuning**. It works. It is also expensive, because each weight needs more than itself in memory. Look at what each weight needs.
+This is **full fine-tuning**. For each weight, the computer must keep more than the weight:
 
-- **The weight itself.** Stored in a 16-bit format called BF16.
-- **Its gradient.** The same size as the weight.
-- **A master copy in 32 bits.** Why? Each step is tiny, like 0.0003. A 16-bit number rounds a change that small away. So the optimizer keeps a precise 32-bit copy and adds the tiny steps to it. Picture a ledger kept in cents, with a balance shown in rounded dollars. This copy is twice the size of the weight.
-- **Adam's two running averages.** Each is 32 bits, so together they are the largest part.
+- the weight itself
+- its gradient
+- an exact copy in 32 bits, because the steps are so small that a 16-bit number would round them away
+- two running averages of past gradients, which make the steps steady
 
-Add it up and training holds about 8 times the memory that serving needs, roughly 16 bytes per weight against 2. For a 70B model that is over a terabyte, so you need a rack of 80 GB GPUs. And that is before **activations**. Activations are the in-between results the model saves during its guess, so it can compute gradients afterward. They grow with the **batch** (how many examples you train on at once) and the length of the text.
+Together that is about 16 bytes for each weight. Serving needs 2. So training needs about **eight times** the memory, and then more for the values that the model calculates on the way.
 
-The 16-byte count is the standard accounting for mixed-precision training with Adam, from Microsoft's ZeRO paper. Other papers count differently, and field note 4 below shows how big the gap can be. Always check the accounting for your own setup.
+There is a second cost. Each fine-tuned version is a full copy of the model. Ten customers need ten copies.
 
-Full fine-tuning has a second cost. Every fine-tune produces a full-size copy of the model. Ten customers means ten full copies of the model.
+## LoRA: train a thin side path
 
-## Question 3: what if we train only a thin side path?
+A new tone is a small change. Must you move 70 billion numbers for it? **LoRA** says no.
 
-Look at what SFT changes. It teaches a habit, such as a tone or a format. Do you need to move all 70 billion knobs for that? The authors of **LoRA** (low-rank adaptation) bet that you do not. The change a task needs is simple, so a small correction can carry it.
-
-Three terms first.
-
-**Matrix.** A matrix is a grid of numbers. Each layer of the model multiplies its input list by a grid. Each output number is a weighted sum of the inputs. Almost all of a model's weights live in such grids. In a 70B model, a typical grid is about 8,000 by 8,000, which is tens of millions of numbers.
-
-**Rank.** Picture a spreadsheet with 8,192 rows. If every row is a mix of the same 16 base rows, the sheet has **rank** 16. It looks big, but it holds only 16 independent patterns. A thin pair of grids can build such a sheet. Grid B is 8,192 rows by 16 columns. Grid A is 16 rows by 8,192 columns. Multiply them and you get a full 8,192 x 8,192 sheet of rank 16.
-
-**Adapter.** The adapter is the pair A and B, plus the rule for adding their product to the layer. The name says what it does: it adapts a frozen layer.
-
-Now the idea in one line. **Freeze** the big grid W: its numbers are read and never changed. Train only A and B. The layer's output becomes the old output plus a small correction:
+Most weights are in large grids of numbers, called **matrices**. A typical one is 8,000 by 8,000. LoRA **freezes** this grid: it is used, but never changed. Next to it, LoRA adds two thin grids, called A and B. The output is the old output plus a small correction:
 
 <Math block tex="h = Wx + \tfrac{\alpha}{r}\, B A x" />
 
-In words: h is the layer's output, x is its input, r is the rank, and the fraction is a fixed scale factor you set once. The picture: a 500-page book you may not reprint. You add a two-page errata sheet and read it alongside.
+Here W is the frozen grid, and A and B are the thin ones. The narrow side of A and B has only r numbers, for example 16. This number is the **rank**. The fraction in front is a fixed scale. The pair A and B is called an **adapter**.
 
-The size gain is large. The thin pair holds a tiny fraction of the numbers in the full grid, about 1/256 for this grid at rank 16. Put an adapter on every grid of a 70B model and the trainable part is still only about 0.3% of the model. The LoRA authors report thousands of times fewer trainable numbers on the 175B GPT-3.
-
-Step through one layer.
+Imagine a book of 500 pages that you must not reprint. You add a sheet with two pages of corrections and read both together.
 
 <Ai11LoraWalk client:visible />
 
-### Why training gets cheaper
+Only the thin grids learn. In a model with 70 billion weights that is about 0.3% of the numbers. The heavy part of training, the gradients, copies, and averages, is needed only for them.
 
-Memory first. The gradient, the master copy, and Adam's two averages (14 of the 16 bytes per weight) are only kept for numbers you train. For LoRA that is a tiny share of the model. The frozen base needs only its 2 bytes per weight.
+Serving gets easier too:
 
-Compute next. For each layer, a training pass does three equal-sized multiplications: one forward, one to send the gradient back to the layer's input, and one to get the gradient of the weights. LoRA skips the third one on the big grid, so it does about two thirds of the work. Thinking Machines measured "slightly more than two thirds" of the compute of full fine-tuning. The extra bit is the adapter's own work.
+- **Merge** the correction into the grid once. The model has its old size and its old speed.
+- **Or keep the adapter as a small file.** One base model can serve many customers, each with their own adapter.
 
-### Why serving gets easier
+## QLoRA: make the frozen part smaller
 
-When training ends, you can add the product into the grid once: W becomes W + (α/r) B A. The layer has its old shape. The model runs at the same speed as the base. The LoRA authors call this "no additional inference latency".
+Now the frozen model is the largest thing in memory. It never changes, so it does not need full precision. **QLoRA** stores it with 4 bits for each weight, about a quarter of the size. The adapter still learns in 16 bits. A 70B model then fits on one 80 GB GPU.
 
-Or keep the adapter as a separate small file. A base model is a shared program, and an adapter is a per-customer config file. The LoRA authors' example: 100 adapted GPT-3 models cost about the size of one base plus 100 small files, instead of 100 full copies. The vLLM serving engine can attach adapters per request "with minimal overhead". Thinking Machines built its managed Tinker service on LoRA for this reason: "we can share the same pool of compute between multiple training runs".
+You pay with slower steps and a small loss of precision in the base.
 
-## Question 4: can we shrink the frozen part too?
+## Four things that decide if it works
 
-After LoRA, the 140 GB base is the biggest item left. It never changes. So it does not need full precision. **Quantization** stores each weight in fewer bits (the [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) lesson). Think of a JPEG: you only look at the photo, so you can store it smaller.
+- **Use a higher learning rate than for full fine-tuning.** One careful study found that about 10 times higher is best. If you copy the old value, the loss hardly moves, and people blame the data.
+- **Put adapters on all large grids.** Many guides use only the attention part of the model. That works less well.
+- **Do not fight for memory with the rank.** The adapter is already tiny. If the run does not fit, the values stored during a step are the problem. **Checkpointing** calculates them again when needed and does not store them.
+- **Match the method to the amount.** With a few thousand examples, LoRA is as good as full fine-tuning. With billions of tokens of new material, it cannot hold enough.
 
-**QLoRA** is LoRA on top of a 4-bit base. Three tricks make it work:
-
-- **A 4-bit format built for weights.** The authors call it NF4. Model weights bunch near zero in a bell shape, and NF4 spends its 16 levels where the weights are.
-- **Double quantization.** Each block of 64 weights has a scale constant. QLoRA compresses those constants too. That cuts their cost from 0.5 bits per weight to 0.127 bits.
-- **Paged optimizer.** When memory spikes, optimizer data moves out to the computer's main memory for a moment, then back.
-
-During each step, the model un-compresses one block at a time to 16 bits, does the math, and drops it. The adapters stay in 16 bits, and they are what gets trained.
-
-For a 70B model, the 4-bit base shrinks to roughly a quarter of its 16-bit size. The adapters add a little, and activations add more. The whole job fits on one 80 GB GPU with room to spare. It does not fit a smaller 48 GB GPU at a large activation size. The QLoRA authors' own headline is a 65B model on a single 48 GB GPU. They trained their Guanaco chat models in 24 hours on one GPU, and report 99.3% of ChatGPT's score on a chat-quality benchmark (their 2023 result).
-
-## Question 5: which settings decide whether it works?
-
-LoRA adds a few dials. Four findings matter. The first three come from Thinking Machines' "LoRA Without Regret" study (2025-09-29).
-
-**Learning rate.** The best learning rate for LoRA was "consistently 10x" the best one for full fine-tuning on the same task. The fitted multiple was 9.8. If you copy the full fine-tuning rate, the adapter learns too slowly, and the loss barely moves.
-
-**Where to put adapters.** Put them on the MLP grids (the large feed-forward block in each layer, which holds most of the weights), and ideally on all grids. Attention-only LoRA "significantly underperforms" MLP-only LoRA.
-
-**Capacity.** LoRA matches full fine-tuning when "the number of trainable parameters exceeds the amount of information to be learned". A set of a few thousand SFT examples is small. A corpus of billions of tokens is not, and LoRA falls behind. A separate study, "LoRA Learns Less and Forgets Less", found that full fine-tuning learns changes of rank 10 to 100 times higher than typical LoRA settings, and that LoRA "substantially underperforms" it in standard settings on hard domains like code and math.
-
-**Forgetting.** The same study found LoRA forgets less of the base model's skills than full fine-tuning does. Less is not none. Run your general test before you ship, as the [When to Fine-tune](/learn/ai/a11-finetuning/when-to-finetune/) lesson advised.
-
-## Numbers
-
-Training memory by model size.
-
-| Model | Full fine-tune | LoRA (16-bit base) | QLoRA (4-bit base) |
-|---|---|---|---|
-| Small (8B) | A couple of GPUs | One GPU | One small GPU |
-| Medium (70B) | A rack of GPUs | A couple of GPUs | One GPU |
-| Huge (405B) | A cluster | A rack of GPUs | A few GPUs |
-
-Every design needs three more checks:
-
-- **Quality bar.** Your test score on the target failure, plus a general test that must hold. Measure before and after.
-- **Latency budget.** A merged adapter decodes at base-model speed. An unmerged one adds a small amount of work per layer. Measure both on your serving engine.
-- **Cost per request.** Training is a one-time cost on rented GPUs. Serving cost is the base model's, if you merge or if your engine batches adapters well.
+LoRA forgets less of the old skills than full fine-tuning. Less is not zero, so run your general test.
 
 ## Trade-offs
 
 | Method | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Full fine-tune | Most capacity to learn | Several times the serving memory, a full copy per model | You have large data and a big GPU cluster |
-| LoRA | About 0.3% trainable, small files, swappable per customer | A capacity ceiling on very large data | Most SFT jobs |
-| QLoRA | Biggest model on the least memory | Slower steps, and quantization error in the base | The model barely fits, or GPUs are scarce |
-
-## What experienced teams know
-
-1. **Raise the learning rate for LoRA, about 10 times.** A team that copies its full fine-tuning rate sees a flat loss and blames the data. The Thinking Machines sweep found the best LoRA rate near 9.8 times the full fine-tuning one. Try 10x before you change the data or the rank. Source: [LoRA Without Regret](https://thinkingmachines.ai/blog/lora/).
-
-2. **Adapters are not where the memory goes.** In the QLoRA paper's 7B example, the adapter weights took 26 MB. The stored intermediate results for gradients took 567 MB, and the 4-bit base took 5,048 MB. With gradient checkpointing (recompute activations on the way back, instead of storing them), the intermediate results fall to 18 MB per sequence. So halving the rank saves almost nothing. Turn on checkpointing first. Source: [QLoRA paper](https://arxiv.org/abs/2305.14314).
-
-3. **Put adapters on the MLP grids, not only attention.** Many tutorials target only the attention grids. Thinking Machines found attention-only LoRA trails MLP-only LoRA, even at higher rank. Use "all linear layers" in your trainer. Source: [LoRA Without Regret](https://thinkingmachines.ai/blog/lora/).
-
-4. **Published memory ratios disagree, because they count differently.** The QLoRA paper says full 16-bit fine-tuning of a 65B model needs "more than 780 GB". The ZeRO accounting gives a larger figure per weight, and the LoRA paper's 175B figure is smaller still. None is wrong; they use different optimizers, precisions, and parallelism. Do the sum for your own setup before you rent GPUs. Sources: [QLoRA paper](https://arxiv.org/abs/2305.14314), [ZeRO paper](https://arxiv.org/abs/1910.02054), [LoRA paper](https://arxiv.org/abs/2106.09685).
-
-5. **LoRA learns less and forgets less, so match it to the data.** For a few thousand examples that teach a habit, LoRA matches full fine-tuning. For continued training on a large new domain, it can fall short. Check the size of what you want to teach before you pick the method. Source: [LoRA Learns Less and Forgets Less](https://arxiv.org/abs/2405.09673).
-
-6. **Merging is not always possible, and an adapter fits one base model.** Hugging Face's PEFT (parameter-efficient fine-tuning, training only a small part of a model) docs say AQLM-quantized models cannot merge adapters, and for torchao "merging only works correctly" with int8 (an 8-bit integer number format) weight-only quantization. So with a quantized base, serve the adapter on top of it, or merge into a 16-bit copy (our inference). An adapter corrects one specific base model. When you change the base, train again. Source: [PEFT quantization guide](https://huggingface.co/docs/peft/developer_guides/quantization).
+| Full fine-tuning | Can learn the most | About eight times the memory, a full copy for each version | A lot of data and many GPUs |
+| LoRA | Small files, one base for many customers | A limit on how much it can learn | Most jobs |
+| QLoRA | The largest model on the smallest hardware | Slower, less exact | The model hardly fits |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "Full fine-tuning keeps the weight, its gradient, a master copy, and Adam's two averages for every weight. That is about 8 times the memory of serving. LoRA freezes the base and trains two thin matrices, about 0.3% of the weights, so the training state nearly vanishes. QLoRA stores the frozen base in 4 bits, so a 70B base fits on one GPU. I raise the learning rate about 10x for LoRA, and I test general skills after training." That shows the derivation and the traps.
+Say: "Full fine-tuning keeps a gradient, an exact copy, and two averages for each weight, so it needs about eight times the memory of serving. LoRA freezes the base and trains two thin matrices, about 0.3% of the weights. QLoRA also stores the base in 4 bits. I use a higher learning rate and test general skills after training."
 </Callout>
 
 <Callout type="mistake">
-Do not say "LoRA makes the model smaller" or "LoRA is always as good as full fine-tuning". The base is the same size, and the gain is in training state. LoRA matches full fine-tuning on small data and trails on large data. Do not forget activations either: the adapter is tiny, but activations can still decide whether a run fits.
+Do not say "LoRA makes the model smaller". The model keeps its size. Only the memory for training gets smaller. And an adapter works only with the base model that it was trained on.
 </Callout>
 
 ## Check yourself
@@ -226,17 +140,6 @@ Do not say "LoRA makes the model smaller" or "LoRA is always as good as full fin
       explain: 'The best LoRA learning rate was found to be about 10 times the full fine-tuning one. A larger rank adds capacity but does not fix steps that are too small. Attention-only LoRA does worse, not better.',
     },
     {
-      q: 'On a 70B QLoRA run, you halve the adapter rank from 16 to 8 to save memory. Why does it save so little?',
-      options: [
-        'The base and the activations dominate; adapter state is small',
-        'Rank only changes the speed, and never the number of trained values',
-        'Adam keeps the same notes for every weight, even the frozen ones',
-        'QLoRA ignores the rank setting and always uses a fixed value',
-      ],
-      answer: 0,
-      explain: 'Adapter state is about 3.3 GB here, against 36 GB of base and the activations. Halving rank saves about 1.7 GB. Rank does change the number of trained values, and Adam keeps no notes for frozen weights.',
-    },
-    {
       q: 'You want to fine-tune a 70B model on one 80 GB GPU. What makes that possible?',
       options: [
         'Shrinking the frozen base to 4 bits and training only a small adapter',
@@ -252,7 +155,6 @@ Do not say "LoRA makes the model smaller" or "LoRA is always as good as full fin
 
 ## Further reading
 
-- [LoRA: Low-Rank Adaptation of Large Language Models](https://arxiv.org/abs/2106.09685)
-- [QLoRA: Efficient Finetuning of Quantized LLMs](https://arxiv.org/abs/2305.14314)
-- [Thinking Machines: LoRA Without Regret](https://thinkingmachines.ai/blog/lora/)
+- [LoRA paper](https://arxiv.org/abs/2106.09685) and [QLoRA paper](https://arxiv.org/abs/2305.14314)
+- [Thinking Machines: LoRA Without Regret](https://thinkingmachines.ai/blog/lora/): the study on settings
 - [LoRA Learns Less and Forgets Less](https://arxiv.org/abs/2405.09673)

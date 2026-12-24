@@ -6,7 +6,7 @@ Date of research: 2026-10-14. Decisions applied: 2026-10-15 and 2026-10-16 (see 
 
 ## Site modules (regrouped 2026-12-23)
 
-The site shows 16 modules: 0 to 10 are the core path (96 lessons), 11 to 15 are optional (43 lessons). `src/lib/ai-syllabus.ts` is the source of truth.
+The site shows 16 modules: 0 to 10 are the core path (96 lessons), 11 to 15 are optional (41 lessons). `src/lib/ai-syllabus.ts` is the source of truth.
 
 The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They are not site numbers. Lesson files keep their old folders, so URLs and saved progress did not change. A moved lesson has a `folder` field in the outline.
 
@@ -25,8 +25,8 @@ The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They
 | 10 | Real Systems: Designs and Teardowns | 14 | A13 without voice-agent + A14 |
 | 11 | Fine-tuning a Model | 6 | A11 |
 | 12 | Voice, Image, and Video | 8 | A12 + the voice-agent case from A13 |
-| 13 | Recommendations, Ads, and Fraud (Classic ML) | 13 | E1 |
-| 14 | Training Large Models | 8 | E2 |
+| 13 | Recommendations, Ads, and Fraud (Classic ML) | 12 | E1 |
+| 14 | Training Large Models | 7 | E2 |
 | 15 | Inside an Inference Server | 8 | E3 |
 
 `driving-coding-agents` (A15) moved to the backend module "Building Systems with AI", with a redirect. Prompt optimization sits in Evals because it needs golden sets first. The voice-agent case sits in the optional voice module because it needs the speech lessons.
@@ -35,6 +35,9 @@ The A0 to A15 and E1 to E3 names in the rest of this file are **plan ids**. They
 
 **Density pass, phase 1 (2026-12-23), with redirects:** long-running-context (A6.9) into compaction (A4.4), long-documents (A4.6) into graphrag-longctx (A5.7), loop-control (A7.2) into agent-loop (A6.1), and multi-agent-orchestration (A7.6) into subagents (A6.10). All lessons left in A4, A6, and A7 were rewritten shorter, so their specs below are out of date. Decisions: `design/DENSITY_PASS.md`.
 **Density pass, phase 2 (2026-12-23), with redirects:** model-migration (A15) into versioning (A9.4), and lethal-trifecta (A10.3) into prompt-injection (A10.2). owasp-llm10 is now a checklist page. The other A9 and A10 lessons were rewritten shorter, so their specs below are out of date.
+
+**Density pass, phase 5 (2026-12-24), with redirects:** training-serving-skew (E1.4) into features-store (E1.3), and llama3-reliability (E2) into failures-at-scale (E2).
+
 In lesson text, name a lesson by its title and link it. Do not write a lesson number.
 
 ## Summary: lessons per plan module (before the regroup)

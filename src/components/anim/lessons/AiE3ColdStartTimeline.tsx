@@ -25,7 +25,7 @@ const steps: Step[] = [
   { caption: 'The autoscaler sees the queue and asks for new replicas. A new replica is not ready yet. First the cluster must find a GPU node and start the container. That alone can take a while when GPUs are scarce.', upTo: 4, cap: CAP_COLD, stage: 0 },
   { caption: 'The server pulls its container image, then reads the weights from disk or the network into GPU memory. For a 70B model in 16-bit that is about 140 GB. Disk or network speed sets this time: bytes divided by bytes per second. Meanwhile capacity stays at 12.', upTo: 6, cap: CAP_COLD, stage: 2 },
   { caption: 'The replicas warm up and join the load balancer. Capacity jumps to 26, but the gap lasted four buckets. Users saw slow answers or errors for about two minutes, and the spike had already been going on for that long. Scaling on a late signal cannot fix this.', upTo: 10, cap: CAP_COLD, stage: 3 },
-  { caption: 'Replay with a warm pool: a few extra replicas already hold the weights in memory and only need a server start. Capacity rises in the very next bucket. You pay for idle GPUs to buy that speed, and the simulator below prices it.', upTo: 10, cap: CAP_WARM, stage: -1, warm: true },
+  { caption: 'Replay with a warm pool: a few extra replicas already hold the weights in memory and only need a server start. Capacity rises in the very next bucket. You pay for idle GPUs to buy that speed.', upTo: 10, cap: CAP_WARM, stage: -1, warm: true },
 ];
 
 export default function AiE3ColdStartTimeline() {

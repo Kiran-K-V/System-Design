@@ -1,197 +1,86 @@
 ---
-summary: 'A serving engine is the program that turns GPU memory and kernels into an API with a scheduler. vLLM, SGLang, TensorRT-LLM, and TGI make different bets on hardware, features, and speed. Pick by your constraints, then judge it by goodput at your own load, not by peak throughput.'
+summary: 'A serving engine is the program between the GPU and your users. The fastest one in a chart can be the wrong one for your traffic. Choose by your model, your hardware, and your prompts. Then test with your own load, and count only the answers that arrive in time.'
 requires: ['ai/e3-inference-deep/paged-attention', 'ai/a2-inference-cost/prompt-caching', 'ai/e3-inference-deep/disaggregation']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import AiE3TraceMarks from '../../../../components/anim/lessons/AiE3TraceMarks.tsx';
 import PrefixLive from '../../../../components/anim/lessons/PrefixLive.tsx';
+import AiE3TraceMarks from '../../../../components/anim/lessons/AiE3TraceMarks.tsx';
 
 ## The problem
 
-A team moves its chat product from an API to its own GPUs, chips that do many calculations at once. An engineer reads a benchmark page, picks the engine at the top of the chart, and runs a load test. The result is a record: more output tokens per second than any earlier run. The team ships.
+A team moves its chat from an API to its own GPUs. An engineer looks at a comparison chart and takes the engine at the top. The load test gives a record: more tokens per second than ever before. The team ships it.
 
-Within a week the support queue fills. Users say the answers "crawl", the first words take seconds to appear, and the text freezes in the middle of a sentence. The dashboard still shows the record. Nothing is down. Every number the team chose to watch is healthy.
+A week later, users write that the text "crawls" and stops in the middle of sentences. The dashboard still shows the record. Every number that the team watches is fine.
 
-Two things went wrong. The team picked an engine by one number, and it watched one number. This lesson fixes both. It has four questions:
+They chose by one number, and they watched only that number.
 
-1. What does a serving engine do, and what parts can differ between engines?
-2. What does each of four well-known engines bet on?
-3. Which numbers tell you the truth about a running engine?
-4. How do you test an engine so the result predicts production?
+## What an engine does
 
-Earlier lessons built the parts. [The Batching and Throughput lesson](/learn/ai/a2-inference-cost/batching-throughput/) showed why batching raises throughput and costs latency. [The Dashboards and Alerts for LLM Systems lesson](/learn/ai/a9-llmops/llm-dashboards/) showed why GPU busy-light numbers mislead and why goodput matters. This lesson does not repeat them. It looks at the program that makes those trade-offs and at how to measure it.
+A **serving engine** loads the model onto the GPUs and answers requests. If the model is the cookbook and the GPU is the stove, the engine is the head cook. The same book and the same stove can give a fast kitchen or a slow one.
 
-## Question 1: what does a serving engine do?
+It has five jobs, and you know most of them:
 
-A **serving engine** (also called an inference server or inference framework) is the program that loads model weights onto GPUs and answers requests. Think of a restaurant kitchen. The model is the recipe book. The GPU is the stove. The engine is the head cook: it takes orders, decides what goes on the stove next, and keeps the pantry (the KV cache) in order. The same recipe and the same stove can give a fast kitchen or a slow one, depending on the cook.
+- **The API.** It takes requests and streams tokens back.
+- **The scheduler.** It decides [before each step](/learn/ai/e3-inference-deep/continuous-batching/) who is in the batch.
+- **The memory manager.** It gives out [blocks](/learn/ai/e3-inference-deep/paged-attention/) for the KV cache and keeps shared beginnings.
+- **The kernels.** These are the programs on the GPU, for example for attention.
+- **The splitting.** It spreads a model over several GPUs.
 
-An engine has five jobs. Each one is a place where engines differ.
+A chart compares all of this together, for one model, one GPU, one kind of traffic, and one version. Change one of them, and the order can change.
 
-- **The API.** It accepts requests over the network and streams tokens back. Most engines copy the OpenAI-style chat API so that clients do not change.
-- **The scheduler.** At every decode step it picks which requests run. This is the continuous batching of the [Continuous Batching Internals](/learn/ai/e3-inference-deep/continuous-batching/) lesson: the engine is a queue with a per-step scheduler. It also decides when a new prompt's prefill may interrupt running decodes.
-- **The KV cache manager.** It hands out GPU memory for each request's saved context, in blocks, as in the [PagedAttention](/learn/ai/e3-inference-deep/paged-attention/) lesson. It can also keep blocks of shared prefixes for reuse, as in the [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) lesson.
-- **The kernels.** A **kernel** is one program that runs on the GPU, such as attention or a matrix multiply. Fast kernels for your GPU model are a large share of an engine's speed.
-- **The parallel runtime.** It splits a model over several GPUs when one cannot hold it, and it can split prefill from decode, as in the [Prefill and Decode Disaggregation](/learn/ai/e3-inference-deep/disaggregation/) lesson.
+## What the engines are good at
 
-Why list these? Because a benchmark ranks the whole bundle for one model, one GPU, one traffic shape, and one software version. When any of the four changes, the ranking can change. For example, [the vLLM project reported](https://vllm.ai/blog/2024-09-05-perf-update) 2.7x more throughput on Llama 3 8B on one H100, a 2022 NVIDIA data-center GPU, between two of its own releases. The engine moves as fast as the field.
+Three open engines, and what each one cares about most:
 
-## Question 2: what does each engine bet on?
+**vLLM: breadth.** It runs very many models on many kinds of hardware. It is the general store. This makes it a good first try. The price is many settings, and defaults that change between versions.
 
-We take four engines. For each, every claim below comes from the project's own README, docs, blog, or paper, as of 2026-10-28. A claim from a project about its own speed is a **company claim**. Read it as "what they measured, on their setup".
-
-### vLLM
-
-**What it is.** The vLLM README calls it "a fast and easy-to-use library for LLM inference and serving". An LLM is a large language model, the kind of AI model that reads and writes text. It started in the Sky Computing Lab at UC Berkeley and says it is built and maintained by "a diverse community of many dozens of academic institutions and companies", with over 2,000 contributors.
-
-**The bet.** Breadth. The README lists PagedAttention, continuous batching, chunked prefill, prefix caching, speculative decoding (several methods), disaggregated prefill and decode, tensor, pipeline, data, expert and context parallelism, quantization formats, and an OpenAI-compatible API server. It names support for NVIDIA, AMD, and Intel GPUs and for CPUs, with plugins for TPUs, Gaudi, Ascend, and Apple Silicon. TPUs are Google's AI chips, Gaudi is Intel's, Ascend is Huawei's, and Apple Silicon is the chip family in Apple computers. It lists more than 200 supported model architectures.
-
-**Picture.** A big general store. It stocks almost everything, and a new model usually lands there first or soon after. You pay for that with more settings to understand.
-
-**Why it exists.** It is built around PagedAttention. The [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson gave the memory-waste story.
-
-**Example.** Your team wants to serve three different open models on mixed hardware and swap them often. Wide model and hardware support is the main requirement, so vLLM is the default first try.
-
-### SGLang
-
-**What it is.** The SGLang README calls it an "open-source inference framework for large language, vision-language, and diffusion models" that is "optimized for agentic workloads, large-scale serving, and RL rollouts" (RL is reinforcement learning, training a model from reward scores on its own outputs). It lists NVIDIA, AMD, TPU, Intel, Apple Silicon, and Huawei Ascend as supported hardware. Its docs say it is "designed for low-latency, high-throughput inference with RadixAttention, prefix caching, and multi-GPU parallelism".
-
-**The bet.** Reuse of shared prefixes. **RadixAttention** keeps the KV blocks of past requests in a tree keyed by the token sequence (a radix tree), so a new request that starts with a known prefix reuses the saved work. The SGLang paper reports "up to 6.4x higher throughput compared to state-of-the-art inference systems" across several models and tasks (paper claim, against the systems of late 2023). That gain is large only when requests share prefixes: few-shot prompts, long system prompts, multi-turn chat, agent loops that resend the same history.
-
-Watch the tree at work. Each request walks from the root, reuses the tokens that match, and computes the rest. When memory is full, the leaf that was used longest ago goes.
+**SGLang: shared beginnings.** It keeps the data of earlier requests in a tree. A new request follows the tree as far as it matches, and only the rest is computed. This is **RadixAttention**. When the memory is full, the part that was not used for the longest time is removed.
 
 <PrefixLive client:visible />
 
-Two later claims come from the SGLang v0.4 blog. The first is a scheduler that overlaps CPU work with GPU work. The post says "the scheduler runs one batch ahead and prepares all the metadata required for the next batch", so the GPU does not wait for the CPU. It reports a 1.1x speedup over the previous version and 1.3x over other baselines on Llama-3.2-3B with 500 prompts of 4,096 input and 2,048 output tokens, and says the gain is largest on small models and large tensor-parallel sizes. The second claim is a cache-aware load balancer that sends a request to the replica that already holds its prefix. The post reports up to 1.9x throughput and a cache hit rate that rises from 20% to 75% on 8 x A100 80GB (the A100 is a 2020 NVIDIA data-center GPU), on a workload with many long prefix groups that were perfectly balanced. The post itself warns that results vary with the workload.
+An agent that sends the same long history in each step gains a lot. Requests that have nothing in common gain nothing. With several servers, a request should also go to the one that already has its beginning.
 
-**Picture.** A kitchen that remembers every half-prepared dish and starts a new order from the last good step.
+**TensorRT-LLM: NVIDIA hardware.** It comes from the maker of the chips and supports new features of them early. It runs only there. It is worth the work for a large, stable fleet with one model.
 
-**Why it exists.** Agent and RAG (retrieval-augmented generation, finding relevant documents and putting them in the prompt) traffic repeats the same long prefix many times. Recomputing that prefix each time is waste.
+A fourth one, **TGI** from Hugging Face, was popular earlier. Now it gets only small repairs, and its makers recommend others. This is a lesson of its own: an engine is a dependency, and it can stop moving. So put it behind your own API, and give your metrics your own names. Then you can exchange it.
 
-**Example.** A coding agent resends a 20,000-token history on each step. Hit rate on the prefix decides cost, so the prefix cache and the router are what you compare, not raw kernel speed.
+How to choose, in this order:
 
-### TensorRT-LLM
+1. Does it run your model on your hardware?
+2. Do your requests share long beginnings? Then test exactly that.
+3. Is a gain of a few percent worth the time of an engineer? Only for a large fleet.
+4. Is it still maintained?
 
-**What it is.** NVIDIA's docs call TensorRT-LLM a "comprehensive open-source library for accelerating and optimizing inference performance" on NVIDIA GPUs. The README says it is "architected on PyTorch" and offers "custom kernels for common inference operations (attention, GEMMs, MoE, ...)" (GEMMs are general matrix multiplies, the core arithmetic of a model layer, and MoE means mixture of experts, a model that runs only some of its parts for each token) and runtime optimizations such as prefill-decode disaggregation, wide expert parallelism, and speculative decoding.
+## Which numbers tell the truth?
 
-**The bet.** The best possible use of NVIDIA hardware. The docs list tensor, pipeline, and expert parallelism; speculative decoding with EAGLE, MTP (multi-token prediction), and NGram; guided decoding; LoRA; in-flight batching (their name for continuous batching); and a paged KV cache with block reuse. For precision, they say FP8, an 8-bit floating-point number format, is supported on H100 and later GPUs and "can double performance and halve memory consumption" relative to 16-bit floating point (NVIDIA's claim), and FP4, a 4-bit floating-point format, has native support on B200, a newer NVIDIA data-center GPU, with optimized kernels.
-
-**Picture.** A race car built by the engine maker. It is hard to beat on that maker's track and useless anywhere else.
-
-**Why it exists.** NVIDIA knows its own chips. New hardware features, such as FP4 on a new GPU, reach its own library first.
-
-**Example.** You run a fixed model on a large NVIDIA fleet for months, a few percent of cost is worth a team, and you accept tying the stack to one vendor.
-
-Older releases needed a separate engine build step before serving. Check the docs for your version to see if it still does.
-
-### TGI
-
-**What it is.** TGI is Hugging Face's Text Generation Inference. Its README starts with a caution: "text-generation-inference is now in maintenance mode." The maintainers say they will accept pull requests only for minor bug fixes, documentation, and lightweight maintenance. The README points to vLLM and SGLang, and to llama.cpp or MLX for local use, as the engines "which we contribute to and recommend using going forward". On 2026-10-28 the repository page also showed the repo as archived and read-only. Check that status again before you rely on this lesson.
-
-**The bet (earlier).** A production-ready server for Hugging Face models, with continuous batching, tensor parallelism, token streaming, Prometheus metrics and OpenTelemetry tracing, and many quantization formats.
-
-**Why it matters now.** The README says TGI started the move toward optimized engines that rely on `transformers` model architectures. It did its job and the field moved on. If you run it today, new models and new hardware will not arrive there. Plan a migration.
-
-**Example.** An older deployment of TGI serves one model well. It works, so nothing breaks tonight. But the next model release may not load, so budget the move to vLLM or SGLang before you need it in an emergency.
-
-### The four side by side
-
-| Engine | What its own docs lead with | Hardware named | Watch for |
-|---|---|---|---|
-| vLLM | Throughput, PagedAttention, wide feature list and model support | NVIDIA, AMD, Intel GPUs, CPUs, plugins for others | Many options; defaults change between versions |
-| SGLang | RadixAttention and prefix reuse, agent and RL workloads | NVIDIA, AMD, TPU, Intel, Apple, Ascend | Gains depend on prefix sharing in your traffic |
-| TensorRT-LLM | Kernels and runtime tuned for NVIDIA GPUs | NVIDIA | Vendor lock-in; check the docs for your GPU generation |
-| TGI | Production server on Hugging Face models | Many, per README | Maintenance mode; migrate |
-
-How to choose, in the order the questions arrive in real projects. First, does the engine run your model on your hardware at all? That removes options fast. Second, does your traffic share long prefixes? If yes, test the prefix cache and the router on your own traffic. Third, how much is a few percent of throughput worth in engineer time? Only a large steady fleet pays for hand-tuning. Fourth, what is the project's lifecycle? TGI shows that an engine is a dependency, and dependencies can stop moving.
-
-## Question 3: which numbers tell the truth?
-
-An engine exports numbers. Which ones answer "are users happy" and which answer "is the engine near its limit"? [The Dashboards and Alerts for LLM Systems lesson](/learn/ai/a9-llmops/llm-dashboards/) covers the user clocks and the busy-light trap. Here is the short version with the mechanism, then the part new to this lesson: where the numbers come from inside the engine.
-
-Every streamed request has two clocks. **TTFT** is time to first token. **TPOT** is time per output token after the first. Both are in the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson. The animation shows one request with both marks, and shows that waiting in the engine's queue counts toward TTFT even before the GPU does any work.
+The user feels two times: **TTFT**, until the first token, and **TPOT**, between tokens. Waiting in the queue counts too, although the GPU has not even started:
 
 <AiE3TraceMarks client:visible />
 
-Databricks gives the arithmetic link: a TPOT of 100 ms is 10 tokens per second per user, which they note is faster than a typical person reads. So a TPOT target is a reading-speed target. A TTFT target is a "does it feel alive" target.
+Inside the engine, look at the limits:
 
-### Where the numbers live
+| Sign | What it means |
+|---|---|
+| More and more requests wait | The engine cannot take more work |
+| The KV cache is almost full, and requests are paused | Memory is the limit |
+| Tokens come slowly, but nobody waits | The batch is too large for your target |
 
-vLLM serves Prometheus metrics. **Prometheus** is a monitoring system that scrapes numbers from a web endpoint on a schedule. A **histogram** metric counts how many requests fell into each time bucket, so you can ask for p95 later. From the vLLM metrics page, the ones that matter for this lesson are:
+"The GPU is 100% busy" does not help. It means only that something was running. [Dashboards and Alerts for LLM Systems](/learn/ai/a9-llmops/llm-dashboards/) shows what to put on the screen.
 
-- Queue: `vllm:num_requests_running` and `vllm:num_requests_waiting` (gauges), and `vllm:request_queue_time_seconds` (the time spent waiting).
-- KV cache: `vllm:kv_cache_usage_perc`, where 1 means 100 percent, and `vllm:prefix_cache_hits` against `vllm:prefix_cache_queries`.
-- Preemptions: `vllm:num_preemptions`, a counter of times the engine had to evict a running request, which is a sign the KV cache is too full.
-- Latency: `vllm:time_to_first_token_seconds`, `vllm:inter_token_latency_seconds`, and `vllm:request_time_per_output_token_seconds`.
+### Goodput
 
-The page notes that deprecated metrics are hidden in the next minor version and removed two versions later, and it warns you to check autoscaling rules and dashboards when you upgrade. Other engines expose similar numbers under other names, so write a small mapping layer and name things in your own terms. TGI's README also lists Prometheus metrics.
+**Throughput** counts all tokens. **Goodput** counts only the requests that met **both** targets, TTFT and TPOT.
 
-Why these? They map to the engine's three limits. A growing waiting queue says the engine cannot admit work. A KV cache near 100% with preemptions says memory is the limit, not compute. Slow inter-token latency with a short queue says the batch is too big or the model is too large for the step.
+With more load, throughput rises and stays high, because larger batches use the GPU better. Goodput rises too, but then it falls: each step takes longer, and more and more users get their text too late. The highest point is the **knee**.
 
-**MBU** (model bandwidth utilization) says how close decode runs to the memory limit. The formula is in the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson. Databricks adds two points worth keeping. MBU "could be unexpectedly low because of software inefficiencies", and it is useful "to compare different inference systems (hardware + software) in a normalized manner". Because MBU falls as the batch grows, a low MBU at high load is not a fault by itself. Compare engines on the same load.
+- Before the knee, all is well.
+- At the knee, the engine is full.
+- After it, throughput still looks great. This was the record of the team.
 
-### Goodput, the number a leaderboard hides
-
-Throughput counts every token the engine produced. **Goodput** counts the work that met the targets. The DistServe paper's abstract describes it as the maximum rate that can be served "within both TTFT and TPOT constraints on each GPU". The [Batching and Throughput](/learn/ai/a2-inference-cost/batching-throughput/) lesson introduced the idea. The next section shows what it does as load rises.
-
-## Question 4: how do you test an engine?
-
-A load test sends fake users at the engine and records what happens. Two choices decide whether the result predicts production.
-
-**What do the users do?** In a **closed-loop** test, a fixed number of virtual users each send a request, wait for the answer, and send the next. When the engine slows down, the users slow down too, so the test hides overload. In an **open-loop** test, requests arrive at a chosen rate whether or not earlier ones finished. Real users behave like this. The vLLM benchmark tool documents the open-loop knobs: `--request-rate` sets the target requests per second, with arrivals drawn from a Poisson process (random, independent arrivals) or a Gamma distribution, `--burstiness` sets how uneven the arrivals are, and `--max-concurrency` limits requests in flight, for example to imitate a gateway that holds back traffic. Its default request rate is infinity, which sends everything at once. That default finds the peak throughput. It does not tell you what happens at your real rate.
-
-**What do the requests look like?** Use your own mix of prompt and output lengths, and your own prefix sharing. A test with short random prompts hides the effect of prefix reuse and of long prompts that stall decodes.
-
-Now put the two together. The model here covers one replica with continuous batching. Throughput keeps rising as load rises, because a bigger batch shares each weight read. Goodput, the share that meets both targets, rises with it and then falls. The point where goodput peaks is the **knee**.
-
-Read three things off it.
-
-1. **Before the knee, the engine is healthy.** Queue time is near zero and TPOT is steady.
-2. **At the knee, the engine is full.** Adding load adds a little throughput and a lot of wait or slow tokens.
-3. **Past the knee, throughput still looks good.** That is the trap. Tighten the TPOT target and the knee moves left, with the throughput curve unchanged.
-
-The model is made up. The shape is not: it follows what Databricks measured, that a larger batch gives more throughput and slower tokens for every user. The sizing rule that follows is simple. Run each replica below its knee, and pick the knee by the targets you promised users. The [GPU Autoscaling, Capacity, and Cold Start](/learn/ai/e3-inference-deep/gpu-autoscaling/) lesson turns this number into a fleet size.
-
-A few practical rules come with it.
-
-- Test at several rates, including above your expected peak, and record goodput at each, not only throughput.
-- Warm the engine first. The first requests include compile and cache effects that later ones do not.
-- Record the engine version and flags with every result. Defaults move.
-- Repeat on a real day of traffic replayed at its real arrival pattern before you trust it.
-
-## Trade-offs
-
-| Choice | You gain | You pay | Choose when |
-|---|---|---|---|
-| vLLM | Widest model and hardware support, large community | Many options to learn, defaults move | Mixed models or hardware, a safe first try |
-| SGLang | Strong prefix reuse and a cache-aware router | Gains shrink when prefixes differ | Agents, RAG, multi-turn chat with long shared prefixes |
-| TensorRT-LLM | Vendor tuning for NVIDIA GPUs and new precisions | NVIDIA only, tighter coupling | Large fixed NVIDIA fleet, long-lived model |
-| TGI | An existing working deployment | No new features, maintenance mode | Only as a short bridge while you migrate |
-| Judge by peak throughput | One easy number | Hides latency and goodput | Offline batch jobs with no latency target |
-| Judge by goodput at your load | Predicts what users feel | More test work, needs your traffic | Anything interactive |
-
-## Interview lens
-
-<Callout type="tip">
-Say what you would measure before you name an engine: "I would test two engines on a replay of our own traffic at our real arrival rate, and compare goodput against our TTFT and TPOT targets, plus KV cache use and queue time. I would not pick by peak throughput. If our requests share long prefixes, I would test prefix reuse and routing first." Then name the engine as a result of the test, not as a preference.
-</Callout>
-
-<Callout type="mistake">
-Do not quote an engine's speedup without its baseline, model, hardware, and workload. Do not say "TensorRT-LLM is fastest" or "vLLM is fastest" as a fact: each project's own numbers measure its own chosen setup. Do not run a test at infinite request rate and report it as capacity. Do not recommend TGI for a new project: its maintainers say it is in maintenance mode.
-</Callout>
-
-## What experienced teams know
-
-- **GPU busy-light is not the signal.** The ChatGPT infrastructure engineer told The Pragmatic Engineer that a simple utilization metric "turned out to be misleading, as simple utilization only said whether or not the gpu was doing math in a time period". The team focused on KV cache utilization and batch size instead (Pragmatic Engineer, "Scaling ChatGPT").
-- **Your benchmark rate is a choice.** The vLLM benchmark tool defaults to an infinite request rate, which sends all requests at once. Set `--request-rate` to a real arrival rate, or you measure a burst, not a service (vLLM benchmark docs).
-- **Low MBU may be your software.** Databricks says MBU "could be unexpectedly low because of software inefficiencies" and recommends it for comparing systems on the same hardware. Use it to see how far an engine is from the memory limit, not only whether it is fast enough (Databricks).
-- **A router gain is a workload gain.** SGLang's cache-aware load balancer reached 1.9x on a workload with many long, perfectly balanced prefix groups. The post says results "might vary based on the characteristics of the workload". Measure prefix hit rate on your traffic before you plan on it (SGLang v0.4 blog).
-- **Metric names are an interface.** vLLM removes deprecated metrics two minor versions after it hides them. Pin the version and check dashboards and autoscaling rules at every upgrade (vLLM metrics docs).
-- **An engine is a dependency with a lifecycle.** TGI moved to maintenance mode and its README points users to other engines. Keep the engine behind your own API and your own metric names so a switch is a small change (TGI README).
-
-## Check yourself
+If you promise a shorter TPOT, the knee moves to the left. Throughput does not change at all.
 
 <Diagnose
   client:visible
@@ -242,6 +131,43 @@ Do not quote an engine's speedup without its baseline, model, hardware, and work
   ]}
 />
 
+## A test that predicts production
+
+**How do requests arrive?** In a **closed-loop** test, 50 simulated users each wait for the answer before they ask again. If the engine gets slow, they send less. So the test hides the overload. In an **open-loop** test, requests arrive at a fixed rate, whether the engine is ready or not. Real users are like this.
+
+Also look at the default of your tool. Some send everything at once. This measures the highest throughput, not your day.
+
+**What do they contain?** Use your own mix of lengths and your own shared beginnings. Short random prompts hide both the gain from sharing and the harm of long prompts.
+
+Then:
+
+- Test several rates, also above your expected peak, and write down the goodput for each.
+- Send some requests first, so that the engine is warm.
+- Note the version and the settings.
+- Run each server **below** its knee. [GPU Autoscaling](/learn/ai/e3-inference-deep/gpu-autoscaling/) uses this number to plan the fleet.
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose it when |
+|---|---|---|---|
+| vLLM | Most models and hardware | Many settings | A first try, or mixed models |
+| SGLang | Reuse of beginnings | Little gain without them | Agents, long chats, search with documents |
+| TensorRT-LLM | The most from NVIDIA chips | Tied to one maker | A large, stable fleet |
+| Compare by throughput | One simple number | Slow answers stay hidden | Offline jobs |
+| Compare by goodput | What users feel | A test with your own traffic | Everything with a user who waits |
+
+## Interview lens
+
+<Callout type="tip">
+Say: "I first check which engines run my model on my hardware. Then I replay our own traffic at our real rate, open loop, and compare goodput against our targets for TTFT and TPOT. If requests share long beginnings, I test that first. I run each server below its knee, and I keep the engine behind our own API."
+</Callout>
+
+<Callout type="mistake">
+Do not say "engine X is the fastest". Say for which model, hardware, and traffic, and compared with what.
+</Callout>
+
+## Check yourself
+
 <Quiz
   client:visible
   questions={[
@@ -268,18 +194,6 @@ Do not quote an engine's speedup without its baseline, model, hardware, and work
       ],
       answer: 2,
       explain: 'RadixAttention keeps KV blocks of past requests in a tree and reuses a matching prefix. Unrelated or very short requests have nothing to reuse, so the gain is small. The paper reports its best numbers on workloads with shared prefixes.',
-    },
-    {
-      id: 'e37-q-tgi',
-      q: 'A team plans a new product and proposes TGI as its engine. What does the TGI README suggest?',
-      options: [
-        'Use TGI, since it is the most actively developed engine for new open models',
-        'Prefer another: TGI is in maintenance mode and the README names vLLM',
-        'Use TGI only on AMD hardware, which it alone supports among the engines named here',
-        'Use TGI because it is the only engine that offers continuous batching of requests',
-      ],
-      answer: 1,
-      explain: 'The README says TGI is in maintenance mode and recommends vLLM and SGLang going forward. Continuous batching is common to all four engines, and TGI is not limited to AMD.',
     },
     {
       id: 'e37-q-open-loop',
@@ -310,8 +224,6 @@ Do not quote an engine's speedup without its baseline, model, hardware, and work
 
 ## Further reading
 
-- [vLLM README](https://github.com/vllm-project/vllm): the feature and hardware list used above.
-- [SGLang README](https://github.com/sgl-project/sglang) and [SGLang v0.4 release post](https://lmsys.org/blog/2024-12-04-sglang-v0-4/): the scheduler and cache-aware router claims with their setups.
-- [TensorRT-LLM overview](https://nvidia.github.io/TensorRT-LLM/overview.html) and [TGI README](https://github.com/huggingface/text-generation-inference): the NVIDIA feature list and the maintenance-mode notice.
-- [vLLM metrics](https://docs.vllm.ai/en/latest/usage/metrics.html) and [vLLM benchmark CLI](https://docs.vllm.ai/en/latest/benchmarking/cli/): metric names, and the request-rate options for an open-loop test.
-- [Databricks, LLM Inference Performance Engineering](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices) and [the DistServe paper](https://arxiv.org/abs/2401.09670): the metric definitions and the goodput idea. You do not need the paper to follow this lesson.
+- [vLLM](https://github.com/vllm-project/vllm), [SGLang](https://github.com/sgl-project/sglang), and [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/overview.html)
+- [vLLM: metrics](https://docs.vllm.ai/en/latest/usage/metrics.html) and [load tests](https://docs.vllm.ai/en/latest/benchmarking/cli/)
+- [LLM inference performance](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices)

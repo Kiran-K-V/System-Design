@@ -1,5 +1,5 @@
 ---
-summary: 'A pretraining dataset is built by a pipeline: collect, extract, filter, deduplicate, mix, and sometimes synthesize. Each stage drops or reweights tokens and each can hurt quality or leak test data. Near-duplicates are found with fingerprints, and every filter needs its own small-model evaluation.'
+summary: 'A model learns whatever is in its text, also spam, copies, and the answers of your own tests. A pipeline cleans the text in steps: extract, filter, remove copies, mix. Each step can also do harm. So test each filter by training small models, and search for your test questions before each training.'
 requires: ['ai/e2-training/scaling-laws', '06-async/pubsub-logs']
 ---
 
@@ -11,118 +11,79 @@ import AiE2DedupDemo from '../../../../components/anim/lessons/AiE2DedupDemo.tsx
 
 ## The problem
 
-Your team trains a language model. The architecture is standard and the GPUs (chips that do many calculations at once, where AI models run) are paid for. You train on a fresh web crawl, and the score on a public benchmark jumps nine points. The room cheers. Then a colleague greps the training text and finds the benchmark's test questions, word for word, on a forum mirror.
+A team trains a language model on a new copy of the web. The score on a public test jumps by nine points. Everyone is happy.
 
-The model did not get smarter. It saw the exam. Worse, the same crawl also contains one product page copied onto thousands of sites, spam in six languages, and a menu bar that repeats "Home | About | Cart" a billion times.
+Then someone searches the training text. The questions of the test are in it, word for word, copied from a forum. The model did not get smarter. It had seen the exam.
 
-A model learns whatever its training text contains. So the quality of the dataset sets a ceiling on the quality of the model, and nothing later in training can lift it. The [Scaling Laws and Model Choice](/learn/ai/e2-training/scaling-laws/) lesson showed that teams spend huge compute on training. This lesson looks at what that compute is fed. A team that gets the data wrong pays for the whole run and gets a worse model.
+The same text also has one product page that appears on thousands of sites, spam in six languages, and the menu line "Home | About | Cart" a billion times.
 
-This lesson answers four questions:
+The first and largest phase of training is **pretraining**: the model reads a huge amount of text and learns to predict the next token. The text itself is the **corpus**. No later step can repair a bad one.
 
-1. What stages turn a raw crawl into training data?
-2. How do you find near-copies in billions of documents?
-3. How do you know a filter helped and did not hurt?
-4. How does a test set leak in, and how do you keep it out?
+## The naive way
 
-The word **pretraining** means the first and largest training phase. The model reads a huge pile of text and learns to predict the next token. Later phases, such as the ones in [the SFT and LoRA lesson](/learn/ai/a11-finetuning/sft-lora/), start from that result. A **corpus** is the pile of text used for training.
+"More text is better. Take the whole web."
 
-## Naive solution: crawl more, train on all of it
+- Spam costs the same computing power as good text, and teaches nothing.
+- Text that repeats is learned by heart.
+- Tests get into the training, so scores mean nothing.
 
-The first idea is simple. More text is better, so crawl as much of the web as you can and train on every token.
+So treat the corpus like software: it has a build process.
 
-This fails in three ways. Spam and boilerplate are tokens the model must learn to predict, so they take compute and teach nothing. Repeated text makes the model memorize. And benchmark text on the web ends up in training, so your scores stop meaning anything.
-
-The fix is not to crawl less. It is to treat the corpus as a product with a build process, as you would treat a binary. That process is a pipeline.
-
-## Question 1: what stages turn a crawl into training data?
-
-**What it is.** A **data pipeline** is a chain of stages. Each stage reads the output of the one before and writes a smaller or reweighted dataset. The Stanford CS336 course teaches the same list in its data lectures: sources, then filtering, deduplication, mixing, and synthetic data.
-
-**The picture.** Think of a water plant. River water comes in. A screen takes out branches, a filter takes out silt, and a final step takes out germs. Nobody drinks the river. Nobody judges the plant by how much water it takes in either. They judge the water that comes out.
-
-**Why it exists.** Each stage removes one kind of waste, and a cheap early stage keeps expensive later stages small. Rules run first because they cost almost nothing per document. A model-based classifier runs later, on fewer documents.
-
-**The stages.**
-
-- **Collect.** A crawler fetches pages. A common starting point is **Common Crawl**, a public archive of web snapshots that is released in monthly batches. A team may also add code, books, papers, and licensed text.
-- **Extract and select language.** Strip the HTML down to the main text. Drop menus and scripts. Keep the languages you target.
-- **Filter for quality.** Drop spam, gibberish, and pages that are mostly boilerplate. This uses hand-written rules (for example, a share of lines that end in punctuation) and small **classifiers** (models that label each document good or bad).
-- **Deduplicate.** Remove exact and near copies. Question 2 covers how.
-- **Mix.** Decide how often each source is read during training. This does not drop anything. It sets the weights.
-- **Synthesize.** Have a model write extra examples to fill gaps. **Synthetic data** is data written by a model, not by people.
-
-The animation shows the funnel. All shares in it are made up to show the shape. Real pipelines publish their own numbers, and those differ a lot by source.
+## The pipeline
 
 <AiE2DataFunnel client:visible />
 
-**An example with real numbers.** The FineWeb team documented one public pipeline in detail. Its starting point was 96 Common Crawl snapshots. Its output was a dataset of 15 trillion tokens. A filter named after the C4 dataset, which drops lines that do not end in a terminal punctuation mark, removed around 30% of all tokens in their test. Their own custom rules for a high punctuation ratio, duplicated lines, and short lines together removed about 22%. One cheap rule at the start can remove a third of the data.
+1. **Extract.** Take the main text out of each page. Drop menus and scripts. Keep the languages that you want.
+2. **Filter.** Drop spam and pages without real content. First with simple rules, for example "most lines must end with a period". Then with a small model that judges each page.
+3. **Remove copies.**
+4. **Mix.** Decide how often each source is read. Code and books may count more than web pages.
+5. **Add written examples.** Another model writes text for gaps. Check it first, for example by running the code. Otherwise its mistakes are learned too.
 
-**The backend link.** If you read the [pub/sub and logs lesson](/learn/backend/06-async/pubsub-logs/), you know the pattern: an append-only log that several consumers read at their own pace. A pipeline is the same idea in batch form. Each stage writes a versioned dataset, and the next stage reads it. You can rerun one stage and everything after it without recrawling. That matters because you will change the filters many times.
+Cheap steps come first, so that expensive ones see less text. Even one simple rule can remove a lot: in a well-documented public corpus, the rule about line ends removed about 30% of all tokens.
 
-## Question 2: how do you find near-copies at web scale?
+Each step writes a new version of the data. So you can change one filter and run only the steps after it.
 
-**What it is.** **Deduplication** removes repeated documents. An exact copy is easy: hash the text and keep one document per hash. A **near-duplicate** is harder. It is the same page with a new footer, a changed date, or a few reworded sentences. A hash of the whole text changes if one character changes, so it misses these.
+## Find copies that are not identical
 
-**Why it matters.** The study behind this lesson's numbers is "Deduplicating Training Data Makes Language Models Better" by Lee and colleagues. They report that existing text datasets hold many near-duplicates and long repeated substrings. As a result, over 1% of the unprompted output of the models they studied was copied word for word from the training data. In C4, they found one 61-word English sentence repeated over 60,000 times. After deduplication, models emitted memorized text ten times less often and needed fewer training steps for the same accuracy. They also report that train-test overlap affected over 4% of the validation sets of standard datasets.
+Exact copies are easy: compute a hash of each text, and keep one text for each hash.
 
-**The picture.** Think of a library that receives the same textbook from thousands of donors. Some copies have a new cover. Some have a sticker on page 1. You cannot compare every book with every other book, because there are too many. You give each book a short label from its content, so that books with similar content get similar labels. Then you only compare books whose labels are close.
+But most copies are not exact. They have a new footer or another date. One changed letter gives a completely different hash.
 
-**The mechanism: a fingerprint.** A **simhash** is such a label. It is a short bit string, here 32 bits, built so that similar texts give similar strings. The steps:
+So you need a **fingerprint** that changes only a little when the text changes a little. One kind is a **simhash**:
 
-1. Split the text into words.
-2. Hash each word to 32 bits. A hash is a fixed scramble of the word. The same word always gives the same bits.
-3. For each of the 32 positions, count votes. Each word votes plus one if its bit is 1, minus one if it is 0.
-4. Set each fingerprint bit to 1 if its total is positive, otherwise 0.
+1. Turn each word into 32 bits. The same word always gives the same bits.
+2. Each word votes at each of the 32 places: yes for a 1, no for a 0.
+3. The majority decides each bit of the fingerprint.
 
-Why does it work? A new footer changes a few words out of a hundred, so only a few votes change, and most bits stay the same. A text about another topic has mostly different words, so about half its bits differ. The number of differing bits is the **Hamming distance**. Small distance means near copy.
-
-Try it. The four pairs are made up. The widget runs the real algorithm in your browser.
+A new footer adds a few votes among hundreds. So almost all bits stay the same. A text about something else has about half of the bits different.
 
 <AiE2DedupDemo client:visible />
 
-Two things to notice. First, the "light rewrite" pair shares only about half its words but still has a small distance. The fingerprint is more forgiving than a word-overlap test. Second, the threshold is a choice, not a fact. Set it too low and rewrites slip through. Set it too high and you delete pages that only look alike. That is why the choice needs labelled examples.
+Nobody can compare billions of pages with each other. So pages that share a part of their fingerprint go into one bucket, and only pages in the same bucket are compared.
 
-**At scale.** Comparing every pair of billions of documents is impossible. The standard trick is to bucket documents by pieces of the fingerprint, then compare only inside a bucket. The same idea drives **MinHash**, a related fingerprint that estimates the share of words two documents share. The FineWeb team used MinHash. The Lee paper used two tools: a suffix array to find long repeated substrings, and MinHash for near-duplicate documents.
+Where to put the limit is a decision. Too strict, and changed copies stay. Too loose, and different pages are deleted. Look at examples to choose it.
 
-### Dedup scope is a design choice
+**Is it worth it?** One study found a single sentence more than 60,000 times in a well-known corpus. After removing copies, models repeated learned text ten times less.
 
-You can deduplicate inside one snapshot or across all snapshots. The FineWeb team tried both. Global MinHash across all 96 snapshots gave only a modest gain. For the oldest crawl they studied, the data it kept was worse than the 90% it removed. Deduplicating each snapshot on its own did better, and they chose that. Our reading, not the paper's claim: global dedup may remove good pages that are repeated for a reason and keep junk that appears only once. The lesson is that more deduplication is not always better. The result is the team's own finding on their data, so test it on yours.
+But more is not always better. The team of the public corpus above removed copies over all years at once, and got almost nothing from it. Doing it separately for each copy of the web gave a better model.
 
-## Question 3: how do you know a filter helped?
+## Does a filter help?
 
-A filter is a judgment about text. It makes mistakes in both directions. It keeps some junk and drops some good text. Nobody can read billions of documents to check, so how do you evaluate it?
+A filter makes mistakes in both directions. And nobody can read billions of pages.
 
-**What it is.** An **ablation** is a controlled experiment that changes one thing and holds the rest fixed. For a filter: build two datasets, one with the filter and one without, train the same small model on each, and compare scores.
+So test it like a recipe on a few tables: make two versions of the data, one with the filter and one without. Train the same **small** model on each. Compare them on text that neither has seen. Do each training twice with another random start. If you do not, you cannot tell a real gain from luck.
 
-**The picture.** A restaurant tests a new recipe on a few tables before it changes the menu everywhere. The small model is the few tables.
+Then also **read what was removed**. An average score hides some damage. A list of forbidden words in one famous corpus removed far more text by and about minorities than other text. No test score showed it.
 
-**Why it exists.** You cannot tell if a filter helped from the filter's own output. A classifier that says "good" 90% of the time may be wrong in the same way each time. Only the downstream score, measured on text the model never trained on, tells you.
+## Keep your tests out
 
-**An example.** The FineWeb team ran its filter tests on models of 1.71 billion parameters, trained on about 28 billion tokens. They trained two models per dataset version with different random seeds. They picked benchmarks for "early signal" at that small scale, with low score variance between runs on random samples of the same data. The second seed matters. Without it, you cannot tell a real gain from noise.
+Tests are published on the web, so a web copy contains them. This is **contamination**. A newer copy contains more of them. So the model looks better each year for the wrong reason.
 
-**The catch.** A filter can also cause harm you do not see in a benchmark. The study of C4 by Dodge and colleagues found that its blocklist filter disproportionately removes text from and about minority individuals. Their abstract also reports machine-generated text and text from unexpected sources, such as patents and military websites, inside the corpus. A benchmark average hides this. So a filter needs two checks: does the score improve, and what exactly did it remove? Read a random sample of the removed documents. This ties to [error analysis](/learn/ai/a8-evals/error-analysis/): you look at examples, not only at an average.
+- **Search before each training.** Look for long runs of the same words, for example 13 in a row, that are in both the corpus and your tests. Remove them.
+- **Keep private tests** that were never published.
+- **Report two scores:** all questions, and only those that were not found in the corpus.
 
-### Mixing and synthetic data
-
-**Mixing** sets how often each source appears. Web text may be most of the tokens, and code and books a smaller share that is read more often per token than their size suggests. The weights are tuned the same way as filters, with small-model runs. There is no universal recipe, and public recipes are partial, so treat any published ratio as one team's result.
-
-**Synthetic data** has the usual risk of a model teaching a model. Its errors repeat at scale. Keep it only after a check, such as running the code it wrote or verifying a math answer, as in [the Distillation and Training Data lesson](/learn/ai/a11-finetuning/distillation-data/). It fills gaps. It does not replace the web.
-
-## Question 4: how does a test set leak in?
-
-The problem story shows the failure. **Contamination** means test items appear in training data. [The Golden Sets, Synthetic Data, and Contamination lesson](/learn/ai/a8-evals/golden-sets/) covers how to measure it, and it points out that Dodge and colleagues found benchmark examples inside C4. Here we ask how the pipeline lets it happen and how a pipeline stops it.
-
-It happens because benchmarks are published on the web: on paper sites, on code hosts, in forum posts, and in blog posts that quote them. A crawler takes all of them. A newer crawl has more of them, so a model trained on it looks better for the wrong reason.
-
-The pipeline fix is called **decontamination**. Before training, scan the corpus for text from your eval sets and remove the matches. The usual test is a long shared word sequence, called an n-gram, such as 13 words in a row. The golden-sets lesson shows the limit: a scan finds copies but misses paraphrases and translations.
-
-Three habits make the fix work:
-
-- **Hold out first.** Build private eval sets before you build the corpus, and scan against them.
-- **Scan on every rebuild.** A new crawl can bring new leaks. The nine-point jump in the opening story came from exactly this.
-- **Report both scores.** Show the score on the full test set and on the clean part. If they differ, the leak helped.
-
-Deduplication helps here too. A benchmark that appears 40 times on the web appears 40 times in training. Dedup cuts that to one, but it does not cut it to zero. Only decontamination does.
+Removing copies does not solve this. If a question appears 40 times, one copy stays, and one is enough to learn from. The search also misses questions in other words. See [Golden Sets](/learn/ai/a8-evals/golden-sets/).
 
 <Diagnose
   client:visible
@@ -175,36 +136,22 @@ Deduplication helps here too. A benchmark that appears 40 times on the web appea
 
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
+| Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Strict quality filter | Cleaner text, less compute on junk | Drops rare but good text, can bias what stays | You have an ablation that shows the score gain and a reviewed sample of what was dropped |
-| Aggressive dedup | Less memorization, fewer test leaks | May remove pages that were repeated for a reason | You tested the scope (per snapshot or global) on small models |
-| Higher similarity threshold | Catches more rewrites | Deletes pages that only look alike | Labelled pairs show the threshold works |
-| Heavier source mix (code, books) | Better on code and reasoning tasks | Less web diversity, tuning cost | Your target tasks need those skills |
-| Synthetic data | Fills gaps the web lacks | Repeats the writer model's errors | Outputs can be checked by running or verifying them |
-| Rebuild the corpus often | Fresh knowledge | New leaks, new evals to compare | A scan and a held-out set run on every rebuild |
-
-## What experienced teams know
-
-1. **Memorization has a measurable cause.** The deduplication paper found a 61-word sentence repeated over 60,000 times in C4, and models trained on deduplicated data emitted memorized text ten times less often. Count your most repeated documents before you train.
-2. **Global dedup is not automatically better.** The FineWeb paper reports that MinHash over all 96 snapshots gave little gain, and that deduplicating each snapshot alone did better. Test the scope on your own data.
-3. **Evaluate a filter with small models and two seeds.** FineWeb's filter tests used 1.71B-parameter models on about 28B tokens, two seeds per dataset, with benchmarks chosen for low variance between samples. A one-run difference is noise until proven otherwise.
-4. **One cheap rule can remove a third of the data.** In the same paper the terminal-punctuation rule removes around 30% of tokens. Log the share removed by every rule, so a rule change cannot silently reshape the corpus.
-5. **Filters have side effects.** The C4 documentation study reports that the blocklist filter disproportionately removes text from and about minority individuals. Read a sample of what each filter drops.
-6. **Test sets sit in the crawl.** The same study found evaluation examples from other benchmark datasets inside C4. Scan for your own eval text on every rebuild and keep a private set that was never published.
+| Strict filter | Cleaner text | Rare good text is lost | Small models show a gain, and you read what was removed |
+| Loose limit for copies | More changed copies are found | Similar but different pages are deleted | You checked examples |
+| More code and books | Better at code and reasoning | Less variety | Your tasks need it |
+| Text written by a model | Fills gaps | Its mistakes are learned | You can check the text |
+| New web copy often | Fresh knowledge | New leaks | The search runs each time |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "A pretraining corpus is built by a pipeline: extract, filter, deduplicate, mix. I would deduplicate with a fingerprint such as MinHash and test whether to dedup per snapshot or globally. I would test every filter by training small models on the data with and without it, using two seeds. And I would decontaminate against private eval sets on every rebuild, then report the full and the clean score." Then name one risk: a filter that drops text about some groups.
+Say: "The corpus is built in steps: extract, filter, remove copies, mix. I find changed copies with fingerprints. I test each filter by training small models with and without it, twice each, and I read a sample of what it removed. Before each training, I search for my test questions."
 </Callout>
 
 <Callout type="mistake">
-Do not say "more data is always better" or "we filter for quality" with no way to measure it. Do not say dedup removes test leaks: it reduces repeats but a single leaked copy stays. And do not trust a score jump on a public benchmark after a data change until you have checked for leaks.
-</Callout>
-
-<Callout type="deep" title="Why not read the data?">
-You can and should read samples. But a pipeline decides on billions of documents, so the check that scales is behavioral: train a small model and measure. That is also why pipelines are versioned like code. A filter change is a change to the model, and you need a record of which dataset version made which model.
+Do not trust a jump on a public test after new data. Look first whether the questions are in it.
 </Callout>
 
 ## Check yourself
@@ -261,7 +208,6 @@ You can and should read samples. But a pipeline decides on billions of documents
 
 ## Further reading
 
-- [Deduplicating Training Data Makes Language Models Better](https://arxiv.org/abs/2107.06499): the 61-word sentence, the memorization result, and the train-test overlap figure.
-- [The FineWeb Datasets](https://arxiv.org/abs/2406.17557): one documented pipeline, with its dedup and filter experiments.
-- [Documenting Large Webtext Corpora: C4](https://arxiv.org/abs/2104.08758): what a famous corpus holds, including benchmark text and filter side effects.
-- [Stanford CS336, Language Modeling from Scratch](https://cs336.stanford.edu/): the data lectures on filtering, deduplication, mixing, and synthetic data. You do not need it to follow this lesson.
+- [Deduplicating Training Data Makes Language Models Better](https://arxiv.org/abs/2107.06499)
+- [The FineWeb Datasets](https://arxiv.org/abs/2406.17557): a public pipeline with its tests
+- [Documenting Large Webtext Corpora](https://arxiv.org/abs/2104.08758): what one famous corpus contains

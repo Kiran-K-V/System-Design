@@ -1,5 +1,5 @@
 ---
-summary: 'A video is a stack of images over time, so cost grows with frame count, and attention across frames grows faster still. Vendors sell it per second, and the job is async: create, poll, download before the link expires. Price a clip per second, keep your own copy, and pin the model id.'
+summary: 'A video is many images that must agree with each other, so it costs far more than one image, and it takes minutes. Treat it as a job: create it, ask for its state, and copy the file to your own storage before the link expires. Count the price for each second.'
 requires: ['ai/a12-multimodal/diffusion-serving']
 ---
 
@@ -10,177 +10,79 @@ import Ai12VidJob from '../../../../components/anim/lessons/Ai12VidJob.tsx';
 
 ## The problem
 
-Your product lets a user type a sentence and get an 8-second clip. In the [Diffusion Serving Cost and Latency](/learn/ai/a12-multimodal/diffusion-serving/) lesson you served images. A good image takes seconds and costs cents. So you plan to call the same kind of model 8 times a second and glue the results together.
+Users can type a sentence and get a clip of 8 seconds. The first version is simple: the server calls the video model, waits, and sends the file to the browser.
 
-Three things break that plan. The clip must look like one scene, not 192 unrelated pictures. The job takes much longer than a web request should stay open. And the price is set per second of video, so a long clip costs more in a straight line, or worse.
+It works in the demo. In production, a clip takes between 11 seconds and 6 minutes. The browser gives up after one minute. The user clicks again. Now two jobs run, and you pay a few dollars for each. The next week, users open their old clips, and the links are dead.
 
-The numbers set the scale. The Veo 3.1 guide on the Gemini API lists a request latency of "Min: 11 seconds; Max: 6 minutes (during peak hours)" (as of 2026-10-18, [Veo guide](https://ai.google.dev/gemini-api/docs/veo)). The same API lists Veo 3.1 Standard at $0.40 per second of video at 720p ([pricing page](https://ai.google.dev/gemini-api/docs/pricing), "Last updated 2026-10-16 UTC"). An 8-second clip is a few dollars.
+## Why a clip costs so much
 
-This lesson answers four questions:
+A video is a list of still images, called **frames**. At 24 frames a second, 8 seconds are 192 frames. If each cost as much as one image, the clip would cost 192 images. That is the first reason.
 
-1. Why does a second of video cost so much more than an image?
-2. How do models build a clip that holds together?
-3. How do you run a job that takes minutes?
-4. What does a clip cost, and what can change under you?
+The second is worse. The frames must agree. The red car must stay the same red. So the model must compare parts of one frame with parts of the others. If every part looks at every other part in the whole clip, then **twice the length means four times the work**.
 
-The design has three bars. Quality bar: the clip follows the prompt and does not flicker. The [Evals for Generated Video](/learn/ai/a12-multimodal/video-evals/) lesson shows how to measure that. Latency budget: seconds to minutes, so the product must be async. Cost per request: a few dollars at list price for 8 seconds.
+That is why models use tricks, and there are three families:
 
-## Question 1: why does video cost more than an image?
+| Method | How | Result |
+|---|---|---|
+| Frame by frame | An image model draws each frame alone | Cheap, but colors and shapes jump. This is **flicker** |
+| The whole clip at once | [Diffusion](/learn/ai/a12-multimodal/diffusion-serving/) on a small, compressed form of the full clip | The frames agree. This is the common way |
+| A chain of models | First a small, rough clip. Then others add frames and detail | Less work for each stage, more parts that can fail |
 
-A **frame** is one still image. A video is a list of frames shown one after another. The **frame rate**, written fps, is how many frames play each second. Cinema uses 24. The three Veo model groups output 24 fps, according to the Veo guide.
+With an API you do not choose the method. You see it in the price, the delay, and the look.
 
-Think of a flip book. Each page is a frame. A longer or smoother book needs more pages.
+## The naive way and the real one
 
-Now think about the count. A few seconds of video at 24 fps is over a hundred frames. If one frame costs one image, a short clip costs over a hundred images. That is the first multiplier, and it is a straight line in length.
-
-The second multiplier is harder to see. Recall from the [forward pass lesson](/learn/ai/a1-model-function/forward-pass/) that a transformer turns its input into **tokens** (small pieces such as image patches) and runs **attention**, where each token looks at other tokens to decide what matters. Attention compares every token with every other token it may see. If each token only looks inside its own frame, the work grows in a straight line with the number of frames.
-
-But that gives you F separate pictures. For the frames to agree on what the red car looks like, tokens must look across frames. Suppose every token looks at every token in every frame. Now the work grows with the square of the frame count. A clip with many frames costs far more attention work than the frame-by-frame design.
-
-Here are both designs in numbers. One unit is the attention work for one image.
-
-| Clip at 24 fps | Frames | Frame by frame | All frames at once |
-|---|---|---|---|
-| 1 second | 24 | 24 units | 576 units |
-| 5 seconds | 120 | 120 units | 14,400 units |
-| 10 seconds | 240 | 240 units | 57,600 units |
-
-Doubling the clip doubles the frame-by-frame work. It quadruples the all-at-once work.
-
-This is a model of cost, not a bill. Real systems shrink the problem. Vendors do not all publish the internals of their models. Here is why designers have to shrink the problem: a plain all-to-all design grows with the square of the frame count. The tricks in the next section exist to cut that.
-
-## Question 2: how do models build a clip that holds together?
-
-There are three families of approach. Each trades cost against consistency.
-
-### Approach 1: frame by frame
-
-Run an image model once per frame. The pictures are good, but nothing links frame 7 to frame 8. The red car changes shade. A hand gains a finger and loses it. This **flicker** is the failure that gives frame-by-frame its name. Its cost is the straight line: F images. Its quality is the weakest, because no frame knows about any other.
-
-A common patch is to hand each frame the previous frame as a hint. That cuts the flicker but makes frames depend on each other, so you cannot render all of them in parallel on different GPUs (chips that do many calculations at once; AI models run on GPUs). Serial work stretches latency.
-
-### Approach 2: latent video diffusion
-
-The [Diffusion Serving Cost and Latency](/learn/ai/a12-multimodal/diffusion-serving/) lesson introduced the **latent**: a small compressed version of an image, made by an autoencoder, in which the model does its work, before a decoder turns it back into pixels. **Diffusion** starts from noise and removes a little of it at each step until a clean result remains.
-
-Latent video diffusion applies the same idea to the whole clip at once. The model denoises a block of latents that spans time as well as space. The model can then make attention work across frames, so the car keeps its shade. It can also compress the time axis, so the model sees fewer latent frames than output frames. Compression is the main reason the all-to-all cost above stays affordable. Designs commonly split attention into a spatial step (inside a frame) and a temporal step (across frames at the same position), which cuts the cost a great deal. Treat this as the design idea, not a statement about any product.
-
-Everyday picture: instead of repainting every page of the flip book, you sketch the whole motion on one big sheet and then fill in the pages from it.
-
-### Approach 3: cascades
-
-A **cascade** is a chain of models, each doing one job. A first model makes a short, small, low-frame-rate clip that gets the story right. Later models raise the resolution and insert frames in between. Picture a film crew: the director blocks the scene, then others polish it.
-
-Why use it? Each stage works on less data, so the whole chain can be cheaper than one giant model. The cost is more moving parts and more places for errors to creep in.
-
-### What to take away
-
-You do not pick the approach as an API user. You see it in three places: the price per second, the latency, and how the clip looks. Know that the quality gap between vendors comes from this choice, and run your own test on your own prompts (the [Evals for Generated Video](/learn/ai/a12-multimodal/video-evals/) lesson).
-
-## The naive way: one HTTP call that returns the video
-
-The simple design: your server calls the vendor, waits, and returns the file to the browser. It works on a laptop. Here is how it fails.
-
-The vendor's range is 11 seconds to 6 minutes. Your browser, load balancer, and server each have their own idle timeout, and a request held that long is a request that will be cut. When it is cut, the vendor may still charge you, because the work has run. The user clicks again. Now two jobs run, and you pay for both.
-
-The fix is not a longer timeout. A request that lasts minutes is the wrong shape. The backend track has a full lesson on this shape.
+A call that takes minutes must not hold a connection open. Load balancers and browsers cut it. A longer timeout does not repair the design.
 
 <CrossTrackLink id="09-patterns/long-running-tasks">
-Work that takes minutes cannot hold a request open. You accept the work, return a job id, run it on a worker, and report status when asked. Leases and heartbeats reassign a job whose worker dies. Video vendors have built this on their side. Your side needs the same shape.
+Accept the work, return an id, let a worker do it, and report the state when asked. Video vendors built this on their side. Your side needs the same.
 </CrossTrackLink>
 
-## The real fix: an async job, on both sides
+So there are two jobs, one inside the other.
 
-You face two jobs. The vendor runs one with its own API. You run the other for your users. Use the same pattern twice.
-
-### The vendor's side: create, poll, download
-
-The Veo guide describes the flow. Your request "immediately returns an `operation` object." Its `name` field is the job id. You poll the operation until its `done` status is true. The guide's sample loop sleeps 10 seconds between checks (the REST sample's comment says 5 seconds, so the page disagrees with itself). A finished response holds the video location. You then download the file.
-
-**Polling** means asking again and again whether the job is done, like checking the oven. The alternative is a **webhook**: the vendor calls a URL of yours when the job ends, like an oven that rings. Check each vendor's docs for webhook support before you plan on one. Runway's API reference lists a task-detail endpoint for polling by id. Its page does not state the status values or any link expiry.
-
-The animation walks the whole life of one job.
+**The vendor's job.** You send the prompt and get an id at once. You ask from time to time: "done?" This is **polling**. When it is done, you get a link and download the file.
 
 <Ai12VidJob client:visible />
 
-Two details from the Veo guide matter for your design.
+**Your job.** Your API stores a row with the user, the prompt, the vendor's id, and the state. It returns your own id to the browser. A worker asks the vendor and downloads the file. If the worker crashes, the next one reads the row and continues. If the user clicks twice, the second click finds the same row.
 
-- **The link expires.** "Generated videos are stored on the server for 2 days, after which they are removed." So the download is part of the job, not an optional extra. Copy the file into your own object storage, and serve users from it through your CDN. That topic is in the backend track ([blob storage and large files](/learn/backend/08-technologies/blob-storage/)); this lesson does not reteach it.
-- **Blocked clips are free.** "You will not be charged if your video is blocked from generating." A blocked clip still ends the job, with no video. Your code must handle a finished job with nothing to download.
+Three details are easy to miss:
 
-### Your side: the same pattern
+- **The link expires.** One large vendor deletes the file after two days. So the download is part of the job. Keep the file in your own [storage](/learn/backend/08-technologies/blob-storage/).
+- **A job can finish without a video.** The safety filter blocked it. That is not an error. Your state needs "finished, no clip", and the user needs a message.
+- **Design the screen for minutes.** Show progress, let the user leave, and tell them when it is ready.
 
-Your API accepts the user's request, saves a job row (user, prompt, vendor operation name, state), and returns a job id at once. A worker polls the vendor. When done, it downloads the file to your storage and marks the job ready. The browser polls your API, or you push an event over the channel from the real-time lessons.
+## What it costs
 
-Make the job row the source of truth. If your worker crashes after the vendor finishes, a new worker reads the stored operation name and resumes. This also stops the double-click problem: a second click with the same request key finds the first job.
+Most vendors charge for each second of video. Expect cents to tens of cents a second, so a clip costs from less than a dollar to a few dollars. Three things change the price:
 
-How often does it fail? Plan for failures: measure your own failure and block rates for a week, and set your retry budget from them.
+- **The level of the model.** The best one can cost several times more than the fast one. So make drafts with the cheap one, and use the expensive one only for the clip that the user chose.
+- **Resolution and length.** Some vendors allow high resolution only for longer clips. Some charge more for each second when the clip is longer.
+- **The way of counting.** One vendor lists a price for a clip, another for a second. Convert both to **dollars for each second** before you compare.
 
-## What a clip costs
+## The model can disappear
 
-Prices are public list prices, as of 2026-10-18.
+In 2026, OpenAI removed its video API, and named no replacement. A product that knew only this one had no video feature any more.
 
-| Provider and model | Unit | Price | Source |
-|---|---|---|---|
-| Google Veo 3.1 Standard, audio on | per second | $0.40 at 720p and 1080p, $0.60 at 4k | [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) |
-| Google Veo 3.1 Fast, audio on | per second | $0.10 at 720p, $0.12 at 1080p, $0.30 at 4k | same page |
-| Google Veo 3.1 Lite, audio on | per second | $0.05 at 720p, $0.08 at 1080p, no 4k | same page |
-| Runway gen4.5 | per second | 12 credits, at $0.01 per credit, so $0.12 | [Runway pricing](https://docs.dev.runwayml.com/guides/pricing/) |
-| Runway gen4_turbo | per second | 5 credits, so $0.05 | same page |
-| Luma Ray3.2, 5 s clip | per video | $0.30 at 720p, $1.20 at 1080p | [Luma API pricing](https://lumalabs.ai/api/pricing) |
-| Luma Ray3.2, 10 s clip | per video | $0.90 at 720p, $3.60 at 1080p | same page |
-
-Runway's page lists no date and no resolution, and Luma's lists no date. Treat those two rows as list prices on the date they were read, and re-read before you budget.
-
-Compare on one unit, dollars per second of video. Luma's 10-second 1080p clip costs more per second than its 5-second clip. So a longer clip can cost more than a straight multiple of a shorter one. Per-second tables hide that, and per-video tables hide the per-second price. Convert both.
-
-Veo's rule: 1080p and 4k need 8 seconds.
-
-The tier gap is large at the same length. Veo 3.1 Standard costs several times what Fast costs, so the choice of tier matters more than small savings elsewhere. A common design is to render drafts on the cheap tier and charge the expensive tier only after the user approves a draft. That design is my suggestion, not a vendor feature.
-
-### The case of the missing model
-
-OpenAI's deprecations page lists the Videos API and the sora-2 models as removed on September 24, 2026, with no replacement listed (as of 2026-10-18, [deprecations page](https://developers.openai.com/api/docs/deprecations)). The lesson for your design: a model id is not permanent. Pin the id, test a second provider on your prompts, and keep your code behind your own interface so a swap takes a day, not a quarter.
-
-## Numbers
-
-State all three bars before you build.
-
-- **Quality bar.** A prompt-following check and a flicker check, scored on a fixed set of 100 prompts, plus human votes (the [Evals for Generated Video](/learn/ai/a12-multimodal/video-evals/) lesson). Re-run on every model change.
-- **Latency budget.** Veo's listed range is 11 seconds to 6 minutes. A job needs many polls. Design the screen for minutes: a progress state, a notification when done, and a way to leave and return.
-- **Cost per request.** 8 seconds is about $1 on the cheap tier and a few dollars on the premium tier. Add storage and CDN egress for your copy, and the cost of jobs that are blocked or fail. Blocked Veo jobs are free, but failed or abandoned ones may not be, so check each vendor.
-
-The GPU view helps when you compare with self-hosting. You can cost a clip as frames times GPU time per frame times the GPU hourly price. Real video models do not render frames independently, so treat that as a rough check of a vendor's price against your own cost, not as a forecast.
+So fix the exact model version, hide the vendor behind your own interface, and test a second vendor on your prompts before you need it.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Hosted video API | No GPUs, fast start, vendor improves the model | Per-second price, vendor limits, a model that can be removed | Volume is low or unknown, and the quality bar is high |
-| Cheap tier for drafts, premium for finals | Lower spend per accepted clip | Two code paths, users see a quality step | Many users reject the first try |
-| Short clips (4 to 8 s) | Lower cost, lower latency, fewer artifacts | More joins for longer stories | The product is a social clip or a product shot |
-| Download and re-host | Links never expire, you control CDN and takedown | Storage and egress cost | Always, if a user may open the clip later than the vendor keeps it |
-| Poll vs webhook | Polling works behind any firewall | Wasted calls, delay up to one poll interval | Webhook support is unconfirmed or your endpoint is private |
-| Self-host an open video model | Cost per clip falls at high volume | GPU ops, serving work, your own safety checks | Volume is high and stable (see [self-host vs API](/learn/ai/a2-inference-cost/self-host-vs-api/)) |
-| Live previews with a tiny autoencoder (self-host only) | The user watches the clip form during a wait of minutes | Rough preview frames, a small decode per step, previews before the safety check | You self-host and jobs take minutes (see [step previews](/learn/ai/a12-multimodal/diffusion-serving/)) |
-
-## What experienced teams know
-
-1. **Resolution and length are coupled.** On Veo 3.1, 1080p and 4k need 8 seconds ([Veo guide](https://ai.google.dev/gemini-api/docs/veo)). Budget at the 8-second price, not the 4-second one.
-2. **Download within 2 days.** The vendor removes Veo output after 2 days ([Veo guide](https://ai.google.dev/gemini-api/docs/veo)). Copy it into your storage inside the job, not later.
-3. **Blocked output is not billed.** Veo does not charge for a blocked video ([Veo guide](https://ai.google.dev/gemini-api/docs/veo)). Your state machine needs a "finished, no video" end state, and your user needs a message.
-4. **Model ids get removed.** OpenAI's Videos API and sora-2 models were removed on 2026-09-24 with no replacement ([deprecations page](https://developers.openai.com/api/docs/deprecations)). Pin ids, keep a second provider warm, and watch deprecation pages.
-5. **Convert every price to dollars per second.** Luma's 1080p price per second is higher for the 10 s clip than for the 5 s clip ([Luma pricing](https://lumalabs.ai/api/pricing)). Per-video and per-second tables do not compare until you convert.
-6. **Tier price gaps are large.** Veo 3.1 Standard costs several times what Fast costs per second ([pricing page](https://ai.google.dev/gemini-api/docs/pricing)). Route by purpose.
+| Video API | No GPUs, new models for free | A price for each second, the vendor's rules | Most products |
+| Drafts on a cheap model | Less money for clips that nobody keeps | Two paths, a visible step in quality | Users try many times |
+| Short clips | Cheaper, faster, fewer errors | Longer stories need cuts | Social clips, product shots |
+| Your own GPUs | A lower price at high volume | Servers, safety checks, people | Large and steady volume |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "Video is frames over time, so cost grows with seconds, and cross-frame attention grows faster. I would put generation behind an async job: return a job id, poll the vendor operation, download to our own storage before the vendor link expires, and serve from our CDN. I would budget per second at the 8-second price, route drafts to a cheap tier, pin the model id, and keep a second provider." That names cost, async shape, expiry, and vendor risk in one breath.
+Say: "A clip takes minutes, so it is a job. My API returns an id, a worker asks the vendor and copies the file to our storage before the link expires. I compare prices for each second, use a cheap model for drafts, and keep a second vendor tested."
 </Callout>
 
 <Callout type="mistake">
-Do not hold the HTTP request open for the clip. Do not store the vendor's link as the permanent address. Do not quote one price per clip without saying length, resolution, and tier. Do not claim you know how a vendor's model works inside when it has not published that.
+Do not store the vendor's link as the address of the clip. It is dead after a few days.
 </Callout>
 
 ## Check yourself
@@ -188,12 +90,6 @@ Do not hold the HTTP request open for the clip. Do not store the vendor's link a
 <Quiz
   client:visible
   questions={[
-    {
-      q: 'A team budgets video clips on Veo 3.1 at 1080p. Which length should they use for the budget?',
-      options: ['The 8-second clip, because 1080p needs 8 seconds', 'Any length, because 1080p is priced per clip not per second', 'The 4-second clip, because shorter clips are always allowed', 'The 2-second clip, because the vendor bills a minimum'],
-      answer: 0,
-      explain: 'On Veo 3.1, 1080p and 4k need 8 seconds. So the 8-second price is the real price. A 4-second 1080p clip is not offered, and the price is per second, not per clip.',
-    },
     {
       q: 'A design lets every token in every frame attend to every token in every frame. You make the clip longer at the same frame rate. How does attention work change?',
       options: ['It grows faster than the clip length, because pairs of tokens grow with the square', 'It grows in step with the length, since each frame stays the same size', 'It stays the same, since each single frame is unchanged by a longer clip', 'It grows with height and width, since the picture size sets the work'],
@@ -212,18 +108,10 @@ Do not hold the HTTP request open for the clip. Do not store the vendor's link a
       answer: 3,
       explain: 'The Veo guide says output is stored for 2 days, then removed. The download is part of the job. Browser caching does not help, since the file is gone from the vendor.',
     },
-    {
-      q: 'A team costs a video clip on its own GPUs as frames times GPU time per frame. Why is that only a rough check against a vendor price?',
-      options: ['Real video models do not render frames one by one, so the estimate misses the real cost', 'GPU hours are billed per clip, so the frame count does not matter', 'Vendors price per frame, so the two units cannot be compared', 'Frames are free on a GPU, so only the model size sets the cost'],
-      answer: 0,
-      explain: 'The estimate treats each frame as an independent image. Real models work on blocks of frames together, with cross-frame attention. Use the estimate to sanity check a vendor price, not to forecast your cost.',
-    },
   ]}
 />
 
 ## Further reading
 
-- [Gemini API: generate video with Veo](https://ai.google.dev/gemini-api/docs/veo) (async operations, limits, retention)
-- [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
-- [Runway API pricing](https://docs.dev.runwayml.com/guides/pricing/)
-- [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations) (Sora removal)
+- [Gemini API: generate video with Veo](https://ai.google.dev/gemini-api/docs/veo): an example of the job, its limits, and how long files stay
+- [OpenAI: deprecations](https://developers.openai.com/api/docs/deprecations)

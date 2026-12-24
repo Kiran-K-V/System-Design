@@ -1,6 +1,6 @@
 ---
-summary: 'A model ages while its code stays the same, because the world moves. Learn the three kinds of drift, the monitors that fire before labels arrive, and how to set a retraining schedule from a measured decay curve instead of a guess.'
-requires: ['ai/e1-classic-ml/training-serving-skew', 'ai/e1-classic-ml/offline-online-metrics', '07-reliability/observability']
+summary: 'A model gets worse although nobody changed it, because the world changes. No error tells you. First watch whether the inputs arrive, then whether they look different, and only then the results, because true answers come late. Measure how fast the model gets old, and plan the next training from that.'
+requires: ['ai/e1-classic-ml/features-store', 'ai/e1-classic-ml/offline-online-metrics', '07-reliability/observability']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
@@ -10,154 +10,96 @@ import AiE1DriftDecay from '../../../../components/anim/lessons/AiE1DriftDecay.t
 
 ## The problem
 
-Google's Rules of Machine Learning contains a small story about the Google Play team. Play "once had a table that was stale for 6 months, and refreshing the table alone gave a boost of 2% in install rate" ([Rules of ML](https://developers.google.com/machine-learning/guides/rules-of-ml)). Nobody changed the model code in those six months. Nothing crashed. No alert fired. The model was simply a little worse each week, and nobody could see it.
+The team behind an app store found a table that nobody had updated for six months. A model read it with each request. They refreshed the table and changed nothing else. App installs went up by 2%.
 
-The same document explains why. A normal service fails loudly: a server is down, a request returns an error. A machine-learning system fails quietly. In the document's words, "The machine learning system will adjust, and behavior will continue to be reasonably good, decaying gradually."
+For six months, there was no error and no alert. A normal service fails loudly. A model fails quietly: it still gives answers, only slightly worse ones each week.
 
-This is **model aging**: the quality of a deployed model falls over time, although the model file does not change. This lesson answers five questions:
+This is **model aging**. A model is like a printed city map. The paper does not change. The city does.
 
-1. Why does a model get worse when no code changed?
-2. What kinds of change are there, and how do they differ?
-3. How do we notice, when the true answers arrive days or weeks late?
-4. How fast does our model age, and how often should we retrain?
-5. What should we do when an alert fires?
+## Three ways the world changes
 
-Earlier lessons gave you the parts. The [Training-Serving Skew](/learn/ai/e1-classic-ml/training-serving-skew/) lesson explained training-serving skew, a mismatch between how features are made in training and in serving. The [Offline and Online Metrics](/learn/ai/e1-classic-ml/offline-online-metrics/) lesson explained offline and online metrics. Lesson [observability](/learn/backend/07-reliability/observability/) explained metrics and alerts for services. This lesson adds one idea on top of them: the data itself moves.
+People call all of this **drift**. But the kinds need different answers.
 
-## Question 1: why does a model get worse when no code changed?
+- **Input drift.** The inputs change, and the rule stays true. A festival brings ten times more small payments from new customers. The model rarely saw such cases.
+- **Label drift.** The results become more or less common. A gang is active, so there is more fraud. Each fraud still looks like before, but the threshold is now wrong.
+- **Concept drift.** The rule itself changes: the same input now means something else. Senders of spam found words that pass the filter. The messages look the same, but the old rule is wrong.
 
-A model is a frozen summary of a past. Training reads a pile of old examples and stores the patterns it found. At serving time, the model assumes that tomorrow looks like that pile.
+| Kind | You see it first in | What helps |
+|---|---|---|
+| Input drift | The inputs | Train on newer data |
+| Label drift | The share of alarms and of real cases | Move the threshold, then train again |
+| Concept drift | Only the results, late | New labels, often new features |
 
-Think of a city map printed in 2015. The paper does not change. The city does. New roads open, old ones close, and the map slowly lies more. The map is not broken. It is old.
+And there is a fourth case that is not drift: **a bug in the pipeline**. Somebody renamed a column, and a feature is now empty. The world did not change. This is common, so suspect it first.
 
-Why does this happen to models? Because the things a model reads are made by people and systems that keep changing. New products appear. Users change their habits. Attackers change their tricks. A partner team renames a field. The model sees inputs it never met in training and does its best.
+## The naive way
 
-A made-up example makes the point. A payment-risk model learned from last year's traffic. This year, a festival sale sends ten times the usual volume of small payments from first-time buyers. The model never saw that mix. It scores many honest buyers as risky. The code is the same. The world is not.
+Train again on the first day of each month. Watch the average score on a dashboard.
 
-How fast does this happen? It depends on the product. The same document says to "know the freshness requirements of your system". It gives a sharp example: "if the ML model for Google Play Search is not updated, it can have a negative impact in under a month." Ad systems "have new advertisements to handle every day, and must update daily." Other models can sit for a year. There is no general answer. You have to measure yours. Question 4 shows how.
+The calendar knows nothing about your model. It may be fine after two months, or bad after one week. And the average score can look normal when an important feature is empty.
 
-## Question 2: what kinds of change are there?
+So why not watch the accuracy? Because the true answers come late. For fraud it takes weeks, for a loan months. When the accuracy falls, the damage is done.
 
-People use the word **drift** for all of these, but they are different problems with different fixes. Chip Huyen's [essay on data distribution shifts](https://huyenchip.com/2022/02/07/data-distribution-shifts-and-monitoring.html) gives the standard three. We write each with an input called X (what the model reads) and an output called Y (what it predicts or what turns out true).
+## Watch in layers
 
-**Input drift** (the essay calls it covariate shift). The inputs change, but the rule that links input to output does not. In her words, "covariate shift is when P(X) changes, but P(Y|X) remains the same." Picture a bakery that learned to guess a customer's order from their age. A new university opens next door, and the customers are now much younger. The rule "age tells you the order" still holds. The model just meets many ages it rarely saw. Our festival example is mostly this.
+Check first what you can know first:
 
-**Label drift** (label shift). The share of each outcome changes, but each outcome still looks the same. "Label shift is when P(Y) changes, but P(X|Y) remains the same." Picture a fraud model in a week when a fraud ring is active. The rate of fraud rises. A fraudulent payment still looks like fraud. A model tuned for a low rate now picks the wrong threshold.
+1. **Do the inputs arrive?** For each feature: what share of requests has a value? This is **coverage**. A fall from 90% to 60% in one night is a bug. You need no labels, and you know it in minutes.
+2. **Do the inputs look the same?** Compare the spread of each important feature with the spread in training. An average is not enough. Two very different groups of values can have the same average.
+3. **Do the scores look the same?** If the model suddenly marks twice as many cases, something has changed.
+4. **Are the results right?** Precision, recall, or sales. This is the truth, but it comes last.
 
-**Concept drift.** This is the hard one. In the essay's short form: "same input, different output." The meaning of the input changed. Picture a spam filter. The words in a message are the same as last month, but spammers found that these words now get through, and the rule that mapped these words to "spam" no longer holds. A model cannot find this by looking at inputs alone, because the inputs did not move.
+Layer 2 alone is not enough. If 40% of the values are missing, the other 60% can still look normal. Only coverage shows it.
 
-| Kind | What moved | What stays | Where you see it first | Typical fix |
-|---|---|---|---|---|
-| Input drift | The spread of the inputs | The input-to-output rule | Feature statistics | Retrain on newer data; fix the pipeline if it is a bug |
-| Label drift | The share of each outcome | What each outcome looks like | Prediction and label rates | Recalibrate or move the threshold; retrain |
-| Concept drift | The input-to-output rule | Nothing you can see in the inputs | Only in outcomes, late | Fresh labels, a retrain, and often new features |
+A practical problem is too many alerts. With millions of rows, a statistical test calls each tiny change "significant". So measure how **large** the difference is, and set the limit from your own past. A short time window finds changes sooner, but it also gives more false alarms.
 
-Real systems mix all three. The table tells you where to look, not which one you have.
+To compare, you need the values from training. Save their spread together with each version of the model.
 
-One more case is not drift at all: a **pipeline bug**. A feature goes empty because a team renamed a column. The Rules of ML example is exact: "a feature column could be populated in 90% of the examples" and "suddenly drop to 60% of the examples." Nothing in the world changed. Something in your plumbing did. This case is common, it is cheap to detect, and it looks like drift on a dashboard. Treat it as the first suspect.
+## How fast does it get old?
 
-## Question 3: how do we notice, when labels arrive late?
+Measure it with data that you already have:
 
-The most direct sign of a sick model is a drop in accuracy. Huyen says it plainly: "Accuracy-related metrics are the most direct metrics to help you decide whether a model's performance has degraded." But there is a catch: "Changes in accuracy-related metrics might not become obvious for days or weeks."
+1. Train a model on data up to some past day, and freeze it.
+2. Score it on the first week after that day, then on the second, and so on. For old weeks, the labels are complete.
+3. Draw the line. Its slope is the speed of aging.
+4. Decide the lowest quality that the product accepts.
 
-This is **label delay**. The true answer is not known when the model decides. A loan model finds out in months whether the loan was repaid. A fraud model finds out when a customer disputes a payment, often weeks later (the [Data and Labels](/learn/ai/e1-classic-ml/data-labels/) lesson covered this). If you wait for accuracy, you find out after the harm.
-
-So you build a **monitoring ladder**. Each rung needs fewer or no labels, and each fires earlier. Pick the rungs from fastest to slowest.
-
-1. **Data health.** Is the feature present, and is it in range? The key number is **coverage**: the share of rows where a feature has a real value. A drop from 90% to 60% overnight is a bug, not a trend. It needs no labels and fires in minutes.
-2. **Feature shape.** Do the live values look like the training values? Compare the histogram of each important feature with its histogram at training time. Needs no labels.
-3. **Prediction shape.** Does the model output the same spread of scores as before? Huyen notes that "Prediction distribution shifts are also a proxy for input distribution shifts." The model's own output is one number you always have.
-4. **Outcome.** Accuracy, precision, or a business metric, once labels arrive. Slow but the truth.
-
-So alert on feature statistics, and do not wait for the model output to look wrong. Huyen is careful here. She calls summary statistics such as the mean and the variance "a good start, but these metrics are far from sufficient". Two histograms can have the same average and look nothing alike.
-
-Two kinds of failure show the gap. A shift raises the shape distance, and the shape alert fires. Missing rows at 40%, with no shift, keep the shape distance at 0, because the rows that remain look normal. Only the coverage check sees this failure.
-
-Two practical questions come up at once. The first is which test to use for "do these two histograms differ". A classic choice is the Kolmogorov-Smirnov test, which compares two samples. Huyen's warning is that it "can also be expensive and produce too many false positive alerts". With millions of rows, a tiny and harmless change becomes "statistically significant". So many teams use a plain distance and set the alert line from history. The second is the window. Huyen writes: "The shorter your time scale window, the faster you'll be able to detect changes in your data distribution," but "too short a time scale window can lead to false alarms of shifts." You tune it, as you tune any alert. Lesson [observability](/learn/backend/07-reliability/observability/) covers the alert hygiene that applies here too.
-
-## Question 4: how fast does our model age?
-
-You might think the answer is a fixed schedule: "retrain monthly". Huyen reports how most teams pick one: many companies "still determine based on gut feelings instead of experimental data". A gut number is wrong in two ways. Too slow, and quality sags below what the product can stand. Too fast, and you spend compute and take release risk for nothing.
-
-The better way is to **measure the decay curve**. Here is the method, in plain steps.
-
-1. Train a model on data up to a cut-off date, as you would for a release.
-2. Score it on the next week of data, then the week after, then the week after that. Labels exist for old weeks, so you can compute the metric for each.
-3. Plot the metric against the weeks since training. The slope is your aging rate.
-4. Choose the quality floor: the lowest value the product can live with.
-5. The gap between the starting value and the floor, divided by the slope, is the longest safe time between retrains. Keep a margin below it.
-
-The Rules of ML describe the live version: look at "the difference between the performance on the 'next-day' data and the live data", and note that a gap "may indicate that some features are time-sensitive and possibly degrading model performance." That is the same idea in a production check.
-
-Step through the picture. The numbers are illustrative. A straight line is a simplification. Real curves bend, and some drop off a cliff when an event happens, such as a sale or a new app version. So measure over a long enough period to include those events.
+The time until the line reaches this level is the longest safe pause between two trainings. Choose a shorter one.
 
 <AiE1DriftDecay client:visible />
 
-Two details matter. First, the decay differs by model. A ranking model for a news feed ages in days. A model for a stable product may age in months. Different models in one pipeline can need different schedules, so measure each one. Second, freshness changes, as the Rules of ML note: "freshness can change over time, especially when feature columns are added or removed from your model." Add a new, fast-moving feature and your safe interval can shrink. Measure again after every big feature change.
+Real curves are not straight. A sale or a new app version can cause a sudden fall. So measure over a long time, and for each model separately. Measure again when you add features, because a fast-changing feature makes the model age faster.
 
-Retraining has a cost, and the measured curve lets you price it. If the model loses little per week, a long gap is fine. If it loses a lot, a short gap pays for itself. The [Online and Continual Learning](/learn/ai/e1-classic-ml/online-learning/) lesson goes the other way: for models that age in hours, a retrain is not fast enough, and the training itself has to become continuous.
+News and ads change each day. Other models are fine for a year. If hours matter, see [Online and Continual Learning](/learn/ai/e1-classic-ml/online-learning/).
 
-## Question 5: what should we do when an alert fires?
+## When an alert comes
 
-An alert is a question, not an answer. Huyen notes that the hard part of feature monitoring is deciding which shifts are critical and which are not. Follow a fixed order so that the cheap explanations go first.
+Go through the cheap explanations first:
 
-1. **Is it a pipeline bug?** Check coverage, units, and renamed fields. A bug is fixed by repairing the pipeline. A retrain on broken data bakes the bug into the model.
-2. **Is it a real change in the world?** Compare with the calendar: a festival, a sale, a launch, a marketing push. If the change is temporary, retraining on it may hurt.
-3. **Does it hurt the outcome?** Check the label-based metric, with the delay in mind. Many shifts in inputs do no harm. Do not retrain on every alert.
-4. **If it hurts and it is lasting:** retrain on fresh data, test the new model online (the [A/B Testing Models](/learn/ai/e1-classic-ml/ab-testing-models/) lesson covers how), and release it by the usual ladder.
-5. **If it hurts and no retrain helps:** the problem may be concept drift. The inputs no longer carry the signal. New features or fresh labels are the fix, not more of the same data.
-
-Keep a log of every alert and what it turned out to be. Over a few months this tells you which monitors are noisy and which ones caught real harm. It is also the data you need to set thresholds.
-
-## The naive way: a calendar and one number
-
-The naive design has two parts. Retrain on a fixed day each month, because that is what the team does. Watch one dashboard: the average model score, or the online metric. Both parts fail.
-
-A calendar ignores the real aging rate. The model may be fine in week 3 and broken in week 2. The average score hides a feature that went to zero, because a model with a missing feature can still produce plausible scores. The online metric lags, and it blends many causes together. When it finally moves, the team cannot tell if the cause is the model, the data, or the season.
-
-## The real fix: layers, a measured curve, and a trigger
-
-Put the pieces together. The design has three layers of check and two ways to start a retrain.
-
-| Layer | What it watches | Needs labels? | Speed | Catches |
-|---|---|---|---|---|
-| Data health | Coverage, ranges, freshness of each feature | No | Minutes | Pipeline bugs and silent failures |
-| Shape | Feature and prediction histograms against the training window | No | Hours | Input and label drift |
-| Outcome | Accuracy or business metric on labeled data | Yes | Days to weeks | Concept drift and real harm |
-
-The two ways to start a retrain are a **schedule** from the measured curve, and a **trigger** from an alert on the outcome layer. The schedule is the default. The trigger is the safety net. Neither fires without the checks of Question 5.
-
-A note on cost. Monitoring each feature and the output costs little: a histogram per feature per window is small data. Store the training-time histogram with the model version, so any live window can be compared to the exact data that model saw. That is the same discipline as storing the feature definitions in the [Features and Feature Stores](/learn/ai/e1-classic-ml/features-store/) lesson.
-
-## What experienced teams know
-
-1. **Silent failure is the default.** The Rules of ML warn that decay is gradual and stale tables can sit for months, with a refresh alone giving "a boost of 2% in install rate" on Play ([Rules of ML](https://developers.google.com/machine-learning/guides/rules-of-ml)). Assume your model is aging until a monitor says otherwise.
-2. **Know the freshness need per model.** Search at Google Play can suffer within a month without an update, and ad systems update daily ([Rules of ML](https://developers.google.com/machine-learning/guides/rules-of-ml)). Write the freshness need down next to each model.
-3. **Coverage is the cheapest alert.** The Rules of ML example of a feature falling from 90% to 60% populated is the typical silent failure ([Rules of ML](https://developers.google.com/machine-learning/guides/rules-of-ml)). A coverage alert needs no labels and no statistics.
-4. **Summary statistics are not enough.** Mean and variance are "a good start, but ... far from sufficient", and KS tests can give "too many false positive alerts" ([Huyen](https://huyenchip.com/2022/02/07/data-distribution-shifts-and-monitoring.html)). Compare shapes, and set alert lines from your own history.
-5. **Most retrain schedules are gut feel.** Huyen reports that many companies set the frequency "based on gut feelings instead of experimental data". Measure the decay curve and write down the slope ([Huyen](https://huyenchip.com/2022/02/07/data-distribution-shifts-and-monitoring.html)).
-6. **Non-stationary data is the reason to go faster.** The Monolith paper says "the underlying distribution of user data is non-stationary", and it reports metrics that fluctuate "across different days due to concept-drift" ([Liu and others, Monolith](https://arxiv.org/html/2209.07663v2)). The [Online and Continual Learning](/learn/ai/e1-classic-ml/online-learning/) lesson builds on this.
+1. **Is it a bug?** Check coverage, units, renamed fields. Repair the pipeline. If you train on broken data, the bug becomes part of the model.
+2. **Is it an event?** A festival or a sale ends by itself. Training on it can make the model worse next week.
+3. **Does it hurt?** Many changes in the inputs do no harm.
+4. **It hurts, and it stays:** train on fresh data and release the model with a [live test](/learn/ai/e1-classic-ml/ab-testing-models/).
+5. **New training does not help:** this is probably concept drift. The old inputs do not carry the answer any more. Look for new ones.
 
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
+| Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Fixed calendar retrain | Simple, predictable release work | Wrong rate for the real decay | Only as a first step, until you measure |
-| Schedule from a measured curve | Retrain only as often as needed | You must build a backtest and re-measure | Most models with delayed labels |
-| Alert-triggered retrain | Fast response to a sudden change | Noisy alerts cause needless retrains | As a safety net beside a schedule |
-| Tight shape alerts | Early warning without labels | False alarms from harmless shifts | High-stakes models with long label delay |
-| Loose shape alerts | Few false alarms | Late warning | Models that age slowly and are cheap to be wrong |
-| Retrain on the newest data only | Matches today's world | Forgets rare past events | Fast-changing products |
-| Retrain on a long window | Keeps rare cases | Dilutes recent change | Stable products with seasonal cycles |
+| Fixed calendar | Simple | Too early or too late | The first weeks |
+| Schedule from the measured line | Trains when it is needed | You must measure again sometimes | Most models |
+| Training after an alert | Fast after a sudden change | False alarms cost work | Together with a schedule |
+| Only the newest data | Fits today | Forgets rare events | Fast products |
+| A long period of data | Knows rare events and seasons | Slow to notice change | Stable products |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "A model ages because its training data was a snapshot. I monitor in layers. Data health first, meaning coverage and ranges per feature. Then shape, meaning feature and score histograms against the training window. Then outcome, when labels arrive. I set the retrain schedule from a measured decay curve: gap to the quality floor divided by the weekly slope, with a margin. An alert goes through a fixed triage: pipeline bug, then calendar event, then real harm." This shows monitoring design and cost sense.
+Say: "I watch in layers: coverage of each feature, then the spread of inputs and scores, then results when labels arrive. I freeze an old model, score it on later weeks, and take the training schedule from that line. After an alert, I check for a bug first, then for an event, then for real damage."
 </Callout>
 
 <Callout type="mistake">
-Do not say "I will retrain monthly" with no reason, and do not say "I will monitor accuracy" when the labels arrive in six weeks. Do not retrain on every drift alert: many shifts do no harm, and retraining on a bug bakes the bug into the next model.
+Do not train again after each alert. If the cause is a bug, the new model learns the bug.
 </Callout>
 
 ## Check yourself
@@ -256,6 +198,5 @@ Do not say "I will retrain monthly" with no reason, and do not say "I will monit
 
 ## Further reading
 
-- [Google: Rules of Machine Learning](https://developers.google.com/machine-learning/guides/rules-of-ml). Rules 8, 10, and 37 are the source of the freshness, silent-failure, and next-day checks used here.
+- [Google: Rules of Machine Learning](https://developers.google.com/machine-learning/guides/rules-of-ml): the table that nobody updated, and silent failures
 - [Chip Huyen: Data distribution shifts and monitoring](https://huyenchip.com/2022/02/07/data-distribution-shifts-and-monitoring.html)
-- [Liu and others: Monolith, real-time recommendation with collisionless embedding tables](https://arxiv.org/html/2209.07663v2). Read the introduction on non-stationary data.

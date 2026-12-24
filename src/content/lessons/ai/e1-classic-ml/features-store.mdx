@@ -1,5 +1,5 @@
 ---
-summary: 'A feature is an input computed from raw data. Training reads history from an offline store. Serving reads the newest value from a fast online store. One shared definition feeds both, and a point-in-time join keeps the future out of training rows.'
+summary: 'A model is trained on "9 orders in the last 7 days" and gets "6" in production, because two teams count differently. No error appears. Write each input once, keep a history for training and the newest value for serving, log what the model really received, and never let training see the future.'
 requires: ['ai/e1-classic-ml/data-labels', '05-caching/cache-strategies']
 ---
 
@@ -7,147 +7,122 @@ import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
+import AiE1SkewPipes from '../../../../components/anim/lessons/AiE1SkewPipes.tsx';
 import AiE1FeaturePipeline from '../../../../components/anim/lessons/AiE1FeaturePipeline.tsx';
 import AiE1PointInTime from '../../../../components/anim/lessons/AiE1PointInTime.tsx';
 
 ## The problem
 
-A data scientist builds a fraud model. One of her best inputs is "how many payments this card made in the last 7 days". She writes a query on the data warehouse, trains the model, and gets a good score.
+A food delivery company offers "pay in cash at the door". Some people order and then refuse to pay. A model predicts this risk. One of its best inputs is "orders in the last 7 days".
 
-Then the engineer who must serve the model asks: "Where do I get that number at checkout, in 20 milliseconds?" The warehouse query takes minutes. He writes a second version of the calculation in the payments service. It is slightly different: it counts refunds, and the window ends at a different hour.
+A data scientist writes a query for it in the data warehouse and trains the model. The test looks good.
 
-Now there are two definitions of one input. The model was trained on one and runs on the other. Its live score is worse than the test score, and nobody knows why. The [Training-Serving Skew](/learn/ai/e1-classic-ml/training-serving-skew/) lesson is about that failure. This lesson is about the system that prevents it.
+Then a backend engineer needs the same number at checkout, in 20 milliseconds. The query takes minutes. So the engineer writes a counter in the service. The counter counts only delivered orders. The query counted all orders, also the canceled ones.
 
-Some terms first. A **feature** is one input value the model reads, computed from raw data. Raw data is "a list of payments". A feature is "payments in the last 7 days for card X". The **feature vector** is the list of all features for one example. The model sees only features. It never sees the raw data.
+For the same customer, training saw 9. Production sends 6. Six is a valid number, so nothing fails. The model is just worse than in the test, and nobody knows why.
 
-This lesson answers five questions:
+## Two worlds, two values
 
-1. Why do features need their own system?
-2. What are the offline and online stores?
-3. How does one definition feed both?
-4. What is a point-in-time join, and what does it stop?
-5. When is a feature store worth it?
+A **feature** is one input of a model, computed from raw data. The raw data is a list of orders. The feature is "orders in the last 7 days".
 
-## Why features need their own system
+**Training-serving skew** means that the model gets other values in production than in training. It is a **silent failure**: each value looks fine.
 
-Without a plan, every team writes its own feature code. Four problems show up.
+<AiE1SkewPipes client:visible />
 
-**Duplicate work.** Ten teams each compute "payments in 7 days" in their own way. Each pays for the compute and storage.
+Why does the test not find it? The test rows come from the same query as the training rows. They also say 9. The code of the service is never part of the test.
 
-**Two code paths.** One path builds features for training (a big batch job). Another builds them for serving (a service). They drift apart, as the story shows.
+Skew has three sources:
 
-**Slow serving.** A model call at checkout cannot run a heavy query. The numbers must already be computed and ready to read.
+1. **Different code.** Two versions of one rule. One rounds, the other cuts. One day ends at midnight in London, the other at midnight in Delhi.
+2. **The data moved on.** The model learned the kitchen's preparation time in a quiet month. Now there is a festival.
+3. **The table was overwritten.** Restaurant ratings are updated each night. You attach today's rating to an order from March. In March, nobody knew it.
 
-**Leaky history.** When you rebuild features for old training rows, it is easy to use data that did not exist at that time. We cover this below.
+"Be careful and write both the same way" works on the first day. After a year, three people have changed each side. And training more often does not help, because it learns from the same wrong values.
 
-A **feature store** is a system that fixes these: it keeps feature definitions in one place, computes the values, stores them for both training and serving, and hands them to whoever asks by name.
+## Write it once, store it twice
 
-Uber's Michelangelo platform is a well-known example. Its engineering post describes "a centralized Feature Store in which teams around Uber can create and manage canonical features", with "approximately 10,000 features in Feature Store" ([Uber](https://www.uber.com/en-US/blog/michelangelo-machine-learning-platform/)). Teams share them: one team writes a feature, and the others pick it by name.
+The first source goes away if there is only **one definition** of each feature, and both sides run it. That can be a shared library or a small language for features. The rule matters more than the tool.
 
-## Two stores for two jobs
+But training and serving need different storage:
 
-Training and serving want opposite things.
+- **Training** reads very much data, and it can wait. It needs the full history, with a time for each value. This is the **offline store**: large and cheap.
+- **Serving** reads the values for one customer, thousands of times each second, in milliseconds. It needs only the newest value. This is the **online store**: a fast key-value database.
 
-**Training** reads a lot of data, once, and does not mind waiting. It needs the full history, with a timestamp on each value, so it can rebuild what was known at any past moment. Cheap, large storage is right. This is the **offline store**.
-
-**Serving** reads one small record, many times a second, and must answer in milliseconds. It needs only the newest value for one key, such as one card or one user. A fast key-value store is right. This is the **online store**. The key is the **entity**: the thing the features describe, such as a user, a card, or a video.
-
-The Uber post draws the line this way: "Models that are deployed online cannot access data stored in HDFS", so the "features needed for online models" are "precomputed and stored in Cassandra". HDFS is the big, cheap file system used in Hadoop for batch work. Cassandra is a database built for fast reads and writes by key (see [Cassandra](/learn/backend/08-technologies/cassandra/)). So the offline side is big and slow to read, and the online side is small and quick.
-
-<CrossTrackLink id="05-caching/cache-strategies">
-The online store behaves like a cache in front of a slow source. A value is computed ahead of time, written under a key, and read at request time. The same questions apply: how stale can a value be, who writes it, and what happens on a miss. That lesson covers the patterns. Here the "source" is the feature computation, and the "cache" holds the newest value per key.
-</CrossTrackLink>
-
-The cache link helps with a common question. What happens when the online store has no value for a key, for example a new user? The model server must have a plan: use a default, mark the feature as missing, or fall back to a simpler model. Decide this on purpose. A silent wrong default is a common source of quiet quality loss.
-
-## How values get into the stores
-
-There are two ways to compute a feature, and most systems use both.
-
-**Batch.** A job runs on a schedule, such as hourly or nightly. It reads the full history and computes features for everyone. It is simple, cheap, and good for slow-changing facts such as "average basket over 90 days". The Uber post says they "conduct bulk precomputing and loading historical features from HDFS into Cassandra on a regular basis". The price is staleness: a value is as old as the last run.
-
-**Stream.** A **stream processor** (a program that reads a never-ending flow of events and updates results as each event arrives) keeps a feature fresh. For "payments in the last 7 days", each new payment updates the count at once. Uber says it uses "Samza-based streaming compute jobs to generate aggregate features at low latency". The price is more moving parts and more to monitor.
-
-The rule of thumb is to match freshness to the feature. A feature about a user's taste for the last year can be batch. A feature about the last five minutes must be stream. The more fresh you need it, the more you pay.
-
-Step through the diagram. Watch where each store sits, and what feeds it.
+A **feature store** is the system that keeps the definitions, fills both stores, and gives the values to whoever asks by name.
 
 <AiE1FeaturePipeline client:visible />
 
-## One definition for both paths
+The values are computed in one of two ways:
 
-The second problem was two code paths. The fix is one definition that both paths run.
+- **In a batch**, each hour or night. Simple and cheap, but the value is as old as the last run. Good for "average basket in 90 days".
+- **From a stream.** Each new event changes the value at once. More parts to run. Needed for "payments in the last five minutes".
 
-Michelangelo's answer was a small language. The post says it uses "a DSL (domain specific language) that modelers use to select, transform, and combine the features". A **DSL** is a tiny language built for one job, here "pick these features and combine them". It adds that "the same expressions are applied at training time and at prediction time", and that "this system guarantees that the same data and batch pipeline is used for both training and serving".
+<CrossTrackLink id="05-caching/cache-strategies">
+The online store is like a cache that is filled in advance. So the same questions come up: how old may a value be, and what happens if there is none?
+</CrossTrackLink>
 
-Do not read this as "everyone must use a DSL". The lesson to take is the principle: write the feature logic once, in a form that both paths can run, and test that the two outputs match. Some teams use a shared code library. Others use a feature store product that defines features in code and runs them for both stores. The tool matters less than the rule.
+A new customer has no value in the online store. Decide what then happens: use a planned default, or mark the value as missing, and log it. A made-up value that nobody sees is one more silent failure.
 
-Think of a recipe card in a shared kitchen. If every cook writes their own version, the dish tastes different each night. A single card on the wall, followed by every cook, gives the same dish.
+## Do not show the future
 
-The idea has an official place in the Rules of ML. One of its rules says to "re-use code between your training pipeline and your serving pipeline whenever possible". The [Training-Serving Skew](/learn/ai/e1-classic-ml/training-serving-skew/) lesson goes through that rule and the related ones in detail.
+For training you need a table: one row for each past order, with the features **as they were at that moment**.
 
-## The point-in-time join
+The simple way takes the newest value for each customer. A payment happened on day 8. The complaint came on day 9. If the feature "complaints of this customer" is read today, it says 1. The model learns that a complaint means fraud. In the test it looks perfect. In production, the complaint does not exist yet when the payment arrives.
 
-Now the hardest idea in this lesson, and the one that hides the most bugs.
-
-To train, you need a table: one row per past event, with the features as they were at that moment, and the label. Say a payment happened on day 8. You need "disputes against this user" as known on day 8, not as known today.
-
-The simple way is to join the events with the feature table on the user key and take the newest value. That value was computed later than day 8. It may contain facts from after the payment. The model sees something it would not have seen in production. This is **leakage**, and it makes offline scores look great and live scores poor.
-
-A **point-in-time join** fixes this. For each training row with a timestamp, it picks the latest feature value known on or before that timestamp. Feast, an open-source feature store, describes it as the ability "to reproduce the state of features at a specific point in the past". For each row it scans backward from that row's timestamp. Feast adds a detail: by default, a join only limits the event time of the value, so a value backfilled or corrected afterward can still appear. Its option to filter by when a value was created exists, in its words, "to keep backfilled values from leaking into training data" ([Feast docs](https://docs.feast.dev/getting-started/concepts/point-in-time-joins)). That is why a feature store keeps timestamps: without them you cannot rebuild the past.
-
-Use the toggle below. The table is tiny and made up. User A's fraud is on day 8, and the dispute is opened on day 9.
+A **point-in-time join** takes, for each row, the last value that was known at that time. This is why each stored value needs its time.
 
 <AiE1PointInTime client:visible />
 
-With the plain join, a rule that says "any dispute means fraud" looks perfect. That is the leak: the dispute is a result of the fraud. With the point-in-time join, the feature is 0 at the time of the payment, and the rule misses the fraud. The second result is the honest one. It tells you the feature alone cannot find this fraud at payment time.
+With the correct join, the feature is worse. That is the honest result. If a new feature looks too good to be true, first ask whether it comes from after the event.
 
-A leaked feature is the most dangerous kind, because it makes the model look better. Nobody investigates a good score. If a feature looks too good to be true, check if it uses information from after the event.
+## Log what the model received
 
-## When a feature store is worth it
+The strongest protection is simple. When the model answers, write down the exact values that it got, with the ID of the request. Later, when the result is known, join it to this row. Then train on these rows.
 
-Do you need one? Not always. The cost is real: a store to run, definitions to govern, jobs to keep healthy.
+Now training and production are the same values, because they are the same rows. All three sources are gone.
 
-A feature store pays off when:
+It has a price:
 
-- **Many models share features.** Michelangelo had about 10,000 shared features. Sharing is where the saving is.
-- **You serve online with tight latency.** You must have precomputed values ready to read.
-- **Skew has bitten you.** You have seen the training-serving mismatch and need one source of truth.
-- **History matters.** You need correct point-in-time training data for features that change.
+- **Storage.** Each request adds a row. Write it over a queue, so that the checkout does not wait.
+- **A new feature has no past.** You wait, or compute the old values and accept some skew.
+- **Only what was scored is there.** This is the selection bias from [Data and Labels](/learn/ai/e1-classic-ml/data-labels/).
 
-It is probably too much when you have one model, a nightly batch score, and no online serving. A table in a warehouse is enough. Huyen's book lists the feature store as one of three essential ML platform tool categories next to deployment and model store, but a small team can start with a shared library and a key-value table ([chapter 10 summary](https://github.com/chiphuyen/dmls-book/blob/main/summary.md)).
+If you cannot log everything, log a small share. That is enough to check.
 
-A last point on size. The online store holds one value per feature per entity, so its size is a plan for memory, not a surprise. Estimate the number of entities times the number of features times the bytes per value, and then add room for keys and replicas. You do this once at design time. It tells you if the online store fits on a few nodes or needs a cluster.
+## Find skew when it comes back
+
+A later change can break it again. So measure. A usual score for a model is the **AUC**: the chance that it gives a bad case a higher score than a good one. 0.5 is a coin flip, and 1 is perfect. Compare it at three places:
+
+| Compare | A large gap means |
+|---|---|
+| Training rows and test rows | The model learned its rows by heart |
+| Test rows and the next day | Some features get old quickly |
+| The next day and live requests | Most likely an error in the pipeline |
+
+The last gap should be almost zero. The same example must get the same score in both worlds. If it does not, take some logged requests, compute each feature again offline, and compare. The feature that differs is the one to fix.
+
+## Do you need a feature store?
+
+Not for one model that runs each night. A table in the warehouse is enough. It pays off when many models share features, when answers must come in milliseconds, or when skew has already hurt you. Uber's platform had about 10,000 shared features. For a small team, a shared library and one key-value table are a good start.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Batch features | Simple, cheap, easy to backfill | Stale until the next run | Features change slowly |
-| Stream features | Fresh within seconds | More moving parts to run and monitor | Features about recent events |
-| Separate code per path | Each path is easy to write | Two definitions drift apart | Prototypes only |
-| One shared definition | Same value in training and serving | Upfront tooling and governance | Online serving of important models |
-| Point-in-time join | Honest training data | Needs timestamps and more storage | Features that change over time |
-| Feature store | Reuse, shared definitions, serving | Another system to run | Many models or online serving |
-| Warehouse table only | No new system | No low-latency serving | One model, batch scoring |
-
-## What experienced teams know
-
-1. **Share features, not code copies.** Uber's [Michelangelo post](https://www.uber.com/en-US/blog/michelangelo-machine-learning-platform/) reports about 10,000 shared features in one store. Teams create canonical features once and reuse them.
-2. **The online store is not the offline store.** The same post says online models cannot read HDFS, so features are precomputed into Cassandra. Plan two stores on purpose.
-3. **Apply the same expressions twice.** Michelangelo's DSL applies the same expressions at training and prediction time. The [Rules of ML](https://developers.google.com/machine-learning/guides/rules-of-ml) say to reuse code between training and serving whenever possible.
-4. **Keep timestamps.** [Feast](https://docs.feast.dev/getting-started/concepts/point-in-time-joins) rebuilds past feature state by scanning back from each row's timestamp. Without a timestamp you cannot do it.
-5. **Check for backfills.** The same page warns that backfilled or corrected values can leak into training data unless you filter by creation time.
-6. **Watch coverage.** The Rules of ML ask how many examples a feature covers. A feature that is missing for many online requests will behave differently from training.
+| Separate code for each side | Quick to write | They drift apart | Only for a trial |
+| One definition | The same value everywhere | Shared tools and one owner | Any important online model |
+| Log and train on the log | No skew for these rows | Storage, and new features must wait | Most online models |
+| Batch values | Simple, cheap | Old until the next run | Slow facts |
+| Stream values | Fresh | More to run and watch | The last minutes matter |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "I would define each feature once and run that definition for both paths. A batch job fills the offline store with full history and timestamps, for training. A stream job keeps the online store at the newest value per key, for serving by key lookup in milliseconds. Training rows use a point-in-time join, so a row only sees values known at its timestamp." That names two stores, one definition, and the leak.
+Say: "Each feature has one definition, which fills an offline store with history for training and an online store with the newest values for serving. Training rows use only values that were known at that time. The service logs the features that it used, and I compare them with an offline computation to find skew."
 </Callout>
 
 <Callout type="mistake">
-Do not say "we put features in a database" and stop. Do not join on the key alone when building training data. And do not let the training job and the serving service each compute the feature in their own way. If a feature makes the offline score jump, check first if it uses data from after the event.
+Do not say "the offline score was high, so the model is good". That test never touched the code that runs in production.
 </Callout>
 
 ## Check yourself
@@ -189,20 +164,25 @@ Do not say "we put features in a database" and stop. Do not join on the key alon
       explain: 'A miss is normal for new entities, so decide the behavior up front and log it. An unrecorded made-up value hides a quiet quality problem, and waiting breaks the latency budget.',
     },
     {
-      q: 'Which sign most strongly says a team should adopt a feature store?',
-      options: [
-        'One model runs nightly and writes its scores to a plain table',
-        'The team has a small dataset and has no online serving at all',
-        'Features are computed once a year from a single spreadsheet',
-        'Several online models disagree on how a feature is computed',
-      ],
-      answer: 3,
-      explain: 'Shared features and mismatched definitions are what a store fixes. A nightly batch with no online serving can read a warehouse table, so the cost of a store is not justified there.',
+      q: 'Why can the usual offline evaluation not catch a bug that lives only in the serving code?',
+      options: ['Offline evaluation is too slow to run on production data', 'The holdout never runs the serving code', 'The metric AUC ignores the values of the features', 'Serving code is always correct, so no test is needed'],
+      answer: 1,
+      explain: 'The holdout is built by the same pipeline as the training rows, so it never runs the serving code. Speed is not the issue, and AUC does depend on features. Serving code can be wrong like any other code.',
+    },
+    {
+      q: 'You log the exact features your service used for each request and train on those logged rows. Which source of skew does this remove for those rows?',
+      options: ['Overfitting, because logged rows are more varied', 'Label delay, because outcomes arrive at once', 'Differences between the two code paths', 'Drift in user behaviour over the following months'],
+      answer: 2,
+      explain: 'The training row is then the same row the model saw live, so there is no second pipeline to differ. Logging does not change overfitting or label delay, and user behaviour still drifts.',
+    },
+    {
+      q: 'The gap between next-day performance and live performance is wide, but the gaps before it are small. What does this most likely point at?',
+      options: ['The model memorised the training rows', 'A pipeline or data error on the live path', 'A normal effect that needs no action', 'A feature that ages quickly over a few days'],
+      answer: 1,
+      explain: 'The same example should score the same offline and live, so a wide last gap suggests an engineering error. Memorising shows in the first gap, and fast-ageing features show in the second gap.',
     },
   ]}
 />
-
-The next drill uses offline AUC. AUC is the area under the ROC curve: one number for how well a classifier ranks positives above negatives.
 
 <Diagnose
   client:visible
@@ -236,8 +216,51 @@ The next drill uses offline AUC. AUC is the area under the ROC curve: one number
   ]}
 />
 
+<Diagnose
+  client:visible
+  id="e1-skew-live-auc-gap"
+  title="Offline AUC high, live AUC poor"
+  scenario="A restaurant-ranking model is live for a week. The team logs the features the service used and scores the model on outcomes. Numbers are illustrative."
+  facts={[
+    'AUC on training data:   0.88',
+    'AUC on holdout data:    0.86',
+    'AUC on next-day data:   0.85',
+    'AUC on live serving:    0.74',
+    '',
+    'feature          logged median   offline recompute median',
+    'prep_time_min    31              24',
+    'rating_30d       4.2             4.2',
+    'orders_7d        6.0             6.0',
+  ]}
+  steps={[
+    {
+      prompt: 'Which gap is wide, and what kind of problem does it suggest?',
+      options: [
+        'Train to holdout: the model memorised its training rows',
+        'Holdout to next day: some features age fast',
+        'Next day to live: an error in the pipelines or the data',
+        'None: a small drop from offline to live is normal',
+      ],
+      answer: 2,
+      explain: 'The first two gaps are small, which is normal. The large drop appears only when the model meets live requests. The same example should score the same, so look for an engineering error.',
+    },
+    {
+      context: 'You compare, for the same requests, the feature values the service logged with values recomputed offline. Only one feature disagrees.',
+      prompt: 'What do you do first?',
+      options: [
+        'Retrain the model on more data and compare again',
+        'Lower the decision threshold, so more requests pass',
+        'Trace how prep_time_min is computed on each path and make them one definition',
+        'Drop the three features and retrain with a simpler model',
+      ],
+      answer: 2,
+      explain: 'The logged median is 31 and the recompute gives 24, so the two paths define prep time differently. Fix the definition, then retrain on logged values. More data or a simpler model leaves the mismatch in place. A new threshold hides it.',
+    },
+  ]}
+/>
+
 ## Further reading
 
-- [Uber, Meet Michelangelo](https://www.uber.com/en-US/blog/michelangelo-machine-learning-platform/): the shared feature store, DSL, and online and offline paths.
-- [Feast, Point-in-time joins](https://docs.feast.dev/getting-started/concepts/point-in-time-joins): how a feature store rebuilds past feature state.
-- [Google, Rules of Machine Learning](https://developers.google.com/machine-learning/guides/rules-of-ml): Rules 22 and 32 on feature coverage and shared code.
+- [Google: Rules of Machine Learning](https://developers.google.com/machine-learning/guides/rules-of-ml): the part on training-serving skew
+- [Uber: Meet Michelangelo](https://www.uber.com/en-US/blog/michelangelo-machine-learning-platform/): shared features, with two stores
+- [Feast: Point-in-time joins](https://docs.feast.dev/getting-started/concepts/point-in-time-joins)

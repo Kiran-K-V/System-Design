@@ -18,7 +18,7 @@ Update this table after every phase. A new session continues from the first phas
 | 2 | AI: Security and Guardrails, Operating AI in Production. Merges 4 and 5 | done 2026-12-23 |
 | 3 | Backend: merges 7 and 8, the three possible backend merges, case study split, trim Building Systems with AI and Shipping Changes Safely | done 2026-12-23 |
 | 4 | AI: Real Systems, Measuring Quality | done 2026-12-24 |
-| 5 | AI optional modules: Fine-tuning, Voice/Image/Video, Recommendations/Ads/Fraud, Training Large Models (merge 6), Inside an Inference Server | open |
+| 5 | AI optional modules: Fine-tuning, Voice/Image/Video, Recommendations/Ads/Fraud, Training Large Models (merge 6), Inside an Inference Server | done 2026-12-24 |
 | 6 | Final check of the whole site, both track homes, and the docs | open |
 
 ## Approved merges
@@ -174,3 +174,13 @@ print(n, 'links; broken:', {k: v[:2] for k, v in bad.items()})
 - **Six teardowns: 23,851 to about 6,500 words.** The "company claim" labels and the full number tables became one sentence at the top. Each teardown now teaches ideas to copy, and says when not to.
 - **Measuring Quality.** The nine evals lessons were already short, so only the lists of "what experienced teams know" went. The best points moved into the text. `prompt-optimization` and `reading-benchmarks` were rewritten.
 - Homes: what to drop when no GPUs are left in `chatgpt-assistant`, retry budget and token quotas in `llm-gateway`, hand-over by the cost of an error in `support-agent`, leaks between tenants in `agent-platform`, public benchmarks in `reading-benchmarks`, model retirement in `versioning`.
+
+### Phase 5
+
+- **Merge 6 done.** The URL `e2-training/failures-at-scale` stays. The training of Llama 3 is now its opening story and its worked example.
+- **`features-store` + `training-serving-skew`: merged** into `e1-classic-ml/features-store`. Both opened with the same failure and taught one definition, two code paths, and the join by time.
+- **`media-evals` + `video-evals`: kept both.** Much less than a third repeats. Video adds flicker, motion, and the choice of frames.
+- **Five optional modules: 137,792 to about 43,400 words.** Most lessons are now 900 to 1,300 words, below the target of 1,500 to 2,200. Tables of published numbers, vendor claims, and lists of "what experienced teams know" are gone. The mechanism, the failure story, the animations, and the trade-offs stay.
+- `data-parallel-zero` contained a pasted to-do list for animations, twice, in the middle of a section. It is gone from the lesson. The same list is in `ANIMATION_CHECKLIST.md`.
+- `gpu-autoscaling` lost its worked example with numbers, as the numbers policy asks. The steps of the plan stay.
+- Homes: goodput and the knee in `serving-engines`, preemption and shared blocks in `paged-attention`, chunked prefill in `continuous-batching`, the time between checkpoints in `mixed-precision-checkpoints`, hot experts in `parallelism-moe`.

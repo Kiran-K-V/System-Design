@@ -1,5 +1,5 @@
 ---
-summary: 'Fine-tuning on examples shows a model what to say. Preference tuning shows it which of two answers is better. DPO does this with a simple loss on chosen and rejected pairs, lets the model act as its own reward model, and needs guards against length bias and a falling chosen answer.'
+summary: 'It is easier to say which of two answers is better than to write the perfect one. Preference tuning trains a model on such pairs. DPO does it in one step, with a frozen copy of the model as a leash. The main danger is that the model learns "longer is better".'
 requires: ['ai/a11-finetuning/sft-lora', 'ai/a8-evals/feedback-flywheel']
 ---
 
@@ -10,165 +10,87 @@ import Ai11PrefPipe from '../../../../components/anim/lessons/Ai11PrefPipe.tsx';
 
 ## The problem
 
-Your support assistant gets this question: "Can I get a refund for a flight I booked 30 hours ago?" Two answers come back. Both are correct. The first is 4 lines, starts with the policy, and gives one next step. The second is 14 lines, apologizes twice, and hides the policy in the third paragraph.
+A customer asks: "Can I get a refund for a flight that I booked 30 hours ago?" The model can write two answers. Both are correct.
 
-Your team knows which one it wants. But try to write the perfect answer for every possible question. That is the job of supervised fine-tuning (SFT), which the previous lesson covered: you show the model one ideal answer per prompt, and it learns to imitate. Writing 5,000 ideal answers is slow and expensive. Looking at two answers and saying "the first one is better" takes seconds, and it is a more reliable judgment than writing from a blank page.
+- The first has 4 lines. It starts with the rule and gives one next step.
+- The second has 14 lines. It says sorry twice and hides the rule in the third paragraph.
 
-This lesson answers four questions, and the last one is where most teams get hurt:
+Everybody on the team prefers the first one. But [supervised fine-tuning](/learn/ai/a11-finetuning/sft-lora/) needs a perfect answer for each question, and writing 5,000 of them takes months. Saying "the first is better" takes seconds. Can a model learn from that?
 
-1. How does a model put a number on an answer?
-2. Where do "this one is better" labels come from?
-3. How can a model learn from them?
-4. What goes wrong when it does?
+## The data: pairs
 
-The method at the center is called **preference tuning**. Its best-known recipe is **DPO**. By the end you will know how DPO works, why it still needs a safety check on answer length, and when you should skip it.
+A **preference pair** has a prompt, a **chosen** answer, and a **rejected** answer. It is like an eye test: "Which is clearer, one or two?" You can answer, even if you cannot make a lens.
 
-## Question 1: how does a model put a number on an answer?
+Pairs come from three places:
 
-A language model writes one **token** at a time. A token is a small piece of text, often a word or part of a word. At each step the model gives every possible next token a **probability**: a number from 0 to 1, like a weather forecast. "70% chance of rain" is a probability of 0.7.
+- **Your product.** A user edits a draft. The edited text is chosen, and the draft is rejected.
+- **A strong model as a judge.** It is cheap and fast. But it has its own habits, as you will see.
+- **Two models.** Each writes an answer, and a judge picks one.
 
-The model then picks a token, usually a likely one, and repeats. So an answer is a chain of picks. The probability of the whole answer is every pick's probability multiplied together. Each pick is below 1, so a long answer has a tiny probability, far too small for a computer to handle well. So everyone uses the **logarithm** (log) instead. A log turns multiplying into adding. The picture is sound: engineers add decibels instead of multiplying power ratios.
+## Two ways that do not quite work
 
-So the model adds up one log per token instead. Read it like this: **the log-probability of an answer is always zero or below. The closer to zero, the more likely the answer.** An answer at -10 is more likely than one at -12, because it sits closer to zero.
+**Train only on the chosen answers.** This is simple, and it is a fair first try. But it throws away half of the information. The model never learns what it should **not** do, so the answer with 14 lines stays likely.
 
-Why does this matter here? Because it lets us ask a precise question about training: did this answer become more likely or less likely? We will subtract one log-probability from another to find out.
+**Train a judge, then train against it.** This is **RLHF**, reinforcement learning from human feedback. One model learns to give a score to an answer: the **reward model**. The main model writes answers and is moved toward higher scores. It works very well. But it needs several models at once, and the training is often unstable.
 
-## Question 2: where do "this one is better" labels come from?
+## DPO: one step, and a leash
 
-A **preference pair** has three parts: a prompt, a **chosen** answer (the better one), and a **rejected** answer (the worse one). Think of an eye exam. "Which is clearer, one or two?" You can answer even if you could never grind a lens yourself. That is the whole idea: judging is easier than creating.
+**DPO**, direct preference optimization, learns from the pairs directly. It needs three ideas.
 
-Where do pairs come from?
+**1. How likely is an answer?** A model gives each next word a probability. Together they tell how likely the whole answer is. So you can ask of any answer: did training make it more likely or less?
 
-- **Your own product signals.** A user edits your draft: the edited text is chosen, your original is rejected. A user hits "regenerate" and accepts the second try: the second is chosen. The [Feedback Flywheel](/learn/ai/a8-evals/feedback-flywheel/) lesson shows how to collect these signals safely.
-- **A stronger model as the judge.** The UltraFeedback project asked GPT-4 to rate answers and produced over 1 million pieces of feedback on 250,000 conversations. Separately, the Zephyr project tuned a 7-billion-parameter model on answers ranked by a teacher model, with no human labels. On the MT-Bench chat test it surpassed Llama2-Chat-70B, a model ten times larger.
-- **Comparing two models.** Generate one answer from your model and one from a rival, then let a judge pick. The open Tulu 3 recipe from the Allen Institute for AI used a mix of 354,192 such preference examples.
+**2. A frozen copy.** Before training, copy the model and freeze the copy. This is the **reference**. DPO always asks how much an answer changed **compared with the reference**. Without this leash, the model could run after a few pleasing phrases and forget how to write normal text.
 
-A judge model costs real money, but little. Each pair is one prompt and two answers in, and a short verdict out. Even a large set of pairs costs far less than the human hours that SFT answers would take. But there is a catch about who may train on a model's outputs, covered in the [Distillation and Training Data](/learn/ai/a11-finetuning/distillation-data/) lesson.
+**3. Move the two apart.** For each pair, the chosen answer should gain more than the rejected one. If the model already ranks the pair correctly, the push is weak. If it has them the wrong way round, the push is strong. A number called **beta** sets how strict the leash is.
 
-## Question 3: how could a model learn from "better"?
+So there is no separate reward model. The model does that job itself.
 
-We need a way to turn "this answer is better" into a push on the model. The classic route has two steps.
-
-First, train a second model, the **reward model**. It reads a prompt and an answer and outputs one number, the **reward**: a score for how much people would like that answer. Think of a judge who has studied thousands of your pairs and learned your taste. Its training data is the preference pairs.
-
-Second, train the main model against that judge. The main model is called the **policy**, because it is the part that decides what to say, like a player following a strategy. The policy writes answers, the reward model scores them, and a method called reinforcement learning nudges the policy toward higher scores. A leash keeps the policy near its starting point, so it does not drift into nonsense just to please the judge. This whole recipe is **RLHF**: reinforcement learning from human feedback.
-
-RLHF works. OpenAI's InstructGPT paper reported that humans preferred the outputs of a 1.3-billion-parameter model tuned this way over those of the 175-billion-parameter GPT-3, a model 100 times larger. But RLHF has many moving parts: the policy, a copy that serves as the leash, the reward model, and extra machinery for the reinforcement step. The authors of DPO describe it as "a complex and often unstable procedure".
-
-## The naive way: fine-tune on the chosen answers only
-
-The simple alternative is to throw away the rejected answers and run SFT on the chosen ones. This is a fair first try. It is cheap and uses tools you already have. Many teams should run it before anything fancier.
-
-It leaves information on the table. A rejected answer says which way **not** to move. It is like learning to cook from only the dishes people loved, never the ones sent back. SFT also only raises the probability of the chosen text. It never pushes down the probability of the bad text, so the model can still produce it. So the 14-line answer from the start of this lesson, the one that apologizes twice, stays likely.
-
-We want a method that uses both halves of the pair, with fewer moving parts than RLHF.
-
-## The real fix: DPO
-
-**DPO** (direct preference optimization) trains the policy straight from preference pairs, in one stage, with one extra frozen copy of the model. It builds on three ideas.
-
-### Idea 1: keep a frozen copy as a reference
-
-Before training, make a copy of the SFT model and freeze it. Call it the **reference**. It never changes.
-
-Picture a leash on a dog, or the ghost car in a racing game that replays your last best lap. Each training step measures the policy against the reference, not against zero. Why does it exist? Without it, the model could shove probability onto a few pleasing phrases and forget how to write fluent English. The reference keeps changes small and measurable.
-
-The cost: you must run the reference model on every answer once. That is one extra forward pass, and it can be done ahead of time and saved.
-
-### Idea 2: measure change with a log-ratio
-
-For any answer, we can compute its log-probability under the policy and under the reference. Subtract the two. The result is the **log-ratio**: how much more or less likely training made this answer.
-
-Example: after some training, the policy scores an answer closer to zero than the reference did. The log-ratio is positive, and the answer is now more likely. A log-ratio of 0 means nothing changed. A negative one means the answer got less likely.
-
-DPO computes one log-ratio for the chosen answer and one for the rejected answer.
-
-### Idea 3: reward the gap between the two log-ratios
-
-Here is the core trick. DPO wants the chosen answer's log-ratio to rise above the rejected answer's. The gap between them is the **margin**, scaled by a number called **beta** that sets how strict the leash is. DPO's authors use 0.1 as the default:
-
-margin = beta x (chosen log-ratio - rejected log-ratio)
-
-Then the **loss** turns the margin into a penalty. A loss is a number that training tries to push down. It is zero when the model is perfect and grows as the model gets worse. Think of golf: the lower the score, the better. DPO's loss takes the margin through a **sigmoid**, a curve that turns any number into a probability between 0 and 1 (0 maps to 0.5, large positive numbers map near 1). That output is "how likely does the model think chosen beats rejected". The penalty is minus the natural log of it:
-
-loss = -ln( sigmoid(margin) )
-
-Three cases show how it behaves. At a margin of zero the model is guessing, so the loss is middling. At a large positive margin the model prefers the chosen answer, and the loss is near zero. At a large negative margin the model prefers the wrong answer with confidence, and the loss is large.
-
-There is one more detail the DPO paper proves. The margin acts as a reward. The quantity beta x log-ratio plays the role of the reward-model score. So the policy **is** its own reward model, which is why the paper's title says "your language model is secretly a reward model". DPO does not remove the reward model from the maths. It folds it into the policy, so you never train a separate one. That is why it needs one stage, not two.
-
-The size of each update also depends on how wrong the model is right now. A pair the model already ranks correctly pulls weakly. A pair it ranks backward pulls hard.
-
-Notice that nothing here asks the model to write new text during training. DPO only re-scores answers already in the dataset. That makes it simple and stable. It also means the training data is fixed, which matters in the field notes.
-
-### Idea 4: where it sits in the pipeline, and what it costs
-
-DPO is a middle step. You start from an SFT model, because the reference must already write sensible answers. After DPO you check the result against held-out tests.
+You start from a model that already had supervised fine-tuning, because the reference must write sensible answers. Then you test on prompts that the training did not see.
 
 <Ai11PrefPipe />
 
-Training cost is modest. A preference set is small next to a pretraining corpus, and each pair needs one pass through the policy and one through the reference. On one good GPU (a chip that does many calculations at once), a run on a small model takes hours, not weeks. The labels cost more than the training.
+DPO writes no new text during training. It only looks at the pairs. That makes it simple and stable. It also means that it can only learn what is in the pairs.
 
-Open-source tools do it for you. The Hugging Face TRL (Transformer Reinforcement Learning) library has a `DPOTrainer` that also works with LoRA adapters. The managed route is shrinking: OpenAI's [deprecations page](https://developers.openai.com/api/docs/deprecations) says that since May 7, 2026 organizations that had never run fine-tuning cannot start, and active customers lose the ability to create new fine-tuning jobs on January 6, 2027. If you plan on a vendor, check that date first.
+## What goes wrong: longer always wins
 
-## Question 4: what goes wrong when a model learns from labels?
+People and judge models like long, tidy answers. If the chosen answer is longer in most pairs, DPO finds the easiest rule that explains the data: **longer is better**. The score from the judge rises. The users get a model that talks too much.
 
-People and judge models like long answers. A thorough, well-formatted answer often wins a comparison even when it is less useful. If your chosen answers are longer than your rejected ones, DPO will learn that "longer wins". The result is a model that rambles.
+You can see this before you train. Count how often the chosen answer is the longer one. If it is 75% of the pairs, then a rule that only counts words is right 75% of the time.
 
-Researchers studied this directly. They reported significant length exploitation in DPO, and a simple fix that kept quality gains while stopping the growth. Their win rates improved by up to 20% once length was controlled for, even though the GPT-4 judge has a well-known verbosity bias.
+Three repairs:
 
-You can test your own data before you train. For each pair, check if the chosen answer is longer. If it is longer in 75% of pairs, a rule that always picks the longer answer would score 75% on your labels. Keep only pairs whose lengths are close, and the "longer wins" rate falls toward 50%.
+- Keep only pairs with about the same length.
+- Use a version of DPO that divides by the length of the answer.
+- Compare versions with a score that takes length into account, and always show the average length next to it.
 
-Three fixes exist. Match lengths when you build pairs. Use **length-normalized** DPO, which divides each log-ratio by its answer's length. The Tulu 3 team tried several methods and picked this one for their final models. Or use **SimPO**, a variant that scores an answer by its average log-probability per token, which also removes the reference model. SimPO's authors report gains over DPO of up to 6.4 points on the AlpacaEval 2 chat benchmark, and up to 7.5 on Arena-Hard. Those are "up to" best cases, not averages.
+Two more warnings:
 
-One more variant helps when you have no pairs. **KTO** learns from single answers labeled good or bad, a thumbs-up or thumbs-down. Its authors report that it matches or beats pair-based methods from 1 billion to 30 billion parameters.
+- **The chosen answer can become less likely too.** The loss only looks at the gap. If the rejected answer falls faster, the loss is happy. So record what happens to the chosen answer.
+- **Take small steps.** The learning rate is far below that of supervised fine-tuning. Large steps break the language of the model.
 
-## Numbers
+## Only thumbs, no pairs?
 
-Every tuning job needs three numbers fixed before you start.
-
-- **Quality bar and how you measure it.** Win rate against your current SFT model on your own held-out prompts, judged with length controlled, plus no drop on your regression tests. A typical gate: win rate above 55% with the average answer length within 10% of the baseline. The cutoffs are a convention for the lesson, not an industry standard. Pick yours from your golden set ([Golden Sets, Synthetic Data, and Contamination](/learn/ai/a8-evals/golden-sets/)).
-- **Latency budget.** Preference tuning does not change model size, so time per token does not change. But time per answer follows answer length. If answers grow much longer (the case below), generation takes proportionally longer.
-- **Cost per request.** The same effect hits cost. Output tokens cost more than input tokens (Sonnet 5.5 charges $10 per million output against $2 per million input), so longer answers raise the output part of the bill by the same share.
-
-Training numbers from published recipes, all for full fine-tuning (LoRA uses other values):
-
-| Setting | Value | Source |
-|---|---|---|
-| DPO beta | 0.1 (0.5 for summarization) | DPO paper |
-| DPO learning rate | 1e-6 in the paper, 2e-7 for Tulu 3 | DPO paper, Tulu 3 |
-| SFT learning rate | 5e-6 (8B model, Tulu 3) | Tulu 3 |
-| Preference data | 354,192 pairs | Tulu 3 |
+Many products record only thumbs up or down for one answer. **KTO** is a method that learns from such single ratings. The signal is weaker, but you do not need to build pairs.
 
 ## Trade-offs
 
 | Method | You gain | You pay | Choose it when |
 |---|---|---|---|
-| SFT on chosen answers only | Cheapest, no new tooling | Ignores the rejected answer | A first try, or when pairs are few |
-| DPO | One stage, stable, uses both answers | Pairs, a reference model, a length risk | Tone, format, safety, and refusal style |
-| Length-normalized DPO or SimPO | Weaker length exploit, SimPO needs no reference | Gains reported on chat tests, so check yours | Judge-labeled data that favors long answers |
-| KTO | Needs only thumbs, no pairs | Weaker signal per example | Feedback is single ratings |
-| RLHF with a reward model | Can learn from fresh samples while training | Several models, unstable, costly | Large teams with RL infrastructure |
-| No tuning, fix the prompt | Free, instant | Limited | When a prompt change closes the gap |
+| Train on chosen answers | Simple, tools you have | Ignores the bad answers | A first try |
+| DPO | One step, uses both answers | Pairs, a frozen copy, the length problem | Tone, format, how to refuse |
+| KTO | Works with thumbs | A weaker signal | You have only single ratings |
+| RLHF | Learns from new answers during training | Several models, unstable | A large team with experience |
 
-Skip preference tuning when a prompt edit fixes the problem, or when the gap is missing facts. Preferences shape style and judgment. They do not add knowledge.
-
-## What experienced teams know
-
-1. **DPO learns length before it learns quality.** Chosen answers tend to be longer, and DPO exploits that. The [length study](https://arxiv.org/abs/2403.19159) found significant exploitation and linked it to what they call out-of-distribution bootstrapping: the model drifts toward answers unlike those in the data. Track mean answer length beside win rate on every run. Report length-controlled win rates, because the judge likes length too.
-2. **Use a learning rate far below your SFT rate.** The [Tulu 3 report](https://arxiv.org/abs/2411.15124) used 5e-6 for SFT on the 8B model and 2e-7 for the final DPO runs, 25 times lower, chosen from a sweep. DPO pushes the policy away from its reference, so large steps break fluency. Start low and sweep upward.
-3. **The chosen answer can get less likely while the loss falls.** The [Smaug team](https://arxiv.org/abs/2402.13228) showed the standard loss allows it, mostly when the two answers differ in only a few words. The fix is DPO-Positive, which adds a penalty. Log the chosen answer's log-ratio as a training metric. If it goes negative, the model is learning to lower the rejected answer, not to say the chosen one.
-4. **Fresh prompts and on-policy pairs beat recycled ones.** In the Tulu 3 ablations, pairs where one answer came from the model being tuned improved the final DPO result, and unused prompts beat prompts reused from the SFT set. Generate rejected answers from your current model, and keep prompts you did not train on for the pairs.
-5. **Thumbs can be enough.** If your product records ratings and not pairs, try [KTO](https://arxiv.org/abs/2402.01306) first. It matched pair-based methods in the authors' tests, so you may not need to build pairs at all.
+Do not use any of them for missing facts. Preferences change style and judgment, not knowledge. And if a new prompt solves it, stop there.
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "SFT shows what to say. Preference tuning shows which answer is better. DPO trains on chosen and rejected pairs with one loss, using a frozen reference. The policy acts as its own reward model, so I train no separate one. I would gate on a length-controlled win rate, track answer length, and log the chosen answer's likelihood." That names the mechanism and three real failure modes.
+Say: "Supervised tuning shows what to say. Preference tuning shows which answer is better. DPO trains on chosen and rejected pairs, with a frozen reference as a leash. I check the length of the chosen answers before training, and I compare versions with length under control."
 </Callout>
 
 <Callout type="mistake">
-Do not say "DPO has no reward model". The paper rewrites the reward model into the policy. Do not report a win rate from an LLM (large language model) judge without saying how you controlled for length. And do not offer preference tuning to fix missing knowledge. It will change style and may increase confident guessing.
+Do not report a better score from a judge model without the average length of the answers. The judge likes long answers too.
 </Callout>
 
 ## Check yourself
@@ -242,7 +164,7 @@ Do not say "DPO has no reward model". The paper rewrites the reward model into t
 
 ## Further reading
 
-- [Direct Preference Optimization: Your Language Model is Secretly a Reward Model](https://arxiv.org/abs/2305.18290) (the DPO paper)
-- [Disentangling Length from Quality in Direct Preference Optimization](https://arxiv.org/abs/2403.19159)
-- [Tulu 3: Pushing Frontiers in Open Language Model Post-Training](https://arxiv.org/abs/2411.15124) (a full SFT, DPO, then RL recipe with ablations)
-- [KTO: Model Alignment as Prospect Theoretic Optimization](https://arxiv.org/abs/2402.01306)
+- [DPO paper](https://arxiv.org/abs/2305.18290)
+- [Disentangling length from quality in DPO](https://arxiv.org/abs/2403.19159)
+- [Tulu 3](https://arxiv.org/abs/2411.15124): a complete open recipe
+- [KTO paper](https://arxiv.org/abs/2402.01306)

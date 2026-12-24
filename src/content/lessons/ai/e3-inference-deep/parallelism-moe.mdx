@@ -1,5 +1,5 @@
 ---
-summary: 'Serving a big model means splitting it over GPUs, and every split adds talk between them. See why more tensor parallelism gives less and less speed, when to run copies instead of one big group, and why a mixture of experts holds all its experts in memory yet needs an all-to-all exchange and a balanced router.'
+summary: 'Four times as many GPUs do not give answers four times as fast, because the GPUs must talk to each other after each layer. Use the smallest group that is fast enough, and add copies for more users. A mixture of experts computes little but needs memory for everything, and one popular expert can slow down the whole step.'
 requires: ['ai/e2-training/model-parallelism', 'ai/a2-inference-cost/gpu-memory-math', 'ai/e3-inference-deep/disaggregation']
 ---
 
@@ -10,134 +10,78 @@ import ExpertLive from '../../../../components/anim/lessons/ExpertLive.tsx';
 
 ## The problem
 
-You serve a 70B model on 2 GPUs, chips that do many calculations at once. Users want faster answers. A teammate says: "Use 8 GPUs. Four times the GPUs, a quarter of the time." You try it. The answer gets faster, but not by anything close to four times. The bill is four times higher.
+A model with 70 billion parameters runs on 2 GPUs. Users want faster answers. A colleague says: "Take 8. Four times the GPUs, a quarter of the time."
 
-Then a second request arrives. The team wants to serve a mixture-of-experts model that has a smaller compute cost per token. You expect a small bill. The model needs a lot of memory, so it still needs many GPUs. And one day, a step takes twice as long as normal, only because one part of the model got a lot of traffic.
+The answers get faster, but far from four times. The bill is exactly four times as high.
 
-Both problems have one root. When you split a model over GPUs, the GPUs must talk. The talk costs time. [The Tensor, Pipeline, Sequence, and Expert Parallelism lesson](/learn/ai/e2-training/model-parallelism/) showed the four splits for training and the rule that the split which talks most must use the fastest link. This lesson uses the same splits for serving, where the goal is different. In training you chase throughput over a long run. In serving you chase a latency target for each user.
+[Tensor, Pipeline, Sequence, and Expert Parallelism](/learn/ai/e2-training/model-parallelism/) showed the ways to split a model in training. There, the total speed counts. When you serve users, each one waits for an answer. So the choices are different.
 
-The questions on the way are:
+## Why more GPUs help less and less
 
-1. Why does tensor parallelism give less speed at each doubling?
-2. What does pipeline parallelism buy in serving?
-3. When should you run copies of a smaller group instead of one big group?
-4. Why does a mixture of experts keep every expert in memory, and what does it add on the network?
-5. What happens when one expert is hot, and what fixes it?
+With **tensor parallelism**, each GPU has a slice of each layer. The time for [one token](/learn/ai/a2-inference-cost/prefill-decode/) is mostly the time to read the weights. With twice as many GPUs, each reads half.
 
-## Why more tensor parallelism gives less
+But after its slice, each GPU has only a part of the result. In each layer, they must add their parts together, twice. The next layer cannot start before that. So nothing hides this wait.
 
-[The Prefill vs Decode: TTFT and TPOT lesson](/learn/ai/a2-inference-cost/prefill-decode/) gave the floor of a decode step: the weight bytes divided by the memory speed of the GPUs that hold them. In that lesson, TTFT is the time to first token, and TPOT is the time per output token: how long each later token takes. A decode step is mostly reading weights. **Tensor parallelism** (TP) cuts each weight matrix into slices, one per GPU, so that each GPU reads only its slice. With twice the GPUs, each reads half as much, and the read time halves.
+Reading gets shorter with each doubling. Talking does not. At first, reading is the larger part, and you gain a lot. Later, mostly the talking remains.
 
-That is the gain. Now the cost. After each slice has done its share, the GPUs must add their partial results together. This is an **all-reduce**: every GPU adds in its part, and every GPU ends with the sum. The Megatron-LM design needs two of them per layer in the forward pass. A decode step runs the forward pass once, so the number of syncs is the same whatever the number of GPUs, and each sync now spans more GPUs. Also, each sync sits in the middle of the work. The next layer cannot start until it ends, so nothing hides it.
+It is like painting a wall. Two people are twice as fast as one. Eight stand in each other's way and must always agree on the color.
 
-So the step time has two parts. The read part falls as you add GPUs. The sync part stays or grows. The read part is large at first, so the early doublings help. Later, the sync part is a large share, and more GPUs help little.
+In one published test with a 70B model, going from 4 to 8 GPUs lowered the time only to about 70%.
 
-Think of a team of painters on one wall. Two painters double the speed. Eight painters get in each other's way, and they must stop often to agree on the colour.
+Two rules follow:
 
-Databricks measured this shape. Their guide says that, unlike in training, adding GPUs gives "significant diminishing returns" for inference latency. They name two reasons: communication overhead inside the node, and lower use of memory bandwidth (MBU, from the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson) when each GPU reads less. For Llama2-70B, going from 4 to 8 GPUs cut latency only to about 0.7 times at small batch sizes. That is a vendor measurement on their setup. It is one data point, not a law.
+- **Stay inside one server.** There, GPUs have a direct and fast connection. Over a normal network, the talking would take most of the time.
+- **Start with the smallest group that has enough memory** for the weights and the KV cache. Make it larger only if you miss your target for speed.
 
-Two more points about TP in serving.
+## Pipeline: more requests, not faster answers
 
-- **Keep it inside one server.** The [Tensor, Pipeline, Sequence, and Expert Parallelism](/learn/ai/e2-training/model-parallelism/) rule holds. TP talks a lot, so it needs NVLink, the direct GPU-to-GPU link. Across servers, the network is far slower, and the sync would dominate.
-- **A split is also a memory tool.** A 70B model in 16-bit needs more than one H100, a 2022 NVIDIA data-center GPU, for the weights alone (the [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson). TP also makes room for the KV cache (key-value cache, the saved attention data for tokens the model has already read), because each GPU holds less weight. So the lowest TP degree that fits the weights and the cache is a sensible start. Go higher only for a latency target that you cannot meet otherwise.
+With **pipeline parallelism**, the first GPUs have the first layers, and the next ones the rest. A token still goes through all layers, one after another. So one answer does not get faster.
 
-## What pipeline parallelism buys in serving
+But while the second group works on one batch, the first can start the next. So you can serve more. And it needs little talking. Use it when the model does not fit into one server.
 
-**Pipeline parallelism** (PP) cuts the model by layers. GPU 1 holds the first group of layers, GPU 2 the next, and so on. A token's data passes from stage to stage.
+If the batches have very different sizes, some groups wait. Prompts [cut into pieces](/learn/ai/e3-inference-deep/disaggregation/) make them more equal.
 
-Does it make one token faster? No. The token still has to pass through every layer, one after another. The time for one token does not fall. What PP gives is **throughput**: while stage 2 works on one batch, stage 1 can already start the next. It also sends less data than TP. The SARATHI paper notes that PP is popular for deployment across nodes because of its lower communication overhead than TP. Our reading: use TP inside a server for latency and PP across servers when the model is too big for one server.
+## One large group or several copies?
 
-PP has a known weakness, the **bubble**: a stage sits idle when no batch is ready for it. In serving, the work per batch varies, because a prefill batch is large and a decode batch is small. The SARATHI paper says the varying prefill and decode times lead to unequal micro-batches, and so to more bubbles. Its fix is the uniform hybrid batch of chunked prefill, from [the Prefill and Decode Disaggregation lesson](/learn/ai/e3-inference-deep/disaggregation/). For GPT-3 with pipeline parallelism, the paper reports bubbles cut by 6.29 times and end-to-end throughput up 1.91 times. That is a paper claim on its own setup.
+You have 8 GPUs. You can make one group of 8, or two of 4, or four of 2. Each group has a full copy of the model, a **replica**.
 
-## Shard or replicate?
+- One large group is the fastest for **one user**.
+- Several small groups serve the most users **in total**.
 
-You have 8 GPUs. You can run one group of 8 with TP. Or two groups of 4. Or four groups of 2. Each group is a full copy of the model, and each copy serves its own users. A copy is a **replica**.
+This is the same choice as with web servers. If 4 GPUs are already fast enough, use the other 4 for a second copy. It doubles the number of users. More slices would only buy speed that nobody asked for. A second copy also helps when a GPU fails.
 
-This is the same question as scaling a stateless web service. One huge machine is the fastest for one request. Several smaller machines serve more requests in total. Here the choice moves two numbers in opposite directions:
+The price of copies is memory. Each one holds all weights, so less is left for the KV cache.
 
-- **Per-user speed.** A bigger group has a faster step, so one user sees more tokens per second.
-- **Total speed.** More groups mean more users served in parallel.
+## Mixture of experts
 
-Compare the two ends with 8 GPUs. The 8-way group gives the best speed for one user. Four groups of 2 give the most tokens per second in total, at a slower step for each user. Pick by your latency target. If a 4-way group already meets your TPOT, a second replica of it serves twice the users. If you add more TP to chase speed you do not need, you pay for sync you could have avoided.
+In a normal model, each token uses all weights. In a **mixture of experts**, or MoE, each layer has several blocks, the experts. A small **router** chooses a few for each token.
 
-Replicas also help with failure and with load. When one copy fails, the others still serve. You can scale by adding a copy, as you would add a web server. You can also place a copy on each server so that all TP traffic stays on NVLink. The cost of many copies is memory: each copy holds the full weights, so less room is left per GPU for the KV cache. A simple speed model often ignores this limit. Real systems cannot.
+Mixtral, for example, has 8 experts in each layer and uses 2 for each token. In total it has 47 billion parameters, but only 13 billion work for one token.
 
-## Mixture of experts: all the experts in memory
+- **Calculation** is as small as for a 13B model.
+- **Memory** is as large as for a 47B model. The router can choose any expert, so all must be ready.
 
-[The GPU Memory and the KV Cache lesson](/learn/ai/a2-inference-cost/gpu-memory-math/) introduced the **mixture of experts** (MoE) model. A normal layer has one feed-forward block. An MoE layer has many, called experts. A small network, the **router**, picks a few experts for each token. Only those run.
+And with many users in a batch, different tokens choose different experts. Then almost all of them must be read in each step. So the advantage gets smaller with a large batch.
 
-The Mixtral paper gives the example. Each layer has 8 experts. The router picks 2 per token. Each token can use 47B parameters in total, but only 13B are active during a step. So the compute per token is like a 13B model.
+## Experts on different GPUs
 
-Memory is different. The router can send a token to any expert, so every expert must be in GPU memory. Memory follows the total, not the active count. A 47B model at 16 bits needs about 94 GB for weights alone.
+If the experts do not fit on one GPU, spread them. This is **expert parallelism**. Then each token travels to the GPU of its expert, and the result travels back. Every GPU sends something to every other one. This is an **all-to-all**. Think of an office where each person has letters for each other person.
 
-Now the effect on a decode step. A step reads weights, and decode is limited by memory reads (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson). With a batch of one token, only 2 of the 8 experts are read. With a bigger batch, different tokens pick different experts, and soon nearly all experts are read. This effect assumes even routing. The DeepSpeed-MoE paper states the cost side: inference is often limited by memory bandwidth, and an MoE model can be up to 10 times larger than a dense model of the same quality, so it could need much more bandwidth to match the dense model's latency. So an MoE saves compute but not memory, and at large batches it does not save memory reads either. It saves most when the batch is small, or when compute is what limits you.
-
-## Expert parallelism and the all-to-all
-
-You cannot always fit all experts on one GPU. **Expert parallelism** (EP) puts different experts on different GPUs. It does not cut any matrix in pieces. Instead, each token goes to the GPU that holds its chosen expert.
-
-That needs an **all-to-all**. Every GPU sends a different bundle to every other GPU, and then every GPU sends the results back. Picture a sorting office where every worker has letters for every other worker. Everyone walks to everyone else, then walks back.
-
-The DeepSpeed-MoE paper states that expert parallelism needs all-to-all communication between all expert-parallel devices. It also reports two opposite effects when the number of GPUs grows for a fixed MoE model. Each GPU holds fewer experts and reads less data, which helps. But more communication between experts on different GPUs can hurt. In its tests on a 52B model with 128 experts, going from 8 to 64 GPUs, a tuned system gained more than it lost, and the paper reports higher throughput per GPU as GPUs were added. A plain PyTorch baseline did not. That is a paper claim from 2022, on its own setup. Our reading: the all-to-all is real, its size depends on your links and your software, and you must measure it.
-
-The same paper handles the parts that are not experts. The attention and other shared parts of the model are not split by EP. They still sit on each GPU, and their read time is limited by one GPU. The authors use tensor slicing inside a node for those parts and data parallelism across nodes. So an MoE server often combines several splits from this lesson.
-
-The figure below shows one MoE layer on 4 GPUs, one decode step after another. First the router spreads the tokens evenly. Then one expert gets much more than its share.
+This happens in each MoE layer. How much it costs depends on your network and your software, so measure it.
 
 <ExpertLive client:visible />
 
-## When one expert is hot
+### One popular expert
 
-The router decides how many tokens each expert gets. Nothing forces it to spread them evenly. In a real workload, some prompts, such as code or one language, may send many tokens to the same expert. Treat the next section as our model, built on one fact: in EP, a step ends when the busiest GPU ends. In the figure above, the scene "Hot expert" shows this. The next two scenes each try a fix.
+Nothing forces the router to be fair. If a new customer sends only code, one expert may get most of the tokens. Its GPU needs longer, and **all others wait** for it. The step takes as long as the busiest GPU. The average load looks fine, and hides the problem.
 
-Why? The all-to-all brings tokens to experts. Every GPU runs its experts, then the results go back. Nobody can go on until the slowest GPU is done. If one GPU holds a hot expert, it has the most work, and every other GPU waits for it. The step time follows the hot expert. Adding GPUs does not help, because one expert is still one expert.
+More GPUs do not help. One expert is still on one of them. Larger batches do not help either, because a popular expert stays popular.
 
-1. **At an even share, the load is even.** The step has no extra wait. Only the fixed all-to-all cost remains.
-2. **A hot expert makes one GPU the bottleneck.** The step time grows with the load of that GPU. Moving other experts around does not help much, because the hot expert alone is the load.
-3. **Copies of the hot expert spread its tokens.** With enough copies, the load evens out. The price is the memory of each copy, in every MoE layer that has a hot expert.
-4. **A bigger batch evens out randomness but not a real skew.** A hot share stays hot.
+What helps:
 
-What are the real fixes? These are our reading of the mechanism, not measured results from a source:
-
-- **Replicate the hot expert** onto lighter GPUs. It costs memory, and it needs a router that knows about the copies.
-- **Rebalance placement over time**, from the observed load. Experts that are hot together should not share a GPU.
-- **Watch expert load as a metric.** The first sign is a step time that rises with no change in batch size.
-- **Do not drop tokens at a cap unless the model was built for it.** Dropping a token changes the answer.
-
-## What experienced teams know
-
-**Find the smallest group that fits.** Databricks reports sub-linear gains from more tensor parallelism and names communication and lower bandwidth use as causes. Start at the lowest TP degree that holds the weights and the cache. Add replicas for load.
-
-**Keep TP inside one server.** Each sync is on the critical path. The Megatron-LM rule, quoted in the [Tensor, Pipeline, Sequence, and Expert Parallelism](/learn/ai/e2-training/model-parallelism/) lesson, is to use TP up to the number of GPUs in one server.
-
-**Memory follows the total parameters in an MoE.** The Mixtral paper gives 47B total and 13B active. Size the GPUs by the total. Expect compute like a 13B model, and weight reads that grow with the batch as more experts are touched.
-
-**Treat the all-to-all as a cost to measure.** The DeepSpeed-MoE paper had to build custom communication code to make expert parallelism scale, because it saw large overhead from the default library at scale. Do not assume your engine hides it.
-
-**Watch expert load.** A rising step time at constant batch size points to a skewed router. This is our reading, and you must check it on your own traces.
-
-## Trade-offs
-
-| Choice | You gain | You pay | Choose when |
-|---|---|---|---|
-| More tensor parallelism | A faster step for each user | Sync on every layer, with falling returns, and a need for NVLink | A tight TPOT target that a smaller group cannot meet |
-| Replicas of a smaller group | More total users, simple scaling, failure isolation | Full weights in every copy, so less KV room per GPU | Load is high and the smaller group already meets the target |
-| Pipeline parallelism | Fits a model across servers with modest traffic | No faster token, and bubbles when batches vary | The model does not fit on one server |
-| MoE model | Compute of the active parameters, quality of the total | Memory for all experts, and a hard-to-balance router | Compute limits you and memory is available |
-| Expert parallelism | Fits many experts, each GPU reads less | All-to-all traffic every layer, and exposure to a hot expert | Experts do not fit on one GPU |
-| Copies of a hot expert | Evens the load | Extra memory per copy, in every affected layer | One expert gets a large share and memory is spare |
-
-## Interview lens
-
-<Callout type="tip">
-Start from the cost: "A split trades reading time for talking time. Tensor parallelism cuts the read of each step but adds a sync per layer on the critical path, so the returns fall, and it must stay inside one NVLink server. Databricks saw about 0.7 times latency from 4 to 8 GPUs on Llama2-70B. So I use the smallest group that fits and meets the target, and I add replicas for load." For MoE: "Memory follows the total, compute follows the active parameters. Expert parallelism needs an all-to-all, and the step ends with the busiest GPU, so I watch expert load and replicate a hot expert."
-</Callout>
-
-<Callout type="mistake">
-Do not say that eight GPUs are eight times faster. Do not say an MoE model with 13B active parameters needs the memory of a 13B model. It needs the memory of all 47B. Do not put tensor parallelism across servers on a normal network. And do not claim that a hot expert is a measured rate in production. Without your own traces, it is a risk to watch, not a number.
-</Callout>
-
-## Check yourself
+- **Copy the popular expert** to GPUs with less work. This costs memory.
+- **Move experts from time to time,** so that two popular ones are not together.
+- **Watch the load of each expert.** The first sign is a step that gets slower with the same batch size.
 
 <Diagnose
   client:visible
@@ -175,6 +119,28 @@ Do not say that eight GPUs are eight times faster. Do not say an MoE model with 
     },
   ]}
 />
+
+## Trade-offs
+
+| Choice | You gain | You pay | Choose it when |
+|---|---|---|---|
+| More slices | Faster answers for each user | Talking in each layer, less gain each time | You miss your target for speed |
+| More copies | More users, safer when a GPU fails | All weights again | The speed is fine, the load is high |
+| Pipeline | A model larger than one server | No faster answers | It does not fit otherwise |
+| Mixture of experts | Little calculation, good quality | Memory for all experts | You have enough memory |
+| Copies of popular experts | Equal load | More memory | One expert slows down the rest |
+
+## Interview lens
+
+<Callout type="tip">
+Say: "Each split exchanges reading time for talking time. So I take the smallest group that fits and is fast enough, inside one server, and add copies for load. For a mixture of experts, memory follows all parameters, and calculation follows the active ones. The busiest GPU decides the time, so I watch the load of each expert."
+</Callout>
+
+<Callout type="mistake">
+Do not size the memory of an MoE model by its active parameters. And do not say that eight GPUs are eight times as fast.
+</Callout>
+
+## Check yourself
 
 <Quiz
   client:visible
@@ -250,7 +216,6 @@ Do not say that eight GPUs are eight times faster. Do not say an MoE model with 
 
 ## Further reading
 
-- [Databricks, LLM Inference Performance Engineering: Best Practices](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices): the tensor parallelism section, with its measurement on Llama2-70B and the reasons for diminishing returns.
-- [Mixtral of Experts](https://arxiv.org/abs/2401.04088): the 47B total and 13B active parameters and the router. It has no serving-communication analysis.
-- [DeepSpeed-MoE: Advancing Mixture-of-Experts Inference and Training to Power Next-Generation AI Scale](https://arxiv.org/abs/2201.05596): expert parallelism, the all-to-all, and tensor slicing for the non-expert parts. You do not need the training half.
-- [SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills](https://arxiv.org/abs/2308.16369): pipeline bubbles in inference, in its second section.
+- [LLM inference performance](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices): the test with 4 and 8 GPUs
+- [Mixtral of Experts](https://arxiv.org/abs/2401.04088)
+- [DeepSpeed-MoE](https://arxiv.org/abs/2201.05596): serving experts on many GPUs

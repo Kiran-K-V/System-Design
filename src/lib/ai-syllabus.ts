@@ -202,8 +202,7 @@ export const aiSyllabus: ModuleOutline[] = [
     lessons: [
       { slug: 'problem-framing', title: 'From Business Goal to ML Objective' },
       { slug: 'data-labels', title: 'Data and Labels' },
-      { slug: 'features-store', title: 'Features and Feature Stores' },
-      { slug: 'training-serving-skew', title: 'Training-Serving Skew' },
+      { slug: 'features-store', title: 'Feature Stores and Training-Serving Skew' },
       { slug: 'retrieval-ranking', title: 'Two-Tower Retrieval and the Ranking Cascade' },
       { slug: 'offline-online-metrics', title: 'Offline and Online Metrics' },
       { slug: 'drift-monitoring', title: 'Drift and Model Aging' },
@@ -226,7 +225,6 @@ export const aiSyllabus: ModuleOutline[] = [
       { slug: 'model-parallelism', title: 'Tensor, Pipeline, Sequence, and Expert Parallelism' },
       { slug: 'mixed-precision-checkpoints', title: 'Mixed Precision and Checkpointing' },
       { slug: 'failures-at-scale', title: 'Failures at Scale' },
-      { slug: 'llama3-reliability', title: 'Teardown: Llama 3 Training Reliability' },
     ],
   },
   {

@@ -1,185 +1,101 @@
 ---
-summary: 'A diffusion model makes an image by removing noise in many steps, so latency is steps times step time and cost per image is GPU price per hour divided by images per hour. Fewer steps through distillation is the biggest lever. Serve it with a queue and a GPU pool scaled on queue depth, and pay attention to cold starts and idle time.'
+summary: 'A diffusion model starts with noise and cleans it in many equal steps. So the time and the price depend on the number of steps. Use fewer steps first. Then serve the jobs from a queue, add workers when the line grows, and keep some workers warm.'
 requires: ['ai/a2-inference-cost/prefill-decode', 'ai/a12-multimodal/vlms']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
-import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
+import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai12DiffDenoise from '../../../../components/anim/lessons/Ai12DiffDenoise.tsx';
 
 ## The problem
 
-Your product lets users type a prompt and get an image back. A chat model streams its first token in under a second. By default, an image model gives you nothing until the whole picture is done. The user watches a spinner. (Later you see a partial fix: a cheap preview at each step.)
+Users type a prompt and get an image. The goal: 95 of 100 images in 5 seconds.
 
-So three numbers decide whether the feature works. How long is the spinner? How much does one image cost? How many users can you serve at once without the spinner turning into a minute?
+Then a marketing email goes out. Half of the images still arrive in 3 seconds. But some users wait 40 seconds or more. The model is not slower, and the GPUs are not broken. To see what happened, you must know how an image is made.
 
-All three come from one fact about how these models work. They do not write an image in one pass. They start from noise and clean it up over many passes. This lesson builds the cost and latency picture from that fact, then shows how to serve it.
+## From noise to image
 
-Here is a made-up product bar, marked **illustrative**. Quality: at least as good as your 30-step baseline in a side-by-side vote. Latency: 95 out of 100 images back in 5 seconds. Cost: under $0.005 per image. By the end you can check whether a design meets it.
+A chat model writes one word after the other, and you can show each word at once. An image model works differently. It starts with random noise and cleans the whole picture many times.
 
-## How an image gets made
+- It does not work on pixels. It works on a small grid of numbers that stands for the image, the **latent**. At the end, a **decoder** makes pixels from it.
+- One round of cleaning is a **step**. The model looks at the grid and the prompt, and predicts what is noise. A small part of the noise is removed.
+- To follow the prompt better, each step makes two predictions, one with the prompt and one without. This is **guidance**. It costs about double.
 
-Four terms first, each at the moment you need it.
+Each step does the same work. So:
 
-A **latent** is a small grid of numbers that stands for an image. Think of a thumbnail-sized sketch that a decoder can blow up into a full picture. Working on it is cheaper than working on every pixel. Latent diffusion models, the family behind Stable Diffusion, do their work in this smaller space. The Stable Diffusion paper says this "significantly" cuts compute.
-
-A **VAE** (variational autoencoder) is the pair of networks that move between pixels and latents. You use its decoder once at the end, to turn the final latent into pixels. It is like unzipping a file.
-
-A **step** is one round of cleaning. Generation starts from random noise in latent shape. Each step runs a neural network on the noisy latent and the prompt. The network predicts what part of the latent is noise. For Stable Diffusion v1 that network is a **UNet**, a network shaped like a letter U that works at several sizes of the grid. Newer models, such as FLUX, use a transformer instead (the architecture you met in [the Transformer Forward Pass lesson](/learn/ai/a1-model-function/forward-pass/)). A **scheduler**, a small piece of plain code with no weights, then subtracts a slice of that predicted noise. After 20 to 50 repeats the latent is clean.
-
-**Guidance** (classifier-free guidance, CFG) is a trick to make the image follow the prompt more closely. Each step the model makes two predictions: one with your prompt and one with an empty prompt. The final prediction pushes away from the empty one toward the prompted one. The Hugging Face tutorial runs both as one batch of two, "to avoid doing two forward passes". It is still about twice the work in that call. This is derived from the batch doubling, not a measured number.
-
-Every step uses the same weights and reads the same amount of data. So work is flat per step, unlike an LLM (large language model, the kind of AI model that reads and writes text) where each new token has a longer context. The one-line model is:
-
-> latency = steps x time per step
-
-Now watch it run. The step time comes from the benchmark in the next section. The picture is illustrative.
+> time = number of steps x time for one step
 
 <Ai12DiffDenoise client:visible />
 
-## The numbers you can source
+Until the last step there is no finished image. This is why the user looks at a spinner.
 
-A vendor benchmark gives the cleanest public numbers I could verify. **Vendor numbers**: Salad sells capacity on GPUs, chips that do many calculations at once, so it has a stake in the result.
+## What an image costs
 
-[Salad's Stable Diffusion v1.4 benchmark](https://blog.salad.com/stable-diffusion-gpu-benchmark-v1-4/) generated 512x512 images with 50 steps. The RTX 3060, A100 and T4 are NVIDIA GPUs. The RTX 3060 is a consumer gaming card. The A100 is a data-center GPU from 2020. The T4 is a small data-center GPU. Read two things from it:
+You rent a GPU by the hour. So the price of an image is the price of an hour, divided by the images made in that hour.
 
-| GPU | Seconds per image | Where it appears |
-|---|---|---|
-| RTX 3060 (on SaladCloud) | 6.6 | page text |
-| A100 (on AWS) | 4.3 | chart |
-| T4 | 14.9 | chart |
+Two surprises follow:
 
-The RTX 3060 also has two cost figures in the text: 5,244 images per dollar and "around $191" per million images. The A100 chart shows 300 images per dollar. The page does not list hourly prices. The A100 and T4 values come from the chart and not from text, so treat them as less firm. The RTX 3090, another NVIDIA gaming card, is left out on purpose: the page text and the chart disagree on its time.
+- **A faster GPU is not always cheaper.** In one vendor's test, a gaming card needed 6.6 seconds for an image and a data-center GPU needed 4.3. But the gaming card costs so little to rent that its images were about 17 times cheaper.
+- **An idle GPU costs the same as a busy one.** A pool that is half empty doubles the price of each image.
 
-Time per image is roughly the number of steps times the time per step. In the Salad benchmark above, the A100 took 4.3 s for 50 steps, which is about 0.09 s per step. That figure also holds the text encoding and the VAE decode. So fewer steps means a proportionally faster image.
+## The largest lever: fewer steps
 
-These numbers are for Stable Diffusion v1.4 at 512x512. They are old. Newer models such as SDXL and FLUX need their own measurement. Measure your own model on your own GPU before you plan capacity.
+A normal model needs 30 to 50 steps. With **distillation**, a second model learns to jump: one of its steps lands where the first model needed many. Such models make an image in 1 to 4 steps. They are several times faster and cheaper, and a little less good. With one step, the loss is clearly visible.
 
-## Cost per image
+Test this before you buy GPUs. Compare the images as in [Evals for Generated Images](/learn/ai/a12-multimodal/media-evals/).
 
-A GPU is rented by the hour. So the cost per image is the GPU price per hour spread over the images it makes in that hour. A faster image means more images per hour, and so a lower cost per image.
+## Serve it like a car wash
 
-Live price, **Lambda** on-demand, **A100 SXM 80 GB**, per GPU-hour, excluding tax: ~$2.79 (as of 2026-10-18, [Lambda pricing](https://lambda.ai/pricing)). The page lists it in the 8-GPU instance table, and I matched the row from the page layout. For a managed API, [Replicate](https://replicate.com/pricing) lists an A100 80 GB at a higher hourly rate (as of 2026-10-18; the page shows no date).
-
-Now the cost per image. I pair Salad's A100 speed with Lambda's A100 price. They are different clouds, so this is a rough estimate, not a quote. At 50 steps an image costs a fraction of a cent. At 30 steps it costs noticeably less, because each image uses less GPU time. At 4 steps, with a distilled model, it costs a small fraction of that again.
-
-One more comparison shows that "faster GPU" does not mean "cheaper image". The RTX 3060 was slower than the A100, yet its images cost far less, because its hourly price was far lower. Price per hour matters as much as speed. Pricing basis matters too: Salad notes that cheaper spot-style instances exist on another provider.
-
-## Fewer steps: distillation
-
-The biggest cost lever is the step count. Cut steps and both latency and cost fall in the same ratio.
-
-**Distillation** is training a student model to copy a teacher in fewer steps. You met it for language models in [the Distillation and Training Data lesson](/learn/ai/a11-finetuning/distillation-data/). The idea is the same here. The teacher takes 30 or 50 steps. The student is trained so that one step lands where several teacher steps would have. Think of a hiker learning a shortcut so the trip takes 4 stops, not 40.
-
-Three published methods, from their abstracts only:
-
-| Method | Steps | What the authors say |
-|---|---|---|
-| Latent Consistency Models (LCM) | 2 to 4 | High-quality 768x768 images from a pretrained latent model |
-| Adversarial Diffusion Distillation (ADD) | 1 to 4 | Four steps reach the quality of the SDXL teacher; one step beats earlier few-step methods |
-| SDXL-Lightning | one-step and few-step | Open weights at 1024 px |
-
-Quality claims are the authors' own. Also, the "one step" result is weaker than the four-step result. You pick a point on the curve.
-
-Compare the standard model at 30 steps with a distilled model at 4 steps. The distilled model is several times faster and costs far less per image, for a small drop in quality. A lower busy share raises the cost per image, because idle time costs as much as extra steps do. Keep that in mind for the serving section.
-
-One caveat on this comparison: I assumed a distilled step costs as much as a standard step. Some distilled models drop the guidance pass, which would make a step cheaper still. I have no source for how much, so I left it out.
-
-## Serving: a queue and a GPU pool
-
-An LLM request is variable. The output length is unknown, so servers use continuous batching, which you met in [the Batching and Throughput lesson](/learn/ai/a2-inference-cost/batching-throughput/). A diffusion job is fixed. Same step count, same image size, same work. At 30 steps and 0.086 s per step, every job takes about 2.58 s on the A100. That makes capacity easy to calculate and a different design natural.
-
-Think of a car wash, not a restaurant. Every car takes the same time. You size the number of bays, put cars in a line, and open a new bay when the line grows.
-
-The design is: the API accepts a request, puts a job on a queue, and replies with a job id. A GPU worker pulls a job, runs the steps, writes the image, and marks the job done. The client polls or gets a push. The queue lesson covers the mechanics.
+A chat request can be short or long. An image job is always the same size: the same steps, the same grid. Think of a car wash. Each car needs the same time. You choose the number of bays, and the cars wait in a line.
 
 <CrossTrackLink id="06-async/queues">
-A queue holds jobs between the API and workers. It smooths bursts, lets workers pull at their own speed, and makes retries safe. The same pieces apply here: a job id, a visibility timeout so a crashed worker does not lose the job, and a dead-letter queue for jobs that always fail. This lesson only adds what is specific to image work.
+A queue holds the jobs between the API and the workers. It smooths out peaks and brings a job back when a worker crashes.
 </CrossTrackLink>
 
-Size the pool from peak load, with headroom. Take the peak rate of images per second, and multiply by the seconds one image needs. That tells you how many GPUs are busy on average. You never want to run at 100%, because a burst then builds a long line. So plan for about 70% busy and round up. The cost per image then rises above the always-busy figure. That gap is the headroom you pay for.
+The API puts the job on the queue and returns an id. A GPU worker takes it, runs the steps, checks the image for safety, and stores it. The browser gets a link.
 
-Batching on the GPU works differently too. All jobs have the same shape, so you can group several into one batch and they finish together. Whether that helps depends on whether one image already fills the GPU. The guidance trick already makes each step a batch of two. I have no source for the gain, so measure it. Also fix the image size per worker pool. The Hugging Face guide warns that calling a compiled pipeline on a different image size "retriggers compilation which is slow and inefficient". So run one pool per size.
+**How many workers?** Multiply images per second at the peak by the seconds for one image. That is the number of GPUs that are always busy. Then plan for about 70% busy, not 100%. Without free space, each small peak makes the line longer.
 
-### Autoscale on queue depth
+**When to add workers?** Look at the **number of waiting jobs for each worker**. Do not look at how busy the machine is. A worker with one job looks as busy as a worker with ten jobs in the line.
 
-CPU use is a poor signal here, because a GPU worker looks busy whenever it has any job. The signal that matters is how many jobs are waiting. The Kubernetes autoscaler rule (it supports external metrics) is:
+**One image size for each pool.** Many servers prepare the model for one size. Another size forces them to prepare again, and that is slow.
 
-desired replicas = ceil(current replicas x current metric / target metric)
+## The slow 40 seconds: cold starts
 
-The idea: if each worker has many jobs waiting and the target is about one, the scaler multiplies the pool until the waiting jobs per worker fall back to the target. A pool with a long line grows fast. I took the formula from the Kubernetes docs. The docs do not name queue length as a metric, so the choice of queue depth is a design choice of mine.
+Now the marketing email. The line grew, and the system started new workers. But a new worker must start its container, load the model into the GPU, and prepare it. That takes from some seconds to minutes. The jobs that waited for these workers got the 40 seconds. The middle of the numbers looked fine. The slow end did not.
 
-### Cold starts and idle time
+- Keep a minimum of **warm workers**, also when it is quiet.
+- Start new workers earlier, before the line is long.
+- Let each new worker make one test image before it takes real jobs.
 
-A new worker is not ready at once. The container must start, the model weights must load onto the GPU, and the first call may compile the graph. [Modal's docs](https://modal.com/docs/guide/cold-start) say containers boot in about 1 s, and the warm-up after that "can range from seconds to minutes". That page is general, not about diffusion. The Hugging Face guide says compilation is slow the first time, and regional compilation cuts compile time by 8 to 10 times. Warm up at container start, with a dummy image, and not on the first user request.
+Warm workers cost money while they do nothing. That is the price for a short wait.
 
-Cold starts break the latency budget. Illustrative: a new worker needs tens of seconds. A small share of requests lands during a scale-up and waits that long. So most requests are fast, but the slowest few percent are very slow. The 99th percentile blows past the target, even when the median looks fine. Fix it with a floor of warm workers (Modal calls it `min_containers`) and by scaling up earlier.
+## Show the picture while it forms
 
-A floor costs money. Idle GPUs bill by the hour whether or not they have work. This is the opposite pressure. A larger floor means better latency and lower utilization, and utilization sets cost. Pick the floor from your traffic. For spiky traffic, a distilled model helps twice: shorter jobs mean shorter lines and cheaper cold capacity.
+After each step, a very small decoder can make a rough preview. The total time stays about the same. But the user sees something after the first steps and not only at the end. The final image still uses the full decoder.
 
-### Show progress: a preview at each step
-
-The spinner has a partial fix. Every step leaves a noisy latent. If you decode it and show it, the user watches the picture form. The full VAE decoder is too slow to run after every step. A **tiny autoencoder** (TAE) solves this. It is a small decoder trained to copy the full VAE, so it reads the same latents.
-
-[TAESD](https://github.com/madebyollin/taesd) is the common one for image models. Its README says it uses the same "latent API" as the Stable Diffusion VAE. Its decoder has about 1.2 million parameters. The SD VAE decoder has about 49 million. Weights exist for SD 1 and 2, SDXL, SD3, and FLUX. Diffusers loads it as `AutoencoderTiny`. ComfyUI and AUTOMATIC1111 use it as their live previewer.
-
-The design: after each step, or every few steps, the worker decodes the latent with the TAE. It sends a small JPEG to the client over the job's push channel. At the last step, the worker decodes with the full VAE as before. Total latency stays about the same. The wait feels different: the user sees a rough picture after a step or two, not after the whole job. This is the image version of time to first token.
-
-You pay in three places:
-
-- **Quality.** The README says TAESD "trades a (modest) loss in quality" and "tends to fudge fine details". That is fine for a preview. Keep the full VAE for the final image.
-- **Work per step.** Each preview adds a small decode, a JPEG encode, and a push. I have no timing source for images, so measure it. If it shows, send every second or third step.
-- **Safety.** A preview is a generated image that the user sees before the output classifier runs. Blur previews, run a cheap check on them, or show them only to trusted users.
-
-A 4-step distilled model leaves little to preview, because the job is already short. Previews pay most when jobs are long, and video jobs are the longest. [TAEHV](https://github.com/madebyollin/taehv) is the video version, with weights for Hunyuan Video, Wan 2.1 and 2.2, CogVideoX, and LTX. **Author's numbers**: on one GH200 (an NVIDIA data-center chip that joins a CPU and a GPU), for 61 frames at 512x320, the full Hunyuan VAE took about 2 to 3 s and 6 to 9 GB. TAEHV took about 0.5 s and under 0.5 GB. A full video decode at every step would add several seconds per step. A TAEHV decode makes a live preview practical.
-
-## Safety filter and delivery
-
-Short, because these are small next to the GPU time.
-
-**Output safety.** Generated images can break your policy even when the prompt looked fine. Run a classifier on the finished image before the user sees it, and also check the prompt. Reject or blur what fails. The classifier is a small model, so it adds little to the GPU bill, but it adds a step to the latency budget and it makes mistakes in both directions. I have no public figure for any filter's error rate. Measure yours on a labeled set, and decide which mistake costs more. A blocked image still cost you GPU time.
-
-**Storage and delivery.** The worker writes the PNG or JPEG to object storage and returns a URL. A CDN in front serves repeat views. The backend track covers this in the [blob storage lesson](/learn/backend/08-technologies/blob-storage/). One AI-specific point: the same prompt with a different random seed gives a different image. So the image is not a cache hit for the next user, and storage is per job, not per prompt.
-
-## Numbers for the product bar
-
-Back to the bar from the start.
-
-- **Quality bar:** at least as good as the 30-step baseline in a side-by-side vote. How to measure that is the [Evals for Generated Images](/learn/ai/a12-multimodal/media-evals/) lesson. For now, hold out 200 prompts, compare, and require a tie or better on most.
-- **Latency budget:** 95 of 100 images in 5 s. Illustrative split: queue wait 1.5 s, generation 2.6 s, safety check and upload 0.9 s.
-- **Cost:** 30 steps at 70% busy meets the cost cap, with headroom paid for. A 4-step distilled model costs a small fraction of that at the same busy share, if quality holds.
-- **Failure rate:** cold starts hit a small share of requests in the illustrative case above. State your own number and test it.
+The danger: the user sees the preview **before** the safety check. Blur it, or check it too.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| 30 to 50 steps | Best quality for a model | 7 to 12 times the time and cost of 4 steps | Quality is the product and volume is low |
-| Distilled, 1 to 4 steps | Seconds under 1, cost cut by roughly the step ratio | Some quality loss, a second model to maintain | High volume or interactive use |
-| Warm floor of workers | Stable latency | Idle GPU bill (one A100 about $2,009 a month) | Latency target is tight |
-| Step previews with a tiny autoencoder | The user sees the image form after a step or two | A small decode per step, rough previews, previews that skip the safety filter | Jobs take several seconds or more, above all video |
-| Scale from zero | No idle cost | Cold starts of seconds to minutes | Batch or low-traffic jobs |
-| Managed API | No GPU operations | Higher price per GPU-hour ($5.04 vs $2.79 for an A100 here) | Early stage or unknown demand |
-
-## What experienced teams know
-
-1. **Step count is the largest lever.** Distilled models run in 1 to 4 steps, per the [ADD paper](https://arxiv.org/abs/2311.17042). Test one before you buy more GPUs.
-2. **Fix resolution per worker pool.** Compiled graphs retrace when the size changes, per the [Hugging Face guide](https://huggingface.co/docs/diffusers/en/optimization/fp16). Mixed sizes in one pool cause repeated slow calls.
-3. **Warm up at start, not on the first user.** The first compiled call is slow, and the same guide says regional compilation cut compile time by 8 to 10 times.
-4. **Pricing basis changes cost more than speed does.** In [Salad's benchmark](https://blog.salad.com/stable-diffusion-gpu-benchmark-v1-4/) the 4.3 s A100 cost about 17 times more per image than the 6.6 s RTX 3060.
-5. **Scale on queue depth, not CPU.** The Kubernetes [autoscaler](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) can use external metrics. A GPU worker with one job looks as busy as one with ten.
-6. **Check what a benchmark counts.** A time per image includes the text encoder and decode. Ask what resolution, step count, and GPU a number came from before you reuse it.
+| 30 to 50 steps | The best image | About ten times the time and price | Quality is the product |
+| 1 to 4 steps | Fast and cheap | A little less quality | Interactive use, many images |
+| Warm workers | A steady wait | GPUs that do nothing | Users wait in front of the screen |
+| Start from zero | No cost when quiet | Seconds to minutes for the first job | Jobs at night |
+| An API | No GPUs to run | A higher price for each image | You start, or do not know the volume |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "Latency is steps times step time, and cost per image is GPU price per hour divided by images per hour. I would cut steps with a distilled model first, serve through a queue with workers autoscaled on queue depth, keep a small warm floor for cold starts, run a safety classifier on the output, and deliver through object storage and a CDN. I would state the quality bar, the 95th percentile budget, and cost per image." That names the model, the lever, the serving shape, and the three numbers.
+Say: "Time is steps times the time for one step, so I first try a model with few steps. Jobs are equal, so I use a queue and GPU workers, and scale on waiting jobs for each worker. I keep some workers warm for cold starts, and check each image before the user sees it."
 </Callout>
 
 <Callout type="mistake">
-Do not size the pool from average load with no headroom, or scale on CPU use. Do not quote seconds per image without the GPU, resolution, and step count. Do not forget that idle GPU hours and cold starts add to cost and tail latency.
+Do not plan the pool for the average load. And do not quote seconds for an image without the GPU, the size, and the number of steps.
 </Callout>
 
 ## Check yourself
@@ -204,12 +120,6 @@ Do not size the pool from average load with no headroom, or scale on CPU use. Do
       options: ['Average CPU use across workers', 'Number of images stored in the bucket', 'Jobs waiting per worker', 'Size of the generated image files'],
       answer: 2,
       explain: 'A worker with one job already looks busy, so CPU does not show how many jobs are waiting. Queue depth per worker tells you how long the next job will wait, and the scaler can act on it.',
-    },
-    {
-      q: 'Why is a faster GPU not always cheaper per image in the Salad benchmark?',
-      options: ['Faster GPUs use more steps for the same image', 'Newer GPUs cannot run old models without a loss in quality', 'Image cost is mostly storage, which does not change with the GPU', 'The A100 was only 1.5 times faster but cost far more per hour'],
-      answer: 3,
-      explain: 'Cost per image is price per hour divided by images per hour. The A100 made an image in 4.3 s against 6.6 s, but its hourly price was far higher, so the image cost about 17 times more.',
     },
     {
       q: 'You size an image GPU pool exactly to average load, with no headroom. What goes wrong at the next burst?',
@@ -259,7 +169,6 @@ Do not size the pool from average load with no headroom, or scale on CPU use. Do
 
 ## Further reading
 
-- [Salad: Stable Diffusion GPU benchmark, v1.4](https://blog.salad.com/stable-diffusion-gpu-benchmark-v1-4/) (the vendor numbers used above)
-- [Hugging Face Diffusers: accelerate inference](https://huggingface.co/docs/diffusers/en/optimization/fp16)
-- [Adversarial Diffusion Distillation](https://arxiv.org/abs/2311.17042) (you do not need to read the paper's math)
+- [Salad: Stable Diffusion benchmark](https://blog.salad.com/stable-diffusion-gpu-benchmark-v1-4/): speed and price for several GPUs, from a vendor
+- [Adversarial Diffusion Distillation](https://arxiv.org/abs/2311.17042): images in one to four steps
 - [Modal: cold start performance](https://modal.com/docs/guide/cold-start)

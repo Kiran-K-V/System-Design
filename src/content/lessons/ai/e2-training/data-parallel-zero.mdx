@@ -1,5 +1,5 @@
 ---
-summary: 'Data parallelism copies the model to every GPU, splits the batch, and averages the gradients. Every copy then holds all 16 bytes per parameter. ZeRO shards the optimizer states, then the gradients, then the weights across the GPUs, so per-GPU memory falls with the GPU count. Stage 3, which PyTorch calls FSDP, pays about 1.5 times the network traffic.'
+summary: 'With 64 GPUs, each one holds a full copy of the model, its gradients, and its history. That is the same data 64 times. ZeRO lets each GPU keep only its share: first of the history, then of the gradients, then of the weights. The first two are free. The last one costs more network traffic.'
 requires: ['ai/e2-training/memory-per-parameter']
 ---
 
@@ -10,154 +10,63 @@ import AiE2ZeroWalk from '../../../../components/anim/lessons/AiE2ZeroWalk.tsx';
 
 ## The problem
 
-You have 64 GPUs and a 7.5B-parameter model to train. A GPU is a chip that does many calculations at once, and AI models run on GPUs. The previous lesson said a model's training state is 16 bytes per parameter. So the model needs about 120 GB of state, and an 80 GB GPU cannot hold it.
+You have 64 GPUs with 80 GB each, and a model with 7.5 billion parameters. Training needs [16 bytes for each parameter](/learn/ai/e2-training/memory-per-parameter/), so 120 GB. It does not fit on one GPU.
 
-The obvious tool is **data parallelism**: use all 64 GPUs, each with a copy of the model, each reading a different slice of the data. It is the most common way to use many GPUs. It also does nothing for this problem. Each of the 64 GPUs still needs the full 120 GB. You bought 64 times the memory and use it to store 64 identical copies.
+But you have 64 of them. In total, that is more than 5,000 GB.
 
-This lesson answers four questions:
+The usual way to use many GPUs does not help here. Each one still needs the full 120 GB. All this memory is filled with 64 copies of the same thing.
 
-1. How does data parallelism work, and what does it cost?
-2. Why is every copy so wasteful?
-3. How does ZeRO remove the waste, one piece at a time?
-4. What does the saving cost, and when do you stop sharding?
+## Data parallelism
 
-[The Memory Per Parameter lesson](/learn/ai/e2-training/memory-per-parameter/) built the 16 bytes: weights 2, gradients 2, and optimizer states 12. We use those numbers here.
+In **data parallel** training, each GPU has a full copy of the model and reads other examples.
 
-## Question 1: how does data parallelism work?
+Think of 64 people who check the same book. Each has a copy and reads another chapter. In the evening they put their corrections together, and everyone writes the same corrections into their own copy. The next morning, all copies are equal again.
 
-**What it is.** In **data parallel** training, every GPU holds a full copy of the model. A training batch is split into equal pieces, one per GPU. Each GPU runs the forward and backward pass on its piece and gets its own gradients. Then the GPUs average their gradients, so every copy applies the same update and the copies stay identical.
+The evening meeting is an **all-reduce**: each GPU gives its gradients, and each gets the average of all. It has two halves:
 
-**The picture.** Think of 64 proofreaders, each with the same copy of a manuscript, each reading a different chapter. At the end of the day they pool their notes into one average set of corrections, and every proofreader applies that same set to their own copy. The next morning the copies still match.
-Build first
-[ ] Prefix cache tree (Live). Serving engines, "SGLang"
-Now: no visual.
-Show: requests arrive as token strips. A shared prefix follows a branch that exists and skips that work. New tokens grow a new branch. When memory is full, old branches go.
-Reuse: link to it from Prompt caching, which has no visual.
-[ ] Voice barge-in (Live). Voice agent, Build first
-[ ] Prefix cache tree (Live). Serving engines, "SGLang"
-Now: no visual.
-Show: requests arrive as token strips. A shared prefix follows a branch that exists and skips that work. New tokens grow a new branch. When memory is full, old branches go.
-Reuse: link to it from Prompt caching, which has no visual.
-[ ] Voice barge-in (Live). Voice agent, "Deep dive 2: barge-in and the turn state machine"
-Now: Ai13VoiceTurn, a 9-step walk.
-Show: caller and agent audio move on two tracks. The reader interrupts at any moment. Playback stops, queued speech is dropped, and history keeps only what the caller heard.
-Avoid: a silence-threshold slider. Ai13VoiceEndpoint was removed for that reason.
-[ ] Continuous batching (Live). Continuous batching, "The mechanism: a scheduler that runs between iterations" and "The catch: a new prompt is a big iteration"
-Now: AiE3SchedLoop, an 8-step walk. "The catch" has no visual.
-Show: requests join and leave the batch at every iteration. The reader drops in a long prompt, and every other stream stalls.
-Avoid: a load slider with throughput charts. AiE3BatchSim was removed for that reason.
-[ ] Expert routing and the hot expert (Live). Parallelism and MoE, "Expert parallelism and the all-to-all" and "When one expert is hot"
-Now: the lesson has no visual.
-Show: tokens fly to the GPU that holds their expert, then fly back. One expert gets most tokens, and every GPU waits for it. A copy of that expert splits the load.
-Avoid: a slider that only changes load bars. AiE3MoeRouter was removed for that reason.
-[ ] Fair share and borrowing (Live). LLM gateway, "Fair share and burst credit"
-Now: a results table.
-Show: three team buckets refill. A quiet team's bucket overflows, and only the overflow flows to the busy team. When the quiet team returns, it still has its full share.
-Avoid: wait-time statistics. Ai7BgFair was removed for that reason.
-[ ] Provider failover (Live). Provider failover, "Idea 2: open the switch, probe, then ramp back"
-Now: Ai9FailWalk, a 7-step walk.
-Show: the reader breaks the main provider. Traffic moves to the backup. Probes test the main provider, and traffic returns in stages.
-Reuse: build it after the backend circuit breaker, from the same simulation."Deep dive 2: barge-in and the turn state machine"
-Now: Ai13VoiceTurn, a 9-step walk.
-Show: caller and agent audio move on two tracks. The reader interrupts at any moment. Playback stops, queued speech is dropped, and history keeps only what the caller heard.
-Avoid: a silence-threshold slider. Ai13VoiceEndpoint was removed for that reason.
-[ ] Continuous batching (Live). Continuous batching, "The mechanism: a scheduler that runs between iterations" and "The catch: a new prompt is a big iteration"
-Now: AiE3SchedLoop, an 8-step walk. "The catch" has no visual.
-Show: requests join and leave the batch at every iteration. The reader drops in a long prompt, and every other stream stalls.
-Avoid: a load slider with throughput charts. AiE3BatchSim was removed for that reason.
-[ ] Expert routing and the hot expert (Live). Parallelism and MoE, "Expert parallelism and the all-to-all" and "When one expert is hot"
-Now: the lesson has no visual.
-Show: tokens fly to the GPU that holds their expert, then fly back. One expert gets most tokens, and every GPU waits for it. A copy of that expert splits the load.
-Avoid: a slider that only changes load bars. AiE3MoeRouter was removed for that reason.
-[ ] Fair share and borrowing (Live). LLM gateway, "Fair share and burst credit"
-Now: a results table.
-Show: three team buckets refill. A quiet team's bucket overflows, and only the overflow flows to the busy team. When the quiet team returns, it still has its full share.
-Avoid: wait-time statistics. Ai7BgFair was removed for that reason.
-[ ] Provider failover (Live). Provider failover, "Idea 2: open the switch, probe, then ramp back"
-Now: Ai9FailWalk, a 7-step walk.
-Show: the reader breaks the main provider. Traffic moves to the backup. Probes test the main provider, and traffic returns in stages.
-Reuse: build it after the backend circuit breaker, from the same simulation.
-**Why it exists.** It is simple, and it scales the batch with the GPU count. The only extra work is the averaging step. For a backend engineer, it resembles replicas that all must agree after every write, as in the [replication lesson](/learn/backend/04-data/replication/), except that here the agreement happens on every single step and the GPUs must wait for it.
+1. **Reduce-scatter:** add everything up, but each GPU gets only one part of the result.
+2. **All-gather:** each GPU shows its part to all others.
 
-**The averaging step.** The operation that does it is an **all-reduce**. Every GPU contributes its gradients, and every GPU ends up with the sum (or average). It is built from two smaller operations that matter later:
+The GPUs should not wait for this. As soon as the gradients of one layer are ready, they are sent, while the next layer is still computed.
 
-- **Reduce-scatter**: add the gradients across GPUs, but each GPU keeps only one slice of the result.
-- **All-gather**: each GPU holds one slice, and the operation gives every GPU all slices.
+## The waste
 
-An all-reduce is a reduce-scatter followed by an all-gather. Keep that fact in mind. It is the reason ZeRO can shard without adding traffic, which Question 4 shows.
+After the meeting, 64 GPUs hold the same weights, the same gradients, and the same history. Only the activations differ.
 
-**Overlap hides the wait.** If the GPUs wait for the whole backward pass to finish before they average, they sit idle during the network transfer. The Ultra-Scale Playbook calls that naive approach a "BIG NO-NO". The fix is a hook on each parameter. As soon as one gradient is ready, its all-reduce starts, while the backward pass keeps working on earlier layers. Gradients are also grouped into buckets, so fewer, larger transfers run instead of many small ones. The network cost then hides behind compute, as long as the network keeps up.
+Twelve of the 16 bytes are history and exact copies. They are used once, at the end of each step. Why should every GPU keep all of that?
 
-## Question 2: why is every copy wasteful?
+## ZeRO: each keeps a share
 
-**What it is.** After the averaging step, all 64 GPUs hold the same weights, gradients, and optimizer states. The copies are the same bytes. Only the activations differ, because each GPU saw different data.
+**ZeRO** removes the copies in three stages. Each one splits one more part over the GPUs:
 
-**The picture.** A company with 64 offices, each of which keeps the full set of the same company records, when each office only works on its own small file. The filing cabinets are full of duplicates.
-
-**Why it matters.** The saving is large. Of the 16 bytes per parameter, 12 are optimizer state. The optimizer state is only read and written once per step, during the update. A GPU does not need all of it at all times. It needs the part it updates.
-
-The ZeRO paper (Zero Redundancy Optimizer, from Microsoft) is built on this point. Its idea: instead of every GPU keeping everything, each GPU keeps one share, and the GPUs together keep exactly one copy. Data parallelism keeps its simple structure and its easy scaling. Memory stops being copied.
-
-## Question 3: how does ZeRO share the states?
-
-ZeRO does it in three stages. Each stage shards one more item. To **shard** something means to split it into equal parts and give each GPU one part. The stages build on each other.
-
-1. **Stage 1: shard the optimizer states.** GPU k keeps quarter k of the 32-bit master weights, momentum, and variance. It updates only its quarter. It then sends the updated weights to the others. Weights and gradients stay whole on every GPU. The paper says this gives about 4 times less memory.
-2. **Stage 2: shard the gradients too.** After the backward pass, a reduce-scatter gives each GPU only the gradient slice it needs for its optimizer shard. It frees the rest. The paper says about 8 times less memory.
-3. **Stage 3: shard the weights too.** Now no GPU holds a full copy of anything. The share per GPU is 16 bytes divided by the number of GPUs. The paper says the memory falls linearly with the number of data-parallel GPUs.
-
-Step through the four-GPU case below. The heights come from the 2, 2, and 12 byte split.
+1. **The optimizer state.** Each GPU keeps its share, updates only this share of the weights, and sends the new weights to the others.
+2. **Also the gradients.** Each GPU gets only the gradients for its share.
+3. **Also the weights.** No GPU has a full copy of anything.
 
 <AiE2ZeroWalk client:visible />
 
-### The paper's example
+For the model above on 64 GPUs, this is the state on each GPU:
 
-The ZeRO paper works one example, a 7.5B-parameter model on 64 GPUs. These are its figures for the model states per GPU, activations not included:
-
-| Method | Per-GPU memory |
+| | Memory on each GPU |
 |---|---|
-| Plain data parallel | 120 GB |
-| Stage 1 | 31.4 GB |
-| Stage 2 | 16.6 GB |
-| Stage 3 | 1.9 GB |
+| Only data parallel | 120 GB |
+| Stage 1 | About 31 GB |
+| Stage 2 | About 17 GB |
+| Stage 3 | About 2 GB |
 
-Look at the pattern. Stage 1 gets most of the way in one step, but it stops at about 30 GB, because the weights and gradients are still whole. Each further stage helps less in the first step and more as the GPU count grows. Stage 3 is the only one where adding GPUs keeps reducing the share.
+Stage 1 gives the most at once. But only with stage 3 does each additional GPU make the share smaller. Activations come on top in all cases.
 
-The paper's headline: with all three stages, a trillion-parameter model can train on 1,024 NVIDIA GPUs, because the states come to 16 GB per GPU. That is the paper's claim, for states only.
+## What it costs
 
-Read the result as a plan, not a promise. The estimate counts model states. Activations and buffers also need room, and the [Memory Per Parameter](/learn/ai/e2-training/memory-per-parameter/) lesson covered how to cut activations.
+**Stages 1 and 2 are free.** They send the same amount as before. Remember the two halves: first each GPU gets one part of the sum, and that is all it needs to update its share. Then all share the result. It is the same traffic, only with the update in between.
 
-## Question 4: what does sharding cost?
+**Stage 3 costs about 1.5 times the traffic.** A GPU does not have the weights of the layer that it must compute. So before each layer, the GPUs collect its weights, use them, and drop them. This happens on the way forward and again on the way back.
 
-**What it is.** Network traffic. The paper counts it in units of the parameter count, per step.
+It is like a kitchen without own shelves. There is one shared store. Before each dish, everyone passes around what is needed.
 
-- Plain data parallel: an all-reduce of the gradients. The paper counts it as 2 units.
-- Stage 1: also 2 units. The all-reduce becomes a reduce-scatter plus an all-gather of the updated weights. The two together are an all-reduce, so the total is the same.
-- Stage 2: also 2 units. The paper says the total is exactly the same as plain data parallel. The Playbook agrees: stage 2 equals vanilla data parallel in traffic.
-- Stage 3: 3 units, which the paper calls 1.5 times the baseline.
+The wait can be hidden. While layer 5 is computed, the weights of layer 6 are already on their way. This works if the network brings them before layer 5 is finished. Inside one server, connections are very fast. Between servers they are slower, and then GPUs wait.
 
-**Why stage 3 costs more.** In stages 1 and 2, every GPU still has all the weights, so the forward and backward pass run without waiting for anyone. In stage 3, no GPU holds the weights of the layer it must run. So before each layer, the GPUs all-gather that layer's weights, use them, and free them. The backward pass needs them again, so it gathers a second time. That second gather is the extra traffic.
-
-**The picture.** Instead of every cook keeping every ingredient on their own shelf, the kitchen has one shared pantry, with each cook holding a share. Before each dish, the cooks pass around what is needed, use it, and put it back. It saves shelf space and adds walking.
-
-**Why it is often acceptable.** The Playbook says the extra traffic "is actually not a big deal" because it overlaps with compute. While the GPUs work on layer n, the next layer's weights are already being gathered. This is called prefetching. It works if the network is fast enough to deliver the next layer before the current one finishes. That condition is the catch. A fast link inside one server may keep up. A slower link between servers may not, and the GPUs then wait.
-
-**FSDP.** PyTorch's implementation of stage 3 is called **FSDP**, for Fully Sharded Data Parallel. The Playbook names it as such. The idea is the same as the ZeRO paper. If you use PyTorch, FSDP is how you get this behavior. DeepSpeed, from the ZeRO authors, is the other widely used implementation.
-
-## When to stop sharding
-
-The stages are a ladder. Each rung saves more memory and adds more risk. A simple rule: **use the lowest stage that fits.**
-
-| If | Then |
-|---|---|
-| The states fit on one GPU with room for activations | Plain data parallel. No sharding. |
-| The states almost fit | Stage 1 or 2, which add no network traffic |
-| The states do not fit even at stage 2 | Stage 3 (FSDP), and check that the network can overlap the gathers |
-| A single layer is too large for one GPU, or stage 3 is too slow | Split the model itself: the [Tensor, Pipeline, Sequence, and Expert Parallelism](/learn/ai/e2-training/model-parallelism/) lesson |
-
-The last row needs one note. In stage 3, a GPU gathers a whole layer's weights to run that layer, so one layer must fit on one GPU. Our reading: that is a real limit of sharding, and it is one reason very large models use model parallelism as well. The [Tensor, Pipeline, Sequence, and Expert Parallelism](/learn/ai/e2-training/model-parallelism/) lesson covers it.
-
-The Playbook also gives a rule of thumb that data parallel size should not grow past about 512. It is guidance from one guide, not a law.
+In PyTorch, stage 3 is called **FSDP**, Fully Sharded Data Parallel.
 
 <Diagnose
   client:visible
@@ -197,37 +106,32 @@ The Playbook also gives a rule of thumb that data parallel size should not grow 
   ]}
 />
 
+## Use the lowest stage that fits
+
+| Situation | Choose |
+|---|---|
+| Everything fits, with room for activations | Only data parallel |
+| It almost fits | Stage 1 or 2 |
+| The weights do not fit either | Stage 3, and check the network |
+| One layer is too large, or stage 3 is too slow | Split the model itself. See [the next lesson](/learn/ai/e2-training/model-parallelism/) |
+
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
-|---|---|---|---|
-| Plain data parallel | Simplest, fastest per step | Every GPU holds all 16 bytes | The model state fits with room for activations |
-| ZeRO stage 1 | About 4 times less state, no added traffic | Weights and gradients stay whole | The optimizer states are what overflows |
-| ZeRO stage 2 | About 8 times less, no added traffic | More code paths | Weights fit but optimizer and gradients do not |
-| ZeRO stage 3 (FSDP) | State falls with GPU count | About 1.5 times the traffic, needs fast links | The weights themselves do not fit |
-| Add model parallelism | Room beyond what sharding gives | Layout complexity, new failure modes | A layer is too big or the link is too slow |
-
-## What experienced teams know
-
-1. **Stages 1 and 2 are nearly free.** The ZeRO paper states the same communication volume as data parallel for both. If the states almost fit, try them before stage 3.
-2. **Stage 3 costs 1.5 times the traffic.** The paper puts it at 3 units against 2. Check your link speed before you pick it.
-3. **Prefetching decides whether stage 3 is cheap.** The Ultra-Scale Playbook says the cost is manageable because the next layer's weights are gathered during the current layer's compute. It works only if the network is fast enough.
-4. **Overlap the gradient sync.** The same guide says to start each gradient's all-reduce as soon as it is ready and to use buckets, rather than wait for the backward pass to end.
-5. **Do the sums per GPU, not in total.** The paper's 7.5B example shows 120 GB falling to 1.9 GB per GPU at stage 3 on 64 GPUs. The total memory used is still 16 bytes times the model, so you save memory per device, not in total.
-6. **Sharding leaves activations alone.** The ZeRO paper treats activation memory as a separate problem and discusses checkpointing for it. Plan both.
+| Choice | You gain | You pay |
+|---|---|---|
+| Data parallel | Simple and fast | A full copy on each GPU |
+| Stage 1 | Up to 4 times less state | Almost nothing |
+| Stage 2 | Up to 8 times less state | A little more complexity |
+| Stage 3 | Less with each additional GPU | 1.5 times the traffic |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "Plain data parallel copies the model to every GPU, so each holds all 16 bytes per parameter. ZeRO removes the copies in three stages: optimizer states, then gradients, then weights. Stages 1 and 2 add no traffic. Stage 3, which PyTorch calls FSDP, gathers weights before each layer and costs about 1.5 times the traffic, so it needs fast links and prefetching. I would use the lowest stage that fits, and past that I would add model parallelism." Then name what ZeRO does not shard: the activations.
+Say: "Data parallelism splits the examples and copies the model, so each GPU needs all 16 bytes for each parameter. ZeRO splits the optimizer state, then the gradients, then the weights. The first two add no traffic. The third collects weights before each layer, so it needs a fast network. I take the lowest stage that fits."
 </Callout>
 
 <Callout type="mistake">
-Do not say "data parallelism splits the model". It splits the batch and copies the model. Do not say ZeRO reduces total memory: it reduces memory per GPU by removing duplicates. Do not pick stage 3 by default, because it carries the most traffic. And do not forget that the paper's per-GPU figures count states only.
-</Callout>
-
-<Callout type="deep" title="Why an all-reduce equals a reduce-scatter plus an all-gather">
-An all-reduce gives every GPU the full sum. Break it in two. A reduce-scatter makes each GPU own one slice of the sum. An all-gather then hands every GPU all the slices. If each GPU only needs its own slice, as in stages 1 and 2 where each GPU updates only its own shard, it can skip the second half until the updated weights need to be shared. That is why sharding the optimizer states does not add traffic: the same bytes cross the network, in a different order.
+Do not say that data parallelism splits the model. And do not start with stage 3 because it saves the most.
 </Callout>
 
 ## Check yourself
@@ -284,6 +188,6 @@ An all-reduce gives every GPU the full sum. Break it in two. A reduce-scatter ma
 
 ## Further reading
 
-- [ZeRO: Memory Optimizations Toward Training Trillion Parameter Models](https://arxiv.org/abs/1910.02054): the three stages, the 7.5B example, and the communication counts. Sections on partitioning are the useful part.
-- [The Ultra-Scale Playbook](https://nanotron-ultrascale-playbook.static.hf.space/): data parallelism, ZeRO, and FSDP, with the overlap tricks.
-- [PyTorch FSDP tutorial](https://pytorch.org/tutorials/intermediate/FSDP_tutorial.html): the PyTorch API for stage 3.
+- [ZeRO](https://arxiv.org/abs/1910.02054): the three stages and this example
+- [The Ultra-Scale Playbook](https://nanotron-ultrascale-playbook.static.hf.space/)
+- [PyTorch: FSDP tutorial](https://pytorch.org/tutorials/intermediate/FSDP_tutorial.html)
