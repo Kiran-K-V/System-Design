@@ -13,6 +13,8 @@ const GAP = 0.2;
 const LEAD = 0.15;
 /** Audio to collect before going on, once playback has caught up with generation. In seconds. */
 const RESERVE = 3;
+/** How long threads may take to start before one thread takes over. In milliseconds. */
+const THREADS_TIMEOUT = 8000;
 /** Judge the device only after this much generated audio, in seconds. */
 const JUDGE_AFTER = 8;
 
@@ -60,8 +62,15 @@ export function loadVoice(onProgress: (megabytes: number) => void): Promise<void
   loading ??= (async () => {
     const { PhononTTS } = await import('phonon-tts');
     // The player downloads what is missing, so it still works where the browser has no cache storage.
-    await files.catch(() => {});
-    tts = await PhononTTS.load({ lang: 'en', ...VOICE_FILES });
+    const have = await files.then(
+      () => true,
+      () => false,
+    );
+    const start = (threads: number | 'auto') => PhononTTS.load({ lang: 'en', threads, ...VOICE_FILES });
+    const starts = [start('auto')];
+    // Some browsers allow threads but never start them. With the files here, a start takes a second or two, so a long wait means that.
+    if (have && crossOriginIsolated) starts.push(new Promise((resolve) => setTimeout(resolve, THREADS_TIMEOUT)).then(() => tts ?? start(1)));
+    tts = await Promise.race(starts);
   })().catch((e) => {
     loading = null;
     throw e;

@@ -6,6 +6,8 @@
 // Vite gives the same built files that the phonon-tts worker uses.
 import wasmUrl from 'phonon-tts/wasm/phonon_tts_bg.wasm?url';
 import simdWasmUrl from 'phonon-tts/wasm/phonon_tts_simd_bg.wasm?url';
+import threadsWasmUrl from 'phonon-tts/wasm-threads/phonon_tts_bg.wasm?url';
+import threadsSimdWasmUrl from 'phonon-tts/wasm-threads/phonon_tts_simd_bg.wasm?url';
 // Not part of the package's public files, so it comes by path, without types.
 // @ts-expect-error
 import { hasRelaxedSimd } from '../../node_modules/phonon-tts/simd.js';
@@ -36,6 +38,8 @@ export const VOICE_FILES = {
   },
   wasmUrl,
   simdWasmUrl,
+  threadsWasmUrl,
+  threadsSimdWasmUrl,
 };
 const SMALL = [VOICE_FILES.model.tokenizer, VOICE_FILES.model.config, ...Object.values(VOICE_FILES.model.voices)];
 
@@ -115,7 +119,9 @@ export async function preloadVoice() {
       if (!lock) return;
       await downloadVoice();
       // The browser's own cache keeps this one. The player asks for the same URL.
-      await fetch(hasRelaxedSimd() ? wasmUrl : simdWasmUrl);
+      // Threads need the headers in vercel.json.
+      const threads = crossOriginIsolated && navigator.hardwareConcurrency > 1;
+      await fetch(hasRelaxedSimd() ? (threads ? threadsWasmUrl : wasmUrl) : threads ? threadsSimdWasmUrl : simdWasmUrl);
     });
   } catch {
     // The press of play tries again, and reports it.
