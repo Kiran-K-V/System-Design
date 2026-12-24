@@ -7,17 +7,14 @@
 import { onPage, once } from './page';
 import { activeBlock, enterFocus, followBlock, lessonBlocks, lockFocus } from './focusMode';
 import * as natural from './naturalVoice';
+import { holdMedia, onMedia } from './mediaHold';
+import { EASTON, HAVE_KEY, VOICE_KEY, savesData } from './voiceFiles';
 import { rankVoices, speechFor, type Speech } from './speechText';
 import { rangesFor } from './spokenRanges';
 
 /** loading: getting the natural voice. waiting: stopped at a question, and play goes on to the next block. */
 type State = 'idle' | 'loading' | 'playing' | 'paused' | 'waiting';
 
-/** The voice the reader picked: EASTON or a device voice. Empty when they never picked one. */
-const VOICE_KEY = 'sd-reader-voice';
-const EASTON = 'easton';
-/** Set after the first download, so the button stops warning about it. */
-const HAVE_KEY = 'sd-easton-downloaded';
 const VOICE_MB = 65;
 /** Measured on a whole lesson at normal speed. */
 const CHARS_PER_SECOND = 15.7;
@@ -25,8 +22,8 @@ const RATE_KEY = 'sd-rate';
 const RATES = [0.8, 1, 1.2, 1.4, 1.6, 1.8];
 /** Above this, a common laptop makes the natural voice slower than it plays. */
 const NATURAL_MAX_RATE = 1.4;
-/** Texts to generate ahead of the one that plays. */
-const AHEAD = 3;
+/** Texts to generate ahead of the one that plays. A phone slows a page down in the background, so this is a reserve of a minute or more. */
+const AHEAD = 8;
 /** A network voice can hang without an error. After this long with no sound, try the next voice. */
 const START_TIMEOUT = 6000;
 /** Some engines drop a speak() that comes straight after cancel(). */
@@ -71,8 +68,6 @@ const chosenVoice = () => {
   return list.find((v) => v.voiceURI === saved) ?? list[0];
 };
 
-/** The browser asks sites to save data, so a 65 MB voice is not a fair default. */
-const savesData = () => !!(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData;
 const usesNatural = () => {
   if (naturalOff) return false;
   const list = voices();
@@ -169,6 +164,7 @@ const setState = (next: State) => {
   state = next;
   // While paused the reader may scroll to a new place to start from. At a question, play always means "next block".
   lockFocus(active() || state === 'waiting');
+  holdMedia(active() && usesNatural());
   paint();
 };
 
@@ -246,7 +242,6 @@ const speakNatural = async () => {
       paintLoad(0);
       setState('loading');
       await natural.loadVoice(paintLoad);
-      store(HAVE_KEY, '1');
       if (id !== run) return;
       setState('playing');
     }
@@ -382,6 +377,12 @@ addEventListener('sd-focus-jump', () => {
 });
 addEventListener('sd-focus-exit', stop);
 addEventListener('pagehide', stop);
+// The lock screen, a headset button, or another app that takes the sound.
+onMedia({
+  play: () => active() || play(),
+  pause: () => active() && pause(),
+});
+addEventListener('sd-voice-ready', paintLabel);
 document.addEventListener('astro:before-swap', stop);
 synth?.addEventListener?.('voiceschanged', paintVoices);
 addEventListener('online', paintVoices);

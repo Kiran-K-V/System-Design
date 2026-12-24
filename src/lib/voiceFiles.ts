@@ -1,0 +1,124 @@
+/**
+ * The files of the natural voice, about 65 MB, pinned to one version.
+ * They go into the cache that phonon-tts reads, under the same URLs, so the player finds them there.
+ * The model arrives in pieces. A finished piece is kept, so a visit that ends early does not start again from zero.
+ */
+// Vite gives the same built files that the phonon-tts worker uses.
+import wasmUrl from 'phonon-tts/wasm/phonon_tts_bg.wasm?url';
+import simdWasmUrl from 'phonon-tts/wasm/phonon_tts_simd_bg.wasm?url';
+// Not part of the package's public files, so it comes by path, without types.
+// @ts-expect-error
+import { hasRelaxedSimd } from '../../node_modules/phonon-tts/simd.js';
+
+const MODEL = 'https://huggingface.co/gradium/phonon-31m-en/resolve/92741c5b07d085ff840e26fea8ce43110b87852f';
+const WEIGHTS = `${MODEL}/model.q8.gguf`;
+const WEIGHTS_BYTES = 64_512_352;
+
+export const VOICE = 'Easton';
+export const VOICE_FILES = {
+  model: {
+    weights: { q8: WEIGHTS },
+    tokenizer: `${MODEL}/tokenizer.json`,
+    config: `${MODEL}/config.json`,
+    voices: {
+      [VOICE]: 'https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices/LMDIYE0Oa377Qh6Z.safetensors',
+    },
+  },
+  wasmUrl,
+  simdWasmUrl,
+};
+const SMALL = [VOICE_FILES.model.tokenizer, VOICE_FILES.model.config, VOICE_FILES.model.voices[VOICE]];
+
+/** The cache name inside phonon-tts 0.10. */
+const CACHE = 'phonon-tts-v1';
+const PIECES_CACHE = 'sd-voice-pieces';
+const PIECE = 4 * 1024 * 1024;
+const LANES = 4;
+
+/** The voice the reader picked: EASTON or a device voice. Empty when they never picked one. */
+export const VOICE_KEY = 'sd-reader-voice';
+export const EASTON = 'easton';
+/** Set when every file is on this device. */
+export const HAVE_KEY = 'sd-easton-downloaded';
+
+let downloading: Promise<void> | null = null;
+let onProgress: (megabytes: number) => void = () => {};
+
+const fetchPiece = async (from: number, to: number, count: (bytes: number) => void): Promise<Blob> => {
+  const response = await fetch(WEIGHTS, { headers: { Range: `bytes=${from}-${to - 1}` } });
+  if (response.status !== 206 || !response.body) throw new Error(`Voice piece: HTTP ${response.status}`);
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  const reader = response.body.getReader();
+  for (let r = await reader.read(); !r.done; r = await reader.read()) {
+    chunks.push(r.value);
+    count(r.value.length);
+  }
+  const blob = new Blob(chunks);
+  if (blob.size !== to - from) throw new Error('Voice piece: cut short');
+  return blob;
+};
+
+const downloadWeights = async (cache: Cache) => {
+  if (await cache.match(WEIGHTS)) return;
+  const kept = await caches.open(PIECES_CACHE);
+  const pieces: Blob[] = [];
+  let bytes = 0;
+  const count = (n: number) => onProgress((bytes += n) / 1e6);
+  let next = 0;
+  const lane = async () => {
+    for (let i = next++; i * PIECE < WEIGHTS_BYTES; i = next++) {
+      const from = i * PIECE;
+      const key = `${WEIGHTS}?piece=${from}`;
+      const hit = await kept.match(key);
+      if (hit) {
+        pieces[i] = await hit.blob();
+        count(pieces[i].size);
+        continue;
+      }
+      pieces[i] = await fetchPiece(from, Math.min(from + PIECE, WEIGHTS_BYTES), count);
+      await kept.put(key, new Response(pieces[i]));
+    }
+  };
+  await Promise.all(Array.from({ length: LANES }, lane));
+  await cache.put(WEIGHTS, new Response(new Blob(pieces), { headers: { 'content-length': String(WEIGHTS_BYTES) } }));
+  await caches.delete(PIECES_CACHE);
+};
+
+/** Get every file that is not on this device yet. One download runs at a time, and `progress` moves to the latest caller. */
+export function downloadVoice(progress: (megabytes: number) => void = () => {}): Promise<void> {
+  onProgress = progress;
+  downloading ??= (async () => {
+    const cache = await caches.open(CACHE);
+    await downloadWeights(cache);
+    await Promise.all(SMALL.map(async (url) => (await cache.match(url)) ?? cache.add(url)));
+    localStorage.setItem(HAVE_KEY, '1');
+    dispatchEvent(new Event('sd-voice-ready'));
+  })().catch((e) => {
+    downloading = null;
+    throw e;
+  });
+  return downloading;
+}
+
+type Connection = { saveData?: boolean; effectiveType?: string };
+const connection = (navigator as Navigator & { connection?: Connection }).connection;
+
+/** The browser asks sites to save data, so a 65 MB voice is not a fair default. */
+export const savesData = () => !!connection?.saveData;
+
+/** Get the voice in the background, so the first press of play does not wait for it. */
+export async function preloadVoice() {
+  try {
+    const picked = localStorage.getItem(VOICE_KEY);
+    if (savesData() || /2g/.test(connection?.effectiveType ?? '') || (picked && picked !== EASTON)) return;
+    // Two open tabs would both download it. The second one leaves it to the first.
+    await navigator.locks.request('sd-voice', { ifAvailable: true }, async (lock) => {
+      if (!lock) return;
+      await downloadVoice();
+      // The browser's own cache keeps this one. The player asks for the same URL.
+      await fetch(hasRelaxedSimd() ? wasmUrl : simdWasmUrl);
+    });
+  } catch {
+    // The press of play tries again, and reports it.
+  }
+}
