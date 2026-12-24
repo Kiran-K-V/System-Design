@@ -163,10 +163,13 @@ const PLAIN = 40;
 
 const norm = (lang: string) => lang.replace('_', '-').toLowerCase();
 
+/** eSpeak lists each voice again for about 100 speaker variants, such as "English (America)+Adam espeak-ng". */
+const VARIANT = /\+.*espeak/i;
+
 /** English voices this device can use now, best first. */
 export function rankVoices<V extends Voice>(voices: V[], locale: string, online: boolean): V[] {
   const wanted = norm(locale).startsWith('en-') ? norm(locale) : 'en-us';
   const score = (v: V) =>
     (VOICE_RANK.find(([p]) => p.test(v.name))?.[1] ?? PLAIN) + (norm(v.lang) === wanted ? 5 : norm(v.lang) === 'en-us' ? 3 : 0) + (v.default ? 1 : 0);
-  return voices.filter((v) => /^en\b/.test(norm(v.lang)) && (online || v.localService)).sort((a, b) => score(b) - score(a));
+  return voices.filter((v) => /^en\b/.test(norm(v.lang)) && !VARIANT.test(v.name) && (online || v.localService)).sort((a, b) => score(b) - score(a));
 }

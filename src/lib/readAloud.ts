@@ -60,6 +60,18 @@ const note = (text: string) => {
   el.hidden = !text;
 };
 
+/** Say why nothing plays. In focus reading only the bar is on screen, so the message goes there. */
+const explainNoVoice = () => {
+  if (document.documentElement.dataset.focus) {
+    note('This browser has no English voice.');
+    return;
+  }
+  const help = document.getElementById('listen-help');
+  if (!help) return;
+  help.querySelector<HTMLElement>('[data-linux]')!.hidden = !/Linux/.test(navigator.userAgent) || /Android/.test(navigator.userAgent) || !/Chrome/.test(navigator.userAgent);
+  help.hidden = false;
+};
+
 const paint = () => {
   const bar = document.getElementById('focus-bar');
   if (!bar) return;
@@ -73,6 +85,8 @@ const paint = () => {
 const paintVoices = () => {
   const list = voices();
   document.querySelectorAll<HTMLElement>('[data-listen-ui]').forEach((el) => (el.hidden = !list.length));
+  const help = document.getElementById('listen-help');
+  if (help && list.length) help.hidden = true;
   const select = document.querySelector<HTMLSelectElement>('[data-listen-voice]');
   if (!select || !list.length) return;
   const saved = load(VOICE_KEY);
@@ -95,10 +109,10 @@ const silence = () => {
 };
 
 const stop = () => {
+  note('');
   if (state === 'idle') return;
   silence();
   block = null;
-  note('');
   setState('idle');
 };
 
@@ -186,7 +200,11 @@ const restart = () => {
 
 const play = () => {
   const blocks = lessonBlocks();
-  if (!blocks.length || !voices().length) return;
+  if (!blocks.length) return;
+  if (!voices().length) {
+    explainNoVoice();
+    return;
+  }
   note('');
   if (state === 'waiting') {
     if (!advance()) {
@@ -243,7 +261,7 @@ addEventListener('keydown', (e) => {
 export function initReadAloud() {
   const btn = document.getElementById('listen-btn');
   const bar = document.getElementById('focus-bar');
-  if (!btn || !bar || !synth) return;
+  if (!btn || !bar) return;
   if (once(btn)) btn.addEventListener('click', toggle);
   const toggleBtn = bar.querySelector('[data-listen-toggle]');
   if (once(toggleBtn)) {
