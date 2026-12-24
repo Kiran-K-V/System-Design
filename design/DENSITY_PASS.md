@@ -19,7 +19,7 @@ Update this table after every phase. A new session continues from the first phas
 | 3 | Backend: merges 7 and 8, the three possible backend merges, case study split, trim Building Systems with AI and Shipping Changes Safely | done 2026-12-23 |
 | 4 | AI: Real Systems, Measuring Quality | done 2026-12-24 |
 | 5 | AI optional modules: Fine-tuning, Voice/Image/Video, Recommendations/Ads/Fraud, Training Large Models (merge 6), Inside an Inference Server | done 2026-12-24 |
-| 6 | Final check of the whole site, both track homes, and the docs | open |
+| 6 | Final check of the whole site, both track homes, and the docs | done 2026-12-24 |
 
 ## Approved merges
 
@@ -184,3 +184,20 @@ print(n, 'links; broken:', {k: v[:2] for k, v in bad.items()})
 - `data-parallel-zero` contained a pasted to-do list for animations, twice, in the middle of a section. It is gone from the lesson. The same list is in `ANIMATION_CHECKLIST.md`.
 - `gpu-autoscaling` lost its worked example with numbers, as the numbers policy asks. The steps of the plan stay.
 - Homes: goodput and the knee in `serving-engines`, preemption and shared blocks in `paged-attention`, chunked prefill in `continuous-batching`, the time between checkpoints in `mixed-precision-checkpoints`, hot experts in `parallelism-moe`.
+
+### Phase 6
+
+- Every lesson and every other main page was opened in a browser on the built site, and every step-through animation was stepped. No errors.
+- The committed state was also built alone, without uncommitted work from other sessions. No broken links.
+- The drills page groups by part. The 16 lessons of "More Case Studies" are under "Extra practice" there.
+- Sentences in unchanged lessons that say what a trimmed lesson covers were checked. All still hold.
+
+### Result
+
+Counted from the start of phase 1. A count leaves out imports, quizzes, drills, and Further reading.
+
+| | Lessons before | Lessons after | Words before | Words after |
+|---|---|---|---|---|
+| Backend | 124 | 122 | about 260,900 | about 228,100 |
+| AI | 145 | 137 | about 374,700 | about 154,500 |
+| Whole site | 269 | 259 | about 635,700 | about 382,600 |

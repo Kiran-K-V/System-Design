@@ -70,7 +70,7 @@ export default function AiE2FourDGrid() {
                 ['Tokens per batch', t.tokensPerBatch],
                 ['TFLOPs per GPU', String(t.tflops)],
                 ['BF16 model FLOPs utilization', `${t.mfu}%`],
-                ['Servers in one tensor group (our reading)', `${Math.ceil(t.tp / GPUS_PER_SERVER)}`],
+                ['Servers in one tensor group', `${Math.ceil(t.tp / GPUS_PER_SERVER)}`],
               ].map(([k, v]) => (
                 <tr key={k} className="border-b border-line/60">
                   <td className="py-1.5 pr-2 text-muted">{k}</td>
