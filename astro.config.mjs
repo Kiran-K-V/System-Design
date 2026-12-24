@@ -39,6 +39,11 @@ export default defineConfig({
     plugins: [tailwindcss()],
     // phonon-tts starts its own module worker and WebAssembly file by URL. Pre-bundling breaks those paths.
     optimizeDeps: { exclude: ['phonon-tts'] },
-    worker: { format: 'es' },
+    worker: {
+      format: 'es',
+      // Browsers keep these files for a year, headers included, and block a worker whose saved copy lacks the headers in vercel.json.
+      // If those headers change, change this name too.
+      rolldownOptions: { output: { entryFileNames: '_astro/[name]-isolated-[hash].js', chunkFileNames: '_astro/[name]-isolated-[hash].js' } },
+    },
   },
 });
