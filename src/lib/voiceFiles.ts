@@ -53,16 +53,11 @@ export const HAVE_KEY = 'sd-easton-downloaded';
 let downloading: Promise<void> | null = null;
 let onProgress: (megabytes: number) => void = () => {};
 
-const fetchPiece = async (from: number, to: number, count: (bytes: number) => void): Promise<Blob> => {
+const fetchPiece = async (from: number, to: number): Promise<Blob> => {
   const response = await fetch(WEIGHTS, { headers: { Range: `bytes=${from}-${to - 1}` } });
-  if (response.status !== 206 || !response.body) throw new Error(`Voice piece: HTTP ${response.status}`);
-  const chunks: Uint8Array<ArrayBuffer>[] = [];
-  const reader = response.body.getReader();
-  for (let r = await reader.read(); !r.done; r = await reader.read()) {
-    chunks.push(r.value);
-    count(r.value.length);
-  }
-  const blob = new Blob(chunks);
+  if (response.status !== 206) throw new Error(`Voice piece: HTTP ${response.status}`);
+  // A blob, not a read loop: thousands of small reads block the page while the reader uses it.
+  const blob = await response.blob();
   if (blob.size !== to - from) throw new Error('Voice piece: cut short');
   return blob;
 };
@@ -72,20 +67,15 @@ const downloadWeights = async (cache: Cache) => {
   const kept = await caches.open(PIECES_CACHE);
   const pieces: Blob[] = [];
   let bytes = 0;
-  const count = (n: number) => onProgress((bytes += n) / 1e6);
   let next = 0;
   const lane = async () => {
     for (let i = next++; i * PIECE < WEIGHTS_BYTES; i = next++) {
       const from = i * PIECE;
       const key = `${WEIGHTS}?piece=${from}`;
       const hit = await kept.match(key);
-      if (hit) {
-        pieces[i] = await hit.blob();
-        count(pieces[i].size);
-        continue;
-      }
-      pieces[i] = await fetchPiece(from, Math.min(from + PIECE, WEIGHTS_BYTES), count);
-      await kept.put(key, new Response(pieces[i]));
+      pieces[i] = hit ? await hit.blob() : await fetchPiece(from, Math.min(from + PIECE, WEIGHTS_BYTES));
+      onProgress((bytes += pieces[i].size) / 1e6);
+      if (!hit) await kept.put(key, new Response(pieces[i]));
     }
   };
   await Promise.all(Array.from({ length: LANES }, lane));
