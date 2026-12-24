@@ -1,220 +1,130 @@
 ---
-summary: 'In a chat assistant the KV cache is the conversation, and GPU memory, not compute, is the limit. A cache miss re-reads the whole history, so routing, history edits, and launch spikes are all cache decisions. Size 10,000 chats, price a miss, and plan what to shed.'
+summary: 'In a chat, the work that the GPU remembers is the conversation, and GPU memory runs out before computing power does. So send each turn back to the engine that remembers it, change the history in a way that keeps that memory useful, and write down what to drop when no more GPUs exist.'
 requires: ['ai/a2-inference-cost/gpu-memory-math', 'ai/a3-llm-apis/streaming', '11-breakdowns/chatgpt']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import Math from '../../../../components/lesson/Math.astro';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai13ChatBuild from '../../../../components/anim/lessons/Ai13ChatBuild.tsx';
 import Ai13ChatPrefix from '../../../../components/anim/lessons/Ai13ChatPrefix.tsx';
 
 ## The problem
 
-A user has a 30-turn conversation with an assistant. Turn 31 is one short question. The model keeps no memory, so it must read all 30 earlier turns again. If the GPU (a chip that does many calculations at once, where AI models run) still holds the work it did for them, the answer starts in about a tenth of a second. If not, the GPU repeats that work and the user waits ten times longer. The first case is a **cache hit**. The second is a **cache miss**.
+A user has a chat of 30 turns. Turn 31 is one short question. The model has no memory, so it must read all 30 turns again.
 
-Evan Morikawa, who led applied engineering at OpenAI, said it plainly: "In practice, GPU RAM, not compute resource, is the most frequent bottleneck for LLM operations." An LLM is a large language model, the kind of AI model that reads and writes text. An idle chat "may get evicted from the system (the GPU cache)", and then "we need to recompute a whole ChatGPT conversation again" ([Pragmatic Engineer](https://newsletter.pragmaticengineer.com/p/scaling-chatgpt), February 2024). This lesson has one axis: **in a chat, the KV cache is the conversation state, and it lives in scarce GPU memory.**
+If the GPU still holds its work from the earlier turns, the answer starts in about a tenth of a second. This is a **cache hit**. If not, it reads the whole history again, and the user waits ten times longer. This is a **cache miss**.
+
+That stored work is the **KV cache**, and it lives in GPU memory, which is scarce. Evan Morikawa, who led engineering for ChatGPT, said it this way: "GPU RAM, not compute resource, is the most frequent bottleneck."
 
 <CrossTrackLink id="11-breakdowns/chatgpt">
-The backend lesson builds the chat app. Tokens stream over server-sent events. A queue and continuous batching keep GPUs busy. Token budgets keep users fair, and a run id lets a dropped stream resume. We do not repeat that. This lesson covers only serving, evals, and cost: what the GPU must remember between turns, and what to do when memory or GPUs run out.
+The backend lesson builds the chat app: streaming, a queue, fair limits, and a stream that can continue after a lost connection. This lesson covers only what the GPU must remember between turns, and what to do when memory runs out.
 </CrossTrackLink>
 
-## Requirements and the quality bar
+## What it must do
 
-**Functional.** Streaming chat with history: send a message, get tokens back, continue any old chat. **Out of scope:** tools and browsing, images and voice (lessons [Vision Encoders and VLMs](/learn/ai/a12-multimodal/vlms/) and [Speech Pipeline](/learn/ai/a12-multimodal/speech-pipeline/)), sharing, and search over old chats.
+Streaming chat with history. A user can return to any old chat.
 
-**Non-functional.** These numbers are our choices.
+| Quality bar (our example) | Target |
+|---|---|
+| Time to the first token | Under 1 second for 95 of 100 turns, for chats up to 8,000 tokens |
+| Speed after that | At least 20 tokens a second for each user |
+| Both together | At least 90% of turns meet both targets |
+| Too much load | Service gets worse in a planned order |
 
-- **TTFT** (time to first token, measured at the client with queue wait included): P95 under 1 second for chats up to 8,000 tokens. **P95** means 95 of 100 turns are faster.
-- **TPOT** (time per output token, the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson): P95 under 50 ms, which is 20 tokens per second per user.
-- **Quality:** pass bars on a golden set, and an unsafe-output rate under a bar you set.
-- **Capacity:** if load exceeds the GPUs, degrade in a planned order.
+The third line is the **goodput**: the share of work that is fast enough to be useful. It is a different number from tokens per second, as the drill shows.
 
-The **bar** is the share of turns that meet both latency targets, which are the **SLO** (service level objective, a stated target). At least 90% must. We call that rate **goodput**. It is not raw tokens per second, and the drill shows how they split.
+## Test plan
 
-## Eval plan
+Add a **long-chat set** to the normal golden set. Each case needs a fact from turn 3 of a very long chat. It shows what is lost when the history is cut or summarized.
 
-The [AI Design Method](/learn/ai/a0-orientation/ai-design-method/) lesson says to write the eval before the design. **Offline:** a golden set of chats with checked answers (the [Golden Sets, Synthetic Data, and Contamination](/learn/ai/a8-evals/golden-sets/) lesson), run on every model, quantization, or prompt change, plus an attack set (the [Jailbreaks and Red-Teaming](/learn/ai/a10-safety/jailbreaks-redteam/) lesson). Add a **long-chat set**: chats of 8,000 to 32,000 tokens, each with a question that needs a fact from turn 3. It tests the history strategy in deep dive 2, because summaries lose detail.
+Report speed, hit rate, and quality by chat length. A miss costs more as the chat grows, and an average hides this.
 
-**Online:** thumbs, regenerate rate, and abandon rate, the share of users who close the stream before the first token. That is how slow TTFT shows up as lost users. Compare changes with an A/B test (the [Online Evals and A/B for LLM Features](/learn/ai/a8-evals/online-evals-ab/) lesson).
+## Why memory is the limit
 
-**The slice that matters is chat length.** Report TTFT, hit rate, and quality for under 2K, 2K to 8K, and over 8K tokens. The average hides the problem, because miss cost grows faster than length. The Diagnose below is built on that.
+A miss must compute over the whole history. A hit computes only the new message. For a 70-billion-parameter model on eight GPUs:
 
-## Budgets
-
-### Time to first token: what a hit and a miss cost
-
-The [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson explains the phase. For p prompt tokens, the work is:
-
-<Math block tex="\text{FLOPs} \approx 2 N p + 4 p^2 d L" />
-
-N is 70 billion parameters, d is 8,192, L is 80 layers. One replica is 8 H100 cards (NVIDIA data-center GPUs from 2022) sharing the model (the [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson). Its peak is 8 x 989 TFLOPS (trillions of floating-point operations per second) = 7.9e15 FLOP/s, with 8 x 3.35 TB/s of memory bandwidth.
-
-**A miss on a 4,000-token chat.** Weights term: 2 x 70e9 x 4,000 = 5.6e14. Attention term: 4 x 4,000² x 8,192 x 80 = 4.2e13. Total 6.0e14, which takes 6.0e14 / 7.9e15 = **76 ms** at peak. We assume real kernels reach 40% of peak ([the Llama 3 paper](https://arxiv.org/abs/2407.21783) reports 38% to 43% in training). That gives **190 ms**.
-
-**A hit.** Only the new 100-token message needs prefill: 1.5e13 FLOPs, 1.9 ms. But any pass reads all 140 GB of weights once, and 140 GB / 26.8 TB/s = **5.2 ms**. At 40% that is **13 ms**. A hit is memory-bound. A miss is compute-bound.
-
-| History | Miss prefill | Hit prefill | Miss / hit |
-|---|---|---|---|
-| 2,000 tokens | 92 ms | 13 ms | 7x |
-| 4,000 tokens | 190 ms | 13 ms | 15x |
-| 8,000 tokens | 407 ms | 13 ms | 31x |
-| 16,000 tokens | 920 ms | 13 ms | 70x |
-| 32,000 tokens | 2,264 ms | 13 ms | 173x |
-
-Doubling the history more than doubles the miss time, because of the squared term: 16,000 to 32,000 tokens grows 2.5 times. A hit stays flat. The first-token budget follows. Only the prefill row is derived; the others are illustrative.
-
-| Stage | Hit | Miss, 4K | Miss, 32K |
-|---|---|---|---|
-| Network, API, prompt build, queue | 70 ms | 70 ms | 70 ms |
-| Prefill | 13 ms | 190 ms | 2,264 ms |
-| Output filter, first chunk | 50 ms | 50 ms | 50 ms |
-| **TTFT** | **133 ms** | **310 ms** | **2,384 ms** |
-
-A hit and a 4K miss meet the 1-second bar. A 32K miss is 2.4 times over it. A long prefill also stalls the decode steps of other chats on the replica, unless the engine cuts it into chunks (the drill).
-
-### Money: price per conversation
-
-Prices as of 2026-10-19. In the table, SXM is NVIDIA's board-mounted form of a data-center GPU, as opposed to a plug-in PCIe card.
-
-| Item | Price | Source |
+| History | A miss | A hit |
 |---|---|---|
-| Claude Sonnet 5.5, input | $2 per 1M tokens | [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
-| Sonnet 5.5, 5-minute cache write | $2.50 per 1M | same page |
-| Sonnet 5.5, cache read | $0.10 per 1M | same page |
-| Sonnet 5.5, output | $10 per 1M | same page |
-| H100 SXM 80 GB, 8-GPU instance | $3.99 per GPU-hour, before tax | [Lambda pricing](https://lambda.ai/pricing) |
+| 4,000 tokens | about 0.2 s | about 0.01 s |
+| 32,000 tokens | about 2.3 s | about 0.01 s |
 
-Anthropic's default cache lifetime is 5 minutes, and each use refreshes it ([docs](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)). A 4,000-token history costs 4,000 x $0.10 / 1e6 = **$0.0004** to read from the cache and 4,000 x $2 / 1e6 = **$0.008** uncached, 20 times more.
+So you want every chat to stay in memory. But one chat of 4,000 tokens needs more than a gigabyte. Ten thousand open chats need about 13 terabytes, or about 240 GPUs when the model itself is included.
 
-**Worked example: one 20-turn chat.** Illustrative: each turn adds 100 user tokens and 200 answer tokens, and every turn arrives inside 5 minutes of the last. Turn n sends (n - 1) x 300 + 100 tokens. Over 20 turns that is 59,000 input tokens and 4,000 output tokens.
+The model's weights are a fixed cost for each group of GPUs. A group of eight has room for a few hundred chats. A group of two has room for five, because the weights fill almost everything. So choose the size of a group from its memory, not from its speed. [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) has the formula.
 
-- No cache: 59,000 x $2 / 1e6 = $0.118, plus output 4,000 x $10 / 1e6 = $0.040. Total **$0.158**.
-- Cache: each turn reads what the last request held and writes the rest. Reads: 53,200 x $0.10 / 1e6 = $0.0053. Writes: 5,800 x $2.50 / 1e6 = $0.0145. Output $0.040. Total **$0.0598**.
+## Naive solution: any engine takes any turn
 
-Caching saves 62%, and output is now two thirds of the bill. This ignores the 512-token cache minimum, which touches only the first two turns. A chat paused past 5 minutes pays the write price again for its whole history. On a self-hosted fleet, a 4K miss costs 8 cards x 0.190 s = 1.52 GPU-seconds, or 1.52 x $3.99 / 3,600 = **$0.0017**.
+A normal load balancer sends each turn to the next engine. A chat's memory is on one engine only. With 4 engines, three of four turns miss. With 30 engines, almost all do. Worse, each engine keeps its own copy of the same chats, so the copies push each other out.
 
-## Core entities and API
-
-Entities: **Chat** (id, owner, tier), **Message** (chat, role, text, token count, append-only), **Summary** (chat, turn range, text, version), **Run** (one generation and the engine it ran on). The API is the backend lesson's, plus one rule: every turn carries the **chat id**, so the router can see which chat it is.
-
-## A naive design and where it breaks
-
-The naive design is the backend design with a plain load balancer: any engine takes any turn, round-robin, and each engine keeps every chat's cache until memory runs out. It fails twice.
-
-**It misses most turns.** With R engines, a turn lands where its cache lives with chance about 1 in R. At 4 engines, 3 of 4 turns miss. At 30 engines, 29 of 30. This is a first-order estimate; real fleets pile up copies.
-
-**It runs out of memory before it runs out of compute.** **Worked example: 10,000 concurrent 4,000-token chats on Llama 3.1 70B.** Facts: 80 layers, 8 KV heads, head width 128, BF16 (bfloat16, a 16-bit number format, 2 bytes), weights 140 GB, cards of 80 GB. vLLM keeps 92% of each card by default (`gpu_memory_utilization`, [engine args](https://docs.vllm.ai/en/latest/configuration/engine_args.html)). Formula: the [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson.
-
-1. Bytes per token: 2 (K and V) x 80 x 8 x 128 x 2 = **327,680**.
-2. One 4,000-token chat: 4,000 x 327,680 = 1,310,720,000 bytes = **1.31072 GB**.
-3. 10,000 chats: 10,000 x 1.31072 = **13,107.2 GB**.
-4. With perfect pooling and free weights: 13,107.2 / 80 = 163.84, so **164 cards** for KV alone. This is a floor, not a plan.
-5. One real replica is 8 cards. Usable: 8 x 80 x 0.92 = 588.8 GB. Minus weights: 588.8 - 140 = **448.8 GB** for KV.
-6. Chats per replica: 448.8 / 1.31072 = 342.4, so **342**.
-7. Replicas: 10,000 / 342 = 29.2, so **30**. Cards: 30 x 8 = **240**.
-8. Cost: 240 x $3.99 = **$957.60 per hour**, or $699,048 per 730-hour month.
-
-Assumptions: every chat is resident, no prefix is shared, paging wastes almost nothing, the 8% reserve covers all non-weight, non-KV memory, and nothing is quantized (the [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) lesson covers that lever).
-
-The gap between 164 and 240 is the weights: 30 replicas hold 30 copies of 140 GB. Smaller replicas copy them more often.
-
-| Cards per replica | KV room | Chats per replica | Replicas | Cards |
-|---|---|---|---|---|
-| 2 | 7.2 GB | 5 | 2,000 | 4,000 |
-| 4 | 154.4 GB | 117 | 86 | 344 |
-| 8 | 448.8 GB | 342 | 30 | 240 |
-
-Two cards leave 7.2 GB, which is 5 chats. The weights eat the card. This is why we size from KV first, not from compute.
-
-## High-level design
-
-Step through the design. Each step names the requirement it serves.
+## The design
 
 <Ai13ChatBuild client:visible />
 
-The router is the new idea. A stateless balancer may pick any server. This one must pick the server that holds the chat's cache without overloading it.
+## Deep dive 1: send the turn to the engine that remembers
 
-## Deep dive 1: session affinity and the cost of a miss
+**Sticky routing** sends every turn of a chat to the same engine, like a patient who returns to the doctor with the open file. Hits become normal.
 
-**Session affinity** means the router sends every turn of one chat to the same engine. Picture a hospital that sends a patient back to the doctor who already has the file open. Only that engine holds the chat's KV, and a 4K miss is about 15 times the prefill of a hit.
+Then a new problem appears. A few very busy chats land on one engine. It has a long queue, while the others are idle.
 
-Affinity has a price. A few chats, such as one automated client, send far more turns than the rest. If their hash lands on one engine, that engine runs hot while the others idle. Round-robin has the opposite problem: perfect spread, wasted cache.
+So use a router that compares the cost of each choice:
 
-A third router scores each engine for each turn. Our sketch: cost = (prefill time this engine needs, given what it has cached) + (how long the turn would wait in its queue), and the lowest cost wins. NVIDIA's Dynamo router documents a cost of this kind, "cost = prefill_load_scale * adjusted_prefill_blocks + decode_blocks", and says it "selects the worker with the lowest cost" ([Dynamo](https://docs.nvidia.com/dynamo/v1.3.0/design-docs/component-design/router-design)). The llm-d project describes a "Prefix + Load scorer" ([llm-d](https://llm-d.ai/blog/intelligent-inference-scheduling-with-llm-d)). The vLLM production stack lists round-robin and session-ID routing, with prefix-aware routing still marked work in progress ([README](https://github.com/vllm-project/production-stack)).
+> cost = time to rebuild what is missing + time to wait in the queue
 
-The three routers see the same turns. The model is ours and all inputs are illustrative.
+The turn goes to the lowest cost. Usually that is the engine that remembers. When its queue is long, a miss on an idle engine is faster. NVIDIA's Dynamo router and the llm-d project both combine cache and load in this way.
 
-- **Even traffic.** Round-robin reuses 37% of prompt tokens, with P95 TTFT of 1.42 s. Affinity reuses 95%, with P95 of 0.16 s, nine times better. Round-robin's busiest replica is 79% busy against 26%, because it recomputes work that affinity skips.
-- **Hot chats.** Set the hot share to 80%. Under affinity, 84% of turns hit one replica. It is 82% busy and its P95 wait is 1.41 s. Round-robin now wins on P95 (0.48 s), because a few hot chats fit in every pool. The cost-based router gets 0.30 s.
-- **Small cache.** Set 60 chats per replica, 16 turns per second, 40% hot. Round-robin's P95 is 3.6 s and affinity's is 3.1 s. Cost-based gets 0.7 s: it moves turns when a queue builds and otherwise keeps a chat in place. It needs a live view of each engine's cache and queue.
+| Router | Even traffic | A few very busy chats |
+|---|---|---|
+| Next engine in turn | Many misses | Fair, because few chats fit everywhere |
+| Sticky | Best | One engine is overloaded |
+| Lowest cost | Near the best | Best. It needs a live view of every engine |
 
-Why does round-robin win on skew? Copies of a few hot chats fit everywhere. Why does it lose on even load? 400 chats times 4 copies need 1,600 slots, and the fleet has 600, so the copies evict each other. **A router that ignores the cache spends the fleet's memory on copies.**
+## Deep dive 2: every change of the history is a cache decision
 
-How do real systems fare? SGLang's docs claim "3x higher output throughput and 2x faster TTFT than round-robin load balancing (Llama 3.1 70B)" ([docs](https://docs.sglang.io/docs/advanced_features/llm-d)), a company claim with no stated GPUs or workload. The llm-d blog shows the failure of pure affinity: in a high-sharing workload a "prefix-only" scorer saw TTFT "exceeding 140s" at high request rates, while prefix plus load stayed near zero, again with no setup given. Use both as direction, not as numbers to reuse. Even a provider cache is only a rate: OpenAI says its cache keys "do not pin requests to a machine or guarantee a cache hit" ([guide](https://developers.openai.com/api/docs/guides/prompt-caching)).
-
-**Character.AI** reports "around 20,000 queries per second", "less than one cent per hour of conversation", and a cost cut of "at least 33X" since 2022 (company claims, [blog](https://blog.character.ai/optimizing-ai-inference-at-character-ai/)). The short summary post only names "inter-turn caching". The longer technical post from the same day ([blog](https://blog.character.ai/optimizing-ai-inference-at-character-ai-2/)) does describe it: cached KV values "indexed by a rolling hash of prefix tokens", sticky sessions that route "queries from the same dialogue to the same server", and "a 95% cache rate" (company claim; it does not define how the rate is counted). The [Character.AI Inference](/learn/ai/a14-wild/characterai-inference/) lesson takes that post apart.
-
-## Deep dive 2: history, memory, and what to store
-
-The engine reuses a cached prefix only if the new prompt starts with exactly the same tokens (the [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) lesson). So every history strategy is a cache strategy. Pick one and step through. Sizes are illustrative: a 500-token system prompt, 300-token turns, a 100-token new message.
+The engine can use its stored work only up to the first token that differs. So how you shorten a chat decides whether you lose the cache.
 
 <Ai13ChatPrefix client:visible />
 
-- **Append only** reuses 97% of the prompt: about 13 ms of prefill.
-- **Editing an early turn** reuses only the text before the edit. Everything after it is recomputed, though it did not change. Editing turn 2 of 8 reuses 27%.
-- **Sliding the window every turn** shortens the prompt and kills the cache. The block after the system prompt differs each turn, so the match stops there. OpenAI's guide warns that compaction "can prevent reuse from the first changed token onward".
-- **Sliding in chunks** drops 4 turns at once, so only one turn in 4 misses.
-- **A summary** costs one miss and one extra model call, then joins the stable front.
+- **Only add at the end.** Almost everything is reused.
+- **Edit an early message.** All that follows is computed again, even though it did not change.
+- **Drop the oldest turn each time.** The text after the system prompt changes on every turn, so every turn is a miss. The prompt is shorter, and the cache is useless.
+- **Drop several turns at once.** One miss, then many hits.
+- **Replace old turns with a summary.** One miss and one extra model call, then a stable start again.
 
-**When to summarize.** Anthropic's server-side compaction triggers at 150,000 input tokens by default, and "must be at least 50,000" ([docs](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)). Those are defaults for long agent runs. A 4K chat never reaches them. For a chat service, trigger on memory. A 32,000-token chat takes 32,000 x 327,680 = 10.5 GB of KV, so a replica holds 448.8 / 10.486 = 42 of them, not 342. One long chat costs as much pool as eight short ones, and its miss costs 2.3 seconds. Set a length trigger, such as 16,000 tokens, and measure the quality loss on the long-chat set. The [Compaction and Long-running Context](/learn/ai/a4-context/compaction/) lesson covers the quality side.
+When should you summarize? In a chat service, memory decides. One chat of 32,000 tokens takes the room of eight short ones. [Compaction](/learn/ai/a4-context/compaction/) covers what a summary loses.
 
-**What compaction costs.** Take a 16,000-token chat and a 1,000-token summary on Sonnet 5.5. With the history cached, the call costs 16,000 x $0.10 / 1e6 + 1,000 x $10 / 1e6 = $0.0116. The next turn writes the new front: about 2,000 x $2.50 / 1e6 = $0.005. Each later turn reads 15,000 fewer tokens and saves 15,000 x $0.10 / 1e6 = $0.0015. Payback: (0.0116 + 0.005) / 0.0015 = 11 turns. So when turns hit the cache, compaction is a **memory and latency** win first and a dollar win slowly. When turns miss, payback is 1.4 turns ($0.042 for the call, $0.03 saved per turn).
+Store the full transcript, and never change it. Summaries come from it, with a version, so you can make them again. The prompt is only a view of both.
 
-**What to store.** Keep three things apart:
+An idle chat loses its place in memory. When the user returns, accept one miss. To keep every idle chat in memory costs far more.
 
-- The **transcript**: every message, append-only. It is the only way to rebuild a summary when the summarizer changes.
-- The **summaries**, each with its turn range and a version. The prompt is a view of transcript plus summaries.
-- **Memory** facts about the user (the [Memory](/learn/ai/a6-agents/agent-memory/) lesson). Place them after the system prompt and change them only at a chunk boundary or a new chat, since a mid-chat update changes every token after it, like an early edit. This is a general design, not how ChatGPT implements memory.
+## Deep dive 3: a spike, and no GPUs to buy
 
-**Idle chats.** Engines evict by memory pressure, least recently used first. Providers evict by time: Anthropic defaults to 5 minutes, and OpenAI's lifetime is at least 30 minutes on GPT-5.6 and later. A returning user gets a miss. Store the transcript and accept it, since keeping all 10,000 chats resident costs $957.60 an hour.
+The usual answer to load is to add servers. Morikawa again: "There are simply no more GPUs to buy or rent." So write down in advance what you give up, from the smallest harm to the largest:
 
-## Deep dive 3: capacity under a launch spike
+1. Stop work that nobody waits for, such as evals.
+2. Shorten the answers of free users.
+3. Cut the history of free users, in large pieces.
+4. Move free users to a smaller model that you have tested.
+5. Let **new** chats wait, and show an honest time.
+6. Send traffic to another region.
 
-Morikawa again: "There are simply no more GPUs to buy or rent, and therefore no GPUs to autoscale into." The backend track says to scale out under load. Here you cannot, so you walk down a written ladder, in a fixed order, before trouble starts.
+Start a step when memory or the queue passes a limit. The usual "GPU busy" percentage does not warn you.
 
-A real case. On 2026-02-10, from 8:03 to 9:48 AM PST, paid ChatGPT plans saw "elevated conversation error rates" for about 105 minutes. The write-up says "demand exceeded available capacity, resulting in conversation failures", links it to capacity not recovered after a "prior engine reallocation", and lists the fix as "enabled load shedding" and "provisioned additional serving engines" ([write-up](https://status.openai.com/incidents/01KH472QRYMZASAAXB8CE74QBY/write-up)). Our reading: moving GPUs between fleets has a recovery time.
+**Protect the running chats.** Their memory is already paid for, and when they finish, they free it. If you refuse one, it must be computed again later.
 
-**Load shedding** means refusing or delaying some work on purpose, so the rest still meets its SLO. Our order, from least harm to most:
+**Another region is not free.** The chats arrive there without their cache, so they need several times the GPU time at first.
 
-| Rung | Action | What users feel | Trigger (illustrative) |
-|---|---|---|---|
-| 1 | Stop work nobody waits for: batch evals, background summaries | Nothing | KV pool above 85% |
-| 2 | Shorten free-tier answers (1,024 to 400 tokens) | Shorter answers | Pool above 90% |
-| 3 | Cap free-tier history, cut in chunks | Old context forgotten | Pool above 90% |
-| 4 | Free tier to a smaller model | Lower quality | Queue wait above 2 s |
-| 5 | Queue new chats with an honest wait | A wait | Queue wait above 5 s |
-| 6 | Spill to another region | Cold cache on arrival | A region loses GPUs |
+On 10 February 2026, paid ChatGPT plans had errors for about 105 minutes. OpenAI's report names demand above the available capacity after engines had been moved. The fix was to drop some load and add engines.
 
-Trigger on KV pool use and queue wait, not GPU utilization. Morikawa: "The combination of batch size and KV cache utilization was the primary metric we focused on." The [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson explains why the utilization percentage misleads for decode.
+## Failure modes
 
-**Rung 4 in numbers.** An 8B model (32 layers, 8 KV heads) takes 2 x 32 x 8 x 128 x 2 = 131,072 bytes per token, so a 4,000-token chat is 0.524 GB. One card has 73.6 GB usable and 16 GB of weights, so it holds (73.6 - 16) / 0.524 = 109 chats. The 70B replica holds 342 chats on 8 cards, 43 per card. The small model serves about 2.5 times more chats per card. Check its quality on the golden set first.
-
-**Rung 5: the honest wait.** Little's law (the [Throughput vs Latency](/learn/backend/01-one-machine/throughput-vs-latency/) lesson): wait = queue length / completion rate. If 600 turns wait and the fleet finishes 12 per second, the wait is 600 / 12 = 50 seconds. Say "about a minute" and offer a retry. **Protect running chats first.** Their KV is already in memory, and finishing them frees memory sooner. Refusing a turn of an old chat forces a recompute later. Refuse new chats before old ones.
-
-**Rung 6: failover is not free.** Arriving chats have cold caches. In our model a hit turn takes 73 ms of replica time (13 ms prefill plus 60 ms decode share) and a 4K miss takes 250 ms. The destination needs about 3.4 times the GPU time for the same turns until it warms. Spill only into a region with that headroom.
-
-## Failure modes and an incident drill
-
-| Failure | What happens | Detect | Do |
-|---|---|---|---|
-| Miss storm after a deploy | A restart wipes an engine's KV. Its chats all miss, at about 3.4 times the GPU time per turn (our model). Happens at every deploy | Hit rate drops, prefill tokens per second jump | Roll one engine at a time, drain first, limit new chats during the roll |
-| Region loses GPUs | Traffic moves with cold caches, so the survivor gets load and a miss storm | Capacity alert, hit rate in the receiving region | Walk the ladder first, spill only with headroom |
-| Hot replica from affinity | One engine holds the busy chats and its queue grows | P95 wait per replica far above the median | Cost-based routing or bounded spill |
-| KV pool full | Engines preempt or evict running chats. Long chats suffer most | KV use above 90%, preemption count | Cap context, admit by KV room, compact |
-| Idle chat expires | The user returns after the cache lifetime, and the turn misses | Cached-token share by idle time | Accept it, or buy the 1-hour lifetime for chats that resume |
+| Failure | How you see it | What to do |
+|---|---|---|
+| A deploy restarts an engine, and its chats all miss | Hit rate falls | Restart one at a time, after its chats finish |
+| One engine is too busy | Its queue is far above the others | Route by cost |
+| Memory is full, and running chats are pushed out | Memory use above 90% | Limit the length, accept chats by free memory |
+| A region is lost | Load and misses rise together elsewhere | Use the written steps first |
 
 <Diagnose
   client:visible
@@ -255,57 +165,35 @@ Trigger on KV pool use and queue wait, not GPU utilization. Morikawa: "The combi
   ]}
 />
 
-## Drill: Open-model inference platform
+## Drill: a platform for open models
 
-**The task.** Serve an open model such as Llama 3.1 70B to many apps. Chat is the hardest tenant because it is stateful. We reuse the numbers above and add a goodput plan.
+Serve one open model to many apps, and let at least 90% of each app's turns meet both speed targets.
 
-**The bar.** Per tenant, at least 90% of turns meet the TTFT and TPOT targets. DistServe uses 90% as its example SLO attainment goal. Also **quality parity after quantization**: if you serve an FP8 (8-bit floating-point number format) or 4-bit copy, run the golden set per slice (the [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) lesson) and ship only if no slice drops past a margin you set before the run.
+**The trap.** A team makes the batches larger to get more tokens per second. The total rises, and users complain. All streams in a batch share each step, and a larger batch makes each step slower. At some size, every stream is too slow. Total output is at its best, and goodput is near zero. **Choose the batch size by goodput.**
 
-**The design.**
+**Reading and writing disturb each other.** A long prompt that must be read stops the streams that are being written. Either cut the reading into small pieces between the steps, or use separate GPUs for reading and writing, and move the cache between them. The optional lesson [Serving Engines and Metrics](/learn/ai/e3-inference-deep/serving-engines/) goes deeper.
 
-- **Router and engines.** The cost-based router from deep dive 1, over a pool of vLLM or SGLang engines. SGLang's paper describes a radix tree that maps token sequences to their KV tensors: the prefix cache that makes affinity pay.
-- **Prefill and decode pools.** Prefill is compute-bound and decode is memory-bound (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson), so sharing GPUs makes them interfere. DistServe puts them on different GPUs, "hence eliminating prefill-decoding interferences", and reports "up to 7.4x more requests or 12.6x tighter SLO" at over 90% SLO attainment ([DistServe](https://arxiv.org/abs/2401.09670)). Sarathi-Serve instead splits each prefill into near-equal chunks added to the batch "without pausing ongoing decodes", for 2.6x the serving capacity of vLLM on Mistral-7B on one A100, a 2020 NVIDIA data-center GPU ([Sarathi-Serve](https://arxiv.org/abs/2403.02310)). Both are research results on their own models. Splitting pools moves KV: a 4,000-token chat is 1.31 GB, or 26 ms on a 50 GB/s link (our assumed link).
-- **Autoscaling and cold start.** Scale on queue depth and KV use, and keep a **warm pool**, since new GPUs may not exist. Loading 140 GB of weights at an assumed 2 GB/s takes 70 seconds, so keep weights on local disk. Engine internals are in the optional [Serving Engines and Metrics](/learn/ai/e3-inference-deep/serving-engines/) lesson.
-- **Quotas and metrics.** A token bucket per tenant, and TTFT, TPOT, goodput, hit rate, and KV use per tenant.
+**New engines start slowly.** Loading the weights takes a minute or more. Keep some engines warm, and scale on the queue and on memory.
 
-**The failure: goodput falls while throughput rises.** A team raises the batch size for more tokens per second. Throughput goes up and customers complain. Every stream in a batch shares one decode step. That step reads the weights once and every chat's KV once. A bigger batch means more KV to read, so each step gets slower. Tokens per second keep rising for a while, but at some batch size each stream's step time passes the TPOT target (50 ms here). Past that point throughput is up a few percent and goodput falls toward zero. Real streams spread around the mean, so the drop is a slope. The sign is the point. **Choose the batch size from goodput, not tokens per second**, and alert on SLO attainment (the [Batching and Throughput](/learn/ai/a2-inference-cost/batching-throughput/) lesson).
-
-Fleet size at a rate like Character.AI's 20,000 queries per second comes from three things: how many streams are decoding at once, how much prefill work the misses add, and how busy you let the GPUs run. The cache hit rate is the biggest lever. A router change that halves the hit rate roughly doubles the prefill work, and the fleet grows by about the same factor.
-
-## Staff answer vs senior answer
-
-| Question | Senior answer | Staff answer |
-|---|---|---|
-| Bottleneck? | "GPUs are scarce, so batch and queue" | KV memory: weights are a fixed cost per replica, so KV room sets chats per replica and the fleet size |
-| Routing? | "Sticky sessions" | Cost-based: cache overlap against queue. Knows what affinity does under skew |
-| Long chats | "Truncate" | Chunked cuts, a length trigger set from KV and miss cost, versioned summaries |
-| Launch spike | "Autoscale" | Nothing to scale into: a written shed ladder, running chats protected, an honest wait |
-| Metric | Throughput | Goodput and hit rate per chat-length slice |
-
-## What experienced teams know
-
-1. **Memory comes first.** Morikawa's primary metric was "the combination of batch size and KV cache utilization" ([Pragmatic Engineer](https://newsletter.pragmaticengineer.com/p/scaling-chatgpt)). Size by KV before FLOPs.
-2. **Capacity moves have a recovery time.** The 2026-02-10 write-up ties an outage to a "prior engine reallocation". Our reading: treat any move of GPUs between fleets as a risk window.
-3. **Goodput is the honest metric.** DistServe's gain is 7.4x more requests under the SLO, not 7.4x throughput.
-4. **Paging made the memory usable.** The vLLM paper found older systems used only 20.4% to 38.2% of KV memory for real tokens, and reports 2 to 4 times the throughput of FasterTransformer and Orca at the same latency ([paper](https://arxiv.org/abs/2309.06180)). Every number here assumes that waste is gone.
+**The hit rate sets the bill.** If a router change halves it, the reading work roughly doubles, and the number of GPUs grows with it.
 
 ## Trade-offs
 
-| Choice | You gain | You pay | Choose when |
+| Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Round-robin | Even load | Misses most turns | Stateless traffic |
-| Session affinity | Hits | Hot replicas under skew | Even chats |
-| Cost-based routing | Hits and balance | A live view of cache and queue | Many engines |
-| Chunked window | Bounded prompt, one miss in N | Old context lost | Free tier |
+| Sticky routing | Many hits | One engine can be overloaded | Even traffic |
+| Routing by cost | Hits and balance | A live view of all engines | Many engines |
+| Cut history in large pieces | Few misses | Old text is lost | Free users |
+| Summarize | Key facts stay | A model call and one miss | Long, valuable chats |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "In a chat, the KV cache is the conversation state and GPU memory is the limit. 10,000 chats of 4,000 tokens on a 70B model is 13 TB of KV and about 240 GPUs. A miss re-reads the whole history, about 15 times a hit. So I route by chat with a cost-based router and cut history in chunks. For a spike I cannot autoscale, so I keep a shed ladder, and I measure goodput, not throughput." 
+Say: "In a chat, GPU memory is the limit. A miss reads the whole history again, so I route by cache and queue together. I cut history in large pieces to keep the start stable. In a spike I may get no GPUs, so I have a written order of what to drop, and running chats come last. I measure goodput."
 </Callout>
 
 <Callout type="mistake">
-Do not say "add GPUs" first, because there may be none. Do not use round-robin for a stateful chat without saying what it does to the cache. Do not slide a window one turn at a time. Do not alert on GPU utilization, and do not quote a throughput gain without the latency target it was measured against.
+Do not start with "add GPUs". Do not drop one old turn on every request. And do not praise tokens per second without the speed that each user gets.
 </Callout>
 
 ## Check yourself
@@ -358,17 +246,6 @@ Do not say "add GPUs" first, because there may be none. Do not use round-robin f
       explain: 'Running chats already hold KV, and finishing them frees memory. Refusing them forces a recompute later. A cold region needs about 3.4 times the GPU time per turn.',
     },
     {
-      q: 'Memory is the first limit when you size a fleet for many open 70B chats. Which fact explains it?',
-      options: [
-        'Each open chat holds KV that grows',
-        'Each open chat needs its own copy of the weights',
-        'Prefill is compute-bound, so memory never matters',
-        'GPU memory is cheap, so only FLOPs limit a fleet',
-      ],
-      answer: 0,
-      explain: 'Each open chat holds KV in GPU memory, and each replica also holds the weights. KV room, not FLOPs, caps chats per replica. Chats share one copy of the weights.',
-    },
-    {
       q: 'A router change drops the cache hit rate on a big chat fleet. What happens to the GPUs you need?',
       options: [
         'It must grow, since misses add prefill work',
@@ -384,8 +261,6 @@ Do not say "add GPUs" first, because there may be none. Do not use round-robin f
 
 ## Further reading
 
-- [Scaling ChatGPT, Pragmatic Engineer](https://newsletter.pragmaticengineer.com/p/scaling-chatgpt): the Morikawa interview. GPU RAM, cache eviction, and no GPUs to autoscale into.
-- [OpenAI status write-up, 2026-02-10](https://status.openai.com/incidents/01KH472QRYMZASAAXB8CE74QBY/write-up): a capacity shortfall, load shedding, and more engines.
-- [Optimizing AI inference at Character.AI](https://blog.character.ai/optimizing-ai-inference-at-character-ai/): 20,000 queries per second, and inter-turn caching named. The mechanism (rolling-hash prefix index, sticky sessions) is in the [technical post](https://blog.character.ai/optimizing-ai-inference-at-character-ai-2/).
-- [Intelligent inference scheduling with llm-d](https://llm-d.ai/blog/intelligent-inference-scheduling-with-llm-d): prefix-only against prefix plus load scoring.
-- [DistServe](https://arxiv.org/abs/2401.09670): goodput and separate prefill and decode GPUs. You do not need the paper to use the idea.
+- [Scaling ChatGPT, with Evan Morikawa](https://newsletter.pragmaticengineer.com/p/scaling-chatgpt)
+- [OpenAI: report on 10 February 2026](https://status.openai.com/incidents/01KH472QRYMZASAAXB8CE74QBY/write-up)
+- [llm-d: inference scheduling](https://llm-d.ai/blog/intelligent-inference-scheduling-with-llm-d): cache only against cache plus load

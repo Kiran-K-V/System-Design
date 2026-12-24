@@ -1,5 +1,5 @@
 ---
-summary: 'Character.AI says it serves about 20,000 queries per second for under one cent per hour of conversation. Its posts describe the parts: a small KV cache, a host-memory cache kept between turns, and int8 end to end. We split company claims from our reading and turn the cost claim into GPU time.'
+summary: 'Character.AI runs very long chats at a very low cost. It made the model memory of each chat about 20 times smaller, so that a server can keep thousands of chats between turns. We look at the parts, and at which of them you can copy.'
 requires: ['ai/a13-cases/chatgpt-assistant', 'ai/a2-inference-cost/gpu-memory-math', 'ai/a2-inference-cost/quantization-small-models']
 ---
 
@@ -7,158 +7,98 @@ import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Ai14CharacterLookup from '../../../../components/anim/lessons/Ai14CharacterLookup.tsx';
 
-The sources are four posts on Character.AI's own blog, all read on 2026-10-20. The first is a short summary post and a longer technical post, both dated 2024-06-20. The second pair is "Optimizing AI Inference at Character.AI (Part Deux)" (2024-11-21) and a partner write-up by DigitalOcean and AMD (2026-01-13). The technical post first appeared on research.character.ai. That address now redirects to the blog home page, so this lesson cites the copy on blog.character.ai. Every claim from a source is marked **Company claim**. Every inference of ours is marked **Our reading**. The [ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) lesson read only the summary post and said the mechanism was not published. The technical post does describe it, so this lesson goes deeper.
+Character.AI lets people talk with fictional characters, often for an hour. In June 2024, it said that it served about 20,000 requests a second, for less than one cent for each hour of talk. This lesson uses the company's own posts, so every number is what the company reports. Nobody outside has checked them.
 
-## What they built and why it was hard
+## Why it was hard
 
-Character.AI lets people hold open-ended conversations with fictional characters. A user may chat for an hour. The service must answer each message in seconds, for millions of people at once.
+The average message comes after 180 earlier messages. A model has no memory, so it must read all of them before it can answer.
 
-**Inference** is the work a trained model does to produce a reply. A **query**, in the post's word, is one request to the model. The post does not define it further.
+A simple design sends each message to any free server. The server reads the whole history, writes one reply, and forgets everything. The next message pays the full price again.
 
-**Company claim** (summary post, 2024-06-20): "Character.AI serves around 20,000 queries per second – about 20% of the request volume served by Google Search, according to public sources." The technical post says "more than 20,000" and names its source for Google: about 105,000 queries per second, "according to third party estimates (Statista, 2024)". The summary post adds: "We manage to serve that volume at a cost of less than one cent per hour of conversation."
+[ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) gave the answer: keep the **KV cache**, the work that the model did on the old messages. But that cache is large. A model with 70 billion parameters needs more than a gigabyte for one chat of 4,000 tokens. GPU memory is soon full.
 
-Why is chat hard to serve cheaply? Because a chat is long. **Company claim** (technical post): "the majority of chats are long dialogues; the average message has a dialogue history of 180 messages." Every new message must be read together with all 180 before it. A model has no memory of its own, as the [ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) lesson showed. Compare a search query, which stands alone. A chat turn drags its whole past behind it. The cost of a turn depends on how well the system remembers that past.
+So there are two goals, and the order matters:
 
-## The before
+1. Make the cache of each chat **smaller**.
+2. Then **keep** it between turns.
 
-Take a plain design. Each turn goes to any free GPU server. A GPU is a chip that does many calculations at once, and AI models run on GPUs. The server reads the full history, writes the reply, and forgets everything. Two problems follow.
+## Lever 1: a smaller cache
 
-**Problem 1: the work repeats.** The first pass over a prompt is called **prefill**, and the work is heavy (the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson). With a 180-message history, turn 181 repeats the prefill of messages 1 to 180, and so does turn 182. The post says "continuously refilling KV caches on each turn would be prohibitively expensive". The **KV cache** is the saved result of that first pass: a store of keys and values that the model computes for every token it has read (the [GPU Memory and the KV Cache](/learn/ai/a2-inference-cost/gpu-memory-math/) lesson). With the cache, the model reads only what is new. Without it, it re-reads everything.
+The cache stores a key and a value for each token, in each layer, for each **attention head**. A head is one of several parts that look at the text in their own way. The team cut it in three directions.
 
-**Problem 2: the cache is too big to keep.** Suppose the server does keep the cache in GPU memory. The post says: "The key bottleneck of LLM inference throughput is the size of the cache of attention keys and values (KV). It not only determines the maximum batch size that can fit on a GPU, but also dominates the I/O cost on attention layers." A **batch** is the set of chats the GPU serves in one step. A bigger batch gives more tokens per second for the same weights (the [Batching and Throughput](/learn/ai/a2-inference-cost/batching-throughput/) lesson). The cache decides how many chats fit. For scale, the [ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) lesson worked an example: a 70-billion-parameter model needs over a gigabyte of KV for one 4,000-token chat, so one 8-card server holds only a few hundred chats. Character.AI's model size is not published. The example shows the size of the problem, not their number.
+| Cut | The idea | Reported saving |
+|---|---|---|
+| **Heads share** (multi-query attention) | All heads of a layer use one set of keys and values. It is like one textbook for the whole class | 8 times, against the usual grouping |
+| **Most layers look back only a little** | Five of six layers see only the last 1,024 tokens. One of six sees everything | Grows with the length of the chat |
+| **Layers share** | Neighbouring layers read the same stored copy | 2 to 3 times |
 
-So there are two goals. Make each chat's cache smaller, so more chats fit. And keep the cache between turns, so a turn does not start from zero. The post attacks both, then makes the arithmetic cheaper with int8, an 8-bit integer number format.
+Together, the company reports a cache more than 20 times smaller, with no loss in its quality tests.
 
-**Company claim:** together, these changes cut serving cost by a factor of 33 since late 2022. The post gives only this ratio. It publishes no dollar figure for 2022.
+All three are part of how the model is **trained**. You cannot switch them on in a model that somebody else made. [Attention and Its Cost](/learn/ai/a1-model-function/attention-cost/) explains the cost that they cut.
 
-## The design
+## Lever 2: keep it between turns
 
-### Lever 1: make the KV cache smaller
-
-**Company claim** (technical post): three techniques "reduce KV cache size by more than 20X without regressing quality. With these techniques, GPU memory is no longer a bottleneck for serving large batch sizes."
-
-**Multi-Query Attention (MQA).** A model layer has many **attention heads**. Each head looks at the text in its own way. Each head has a **query**, the question it asks, and a **key** and **value**, the labels and contents of every earlier token. The cache stores keys and values. In plain multi-head attention, every head has its own key and value, so the cache is big. **Grouped-Query Attention (GQA)** lets a group of query heads share one key and value. **MQA** lets all query heads share one. Picture a class where each student keeps a private copy of the textbook, then groups of students share a copy, then the whole class shares one.
-
-**Company claim**: "We adopt Multi-Query Attention (Shazeer, 2019) in all attention layers. This reduces KV cache size by 8X compared to the Grouped-Query Attention adopted in most open source models." **Our check**: the 70B model in the [ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) lesson has 8 KV heads, so one shared head fits the 8x claim. The price is model capacity. One shared key and value holds less than eight, so the model must be trained with MQA from the start. The post does not give a quality number for this step alone.
-
-**Hybrid attention horizons.** Normal attention lets every token look at all earlier tokens. This is **global attention**. **Local attention** lets a token look only at the last N tokens, a **sliding window**. A local layer never needs a cache longer than N. The post: "We interleave local attention (Beltagy et al., 2020) with global attention layers." It reports that "reducing attention horizon to 1024 on most attention layers does not have a significant impact on evaluation metrics, including the long context needle-in-haystack benchmark. In our production model, only 1 out of every 6 layers uses global attention." The needle test hides one fact in a long text and asks the model to find it. **Our reading**: take a long chat. One layer in six keeps all of it. Five in six keep at most 1,024 tokens. So the cache is a fraction of full size, and the longer the chat, the bigger the cut.
-
-**Cross-layer KV sharing.** Neighbouring layers often learn similar keys and values. The post: "We tie the KV cache across neighboring attention layers, which further reduces KV cache size by a factor of 2-3x." Tied layers read one stored copy. For global layers, which dominate memory in long chats, the post ties "the KV cache of multiple global layers across blocks". It cites Brandon et al., 2024 and says "we find that sharing KV across layers does not regress quality."
-
-These three are **model design**, set when the model is trained. An engineer who only calls or hosts a model cannot add them. The [Attention and Its Cost](/learn/ai/a1-model-function/attention-cost/) lesson explains the cost of attention that they cut.
-
-### Lever 2: keep the cache between turns
-
-This is the part the post calls one of its key innovations: "One of our key innovations is an efficient system for caching attention KV on host memory between chat turns." **Host memory** is the ordinary RAM of the server, not the fast but small memory on the GPU. Think of a desk and a filing cabinet. The GPU's own memory is the desk: quick, small. Host memory is the cabinet: slower, much bigger. Between turns, a dialogue's KV goes into the cabinet. When the user writes again, it comes back to the desk.
-
-The mechanism, step by step, in the post's words where we quote:
-
-1. **Save.** "For every prefilled prefix and generated message, we cache the KV values on host memory and retrieve them for future queries." A **prefix** is the first part of a prompt.
-2. **Organize.** "Similar to RadixAttention (Zheng et al., 2023), we organize cached KV tensors in a LRU cache with a tree structure." **LRU** means least recently used: when the cache is full, drop the entry that went longest without use. A **tree** lets dialogues that share an opening share its storage.
-3. **Index.** "The cached KV values are indexed by a rolling hash of prefix tokens." A **hash** turns a run of tokens into one short number. A **rolling** hash can be extended one token at a time at low cost, so a hash for every prefix of a long prompt takes a single pass.
-4. **Look up.** "For each new query, a rolling hash is calculated for each prefix of the context, and the cache is retrieved for the longest match. This allows reusing the cache even for partially matched messages." If a user edits a message in the middle, everything before the edit still matches.
-5. **Route.** "At a fleet level, we use sticky sessions to route the queries from the same dialogue to the same server." A **sticky session** is a rule that keeps one user on one server. The [ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) lesson calls it session affinity and works through the hot-server trade-off, so we do not repeat it.
-6. **Capacity.** "Since our KV cache size is small, each server can cache thousands of dialogues concurrently."
-
-Step through one turn with and without the cache.
+GPU memory is a desk: fast and small. The normal memory of the server is a cabinet: slower and much larger. Between two messages, the chat moves to the cabinet. When the user writes again, it comes back to the desk.
 
 <Ai14CharacterLookup client:visible />
 
-The size of the cache is what makes steps 1 to 6 work. This is why lever 1 comes first. A cache 20 times smaller means a server can hold 20 times more dialogues in the same RAM.
+Four details make this work:
 
-**Company claim**: "Our system achieves a 95% cache rate, further reducing inference cost." The post does not say how a cache rate is counted. It could mean the share of turns with a hit, or the share of prompt tokens read from cache. These two differ a lot, and the post does not say which it means.
+- **The same server.** All messages of a chat go to the server that holds its cache.
+- **The longest match.** The server looks for the longest beginning that it already knows. If a user edits a message in the middle, all that comes before is still used.
+- **Shared beginnings.** Chats with the same start store it once.
+- **The oldest goes first.** When the cabinet is full, the chat that was unused for the longest time is removed.
 
-### Lever 3: make each number smaller
+Why does it pay? To copy a small cache from normal memory takes a few milliseconds. To read a long history again takes hundreds.
 
-**Company claim**: "We use int8 quantization on model weights, activations, and attention KV cache." **Int8** stores each number in 8 bits, half of the 16 bits in the usual format (the [Quantization and Small Models](/learn/ai/a2-inference-cost/quantization-small-models/) lesson). Less data means less memory and less to read per step. The post adds that it trains the model this way: "Different from commonly adopted 'post-training quantization' techniques, we natively train our models in int8 precision, eliminating the risk of training/serving mismatch." Post-training quantization shrinks a finished model. Here the model learns with int8 from the start, so what it learns is what it serves. The post does not state how much quality, cost or speed int8 added by itself.
+Now you see why lever 1 comes first. With a cache 20 times smaller, the same cabinet holds 20 times more chats.
 
-### Later: speed, then a new stack
+### The cliff
 
-The first post was about memory. **Company claim** (Part Deux, 2024-11-21): "In this post, we turn our focus to speed." It describes a custom int8 attention kernel. A **kernel** is a small program that runs on the GPU. The post says two ideas make it fast. The first fuses the step that converts int8 back to higher precision into the attention kernel, which avoids extra memory traffic. The second packs several query heads into one block of work, which suits MQA decoding because all those heads read the same key and value. The result: "up to 10% in prefill and 30% in decoding over a prior baseline that used a handwritten Triton attention kernel". Prefill and decode are the two phases from the [Prefill vs Decode: TTFT and TPOT](/learn/ai/a2-inference-cost/prefill-decode/) lesson. The benchmarks ran on one H100, a GPU built for data centers. Kernel internals are in the optional [FlashAttention](/learn/ai/e3-inference-deep/flash-attention/) lesson, so we stop here.
+The company reports that 95% of the cache is reused. It does not say how it counts. In a small simulation with 1,000 chats for each server, we saw how easily such a number falls:
 
-**Company claim** (DigitalOcean and AMD write-up, hosted on Character.AI's blog, 2026-01-13): "Character.ai leverages multiple models like Qwen, Mistral and more", and the write-up tunes "the Qwen3-235B Instruct FP8 model". FP8 is an 8-bit floating-point number format. The company "runs models using vLLM", on AMD MI325X GPUs, a data-center GPU line from AMD. The target workload is "5600 / 140 (ISL / OSL)", which we read as about 5,600 input tokens and 140 output tokens per request. The headline is "~2x QPS per 8x MI325x server compared to a generic setup on other providers". The vLLM flags include `--enable-prefix-caching`, which the write-up describes as useful "for multi-turn chats that share a common prompt prefix". It also says Character.AI has "a concept of persistent user session to ensure the consistency of the following requests from the same user, to maximize KV cache hit rate". A footnote says the results come from "internal testing conducted by DigitalOcean and AMD".
+| Situation | Reused |
+|---|---|
+| Room for all chats, and chats stay on their server | 96% |
+| Room for only 600 of the 1,000 | 58% |
+| 30% of the messages go to another server | 64% |
+| Any server, at random | 19% |
 
-## The numbers
+A cache that is a little too small loses most of its value, not a little. Each chat is removed just before its user returns. Deploys and failures move chats too, and each moved chat pushes another one out.
 
-Every figure in the posts. The label is **claim** for a company statement. None of them is independently measured.
+## Lever 3: smaller numbers
 
-| Figure | What it measures, exactly | Source and date | Label |
-|---|---|---|---|
-| About or more than 20,000 queries per second | Request rate. "Query" is not defined | Summary and technical posts, 2024-06-20 | Company claim |
-| About 20% of Google Search | 20,000 against about 105,000 per second, a third-party estimate | Technical post, 2024-06-20 | Claim, plus third-party estimate |
-| Under one cent per hour of conversation | Serving cost. What it includes is not stated | Summary post, 2024-06-20 | Company claim |
-| 33x cost cut since late 2022 | "serving costs". The unit is not stated. Summary says "at least" | Both posts, 2024-06-20 | Company claim |
-| At least 13.5x cheaper than commercial APIs | Same traffic on "leading commercial APIs". Which APIs is not stated | Both posts, 2024-06-20 | Company claim |
-| $365 million against at least $4.75 billion a year | The post's example: 100 million daily users, 1 hour each, $0.01 an hour | Summary post, 2024-06-20 | Company claim (their arithmetic) |
-| KV cache cut by more than 20x | Against an unstated baseline, "without regressing quality" | Technical post, 2024-06-20 | Company claim |
-| MQA: 8x. KV sharing: 2 to 3x. 1 layer in 6 global, window 1,024 | Parts of the cut above. Against GQA for the 8x | Technical post, 2024-06-20 | Company claim |
-| 180 messages of history | Average history of a message | Technical post, 2024-06-20 | Company claim |
-| 95% cache rate | Not defined | Technical post, 2024-06-20 | Company claim |
-| Up to 10% faster prefill, 30% faster decode | New int8 kernel against a Triton kernel, end to end | Part Deux, 2024-11-21 | Company claim |
-| About 2x QPS per 8-GPU server | Qwen3-235B FP8, 5600 / 140 tokens, against a generic setup | DigitalOcean and AMD, 2026-01-13 | Partner claim, internal tests |
+The model, its working values, and its cache use 8 bits for each number, and not 16. That halves the memory. The team also **trained** the model with 8 bits, so nothing changes between training and use. If you only host a model, you make it smaller afterwards, and you must test the quality. See [Quantization](/learn/ai/a2-inference-cost/quantization-small-models/).
 
-**Not published.** The model size and its layer count. The number of GPUs or servers. KV bytes per token. The definition of "query" and of "cache rate". Any latency figure, such as time to first token. Any quality score for int8 or MQA, beyond the needle test. The GPU price Character.AI pays. What share of the 33x each technique gave. The baseline for the 20x.
+## What changed later
 
-## Our reading
+In January 2026, a post by its partners described Character.AI with open models such as Qwen and Mistral, on a common serving engine, vLLM. The special model design cannot be added to those models. What stayed is the serving idea: reuse the beginning, and keep a user on the same server.
 
-### What "less than one cent" implies
+## How to read "less than one cent an hour"
 
-**Our reading.** The claim is a unit price, so convert it into GPU time. Prices as of 2026-10-20: a Lambda H100 SXM 80 GB on an 8-GPU on-demand instance costs about $4 per GPU-hour ([Lambda pricing](https://lambda.ai/pricing)). SXM is NVIDIA's board-mounted form of a data-center GPU, as opposed to a plug-in PCIe card. At one cent an hour, one conversation hour gets only a few GPU-seconds of one H100, for a full hour of chat. That is a very small slice.
+At about $4 for an hour of one large GPU, one cent buys around nine seconds of it. That must pay for a full hour of talk.
 
-Now the fleet. The number of GPUs the claim allows depends on how often a user sends a message, which the posts do not give. If users message often, the same traffic needs fewer conversation hours and the budget per turn is tiny. Whatever rate you assume, the fleet the claim allows is far smaller than the [ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) drill, where a 70B model with a 90% hit rate needed several times more GPUs for the same 20,000 queries per second. So at least one of these must hold if the claim is right: the model is much smaller than 70B, the hit rate is higher, a turn is shorter, or Character.AI pays less per GPU-hour. The claim does not say which. Treat this as a check on an assumption, not as Character.AI's fleet.
+So something must be true: a small model, a very high reuse, short replies, or cheap GPUs. The posts do not say which, and they do not give the size of the model. This is a good habit for any claim about cost. **Turn the price into machine time, and ask what must be true.**
 
-A second check on the post's own example. The two cost figures in it (the yearly total at one cent an hour, and the commercial-API total) agree in order of magnitude with the "at least 13.5X" claim. Both say "at least", so they can agree.
+## What to copy
 
-### The 20x puzzle
-
-**Our reading.** The three listed cuts multiply: MQA, the hybrid layers, and the sharing. Stacked on a long chat, they would give far more than "more than 20X". The post does not say if the baseline already has some of these, which chat length it counts, or whether the three cuts stack. Do not reuse "20x" as a rule. Work out the cut for your own model and your own chat length.
-
-### Why the host-memory tier is believable
-
-**Our reading.** Shrink the cache of a large model by 20x, and one long dialogue takes a small amount of memory. A server with a terabyte of RAM could then hold thousands of them. That agrees with "thousands of dialogues", under assumptions of our own: the model shape, the 20x, and the RAM size are all guesses. Copying one dialogue from host memory to the GPU takes a few milliseconds over a fast link, while a long prefill of a large model takes hundreds of milliseconds (the [ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/) lesson, our model). So the copy is cheap beside the work it saves. The link speed is one more assumption.
-
-### Which cache rate is 95%?
-
-The model behind the numbers below has 8 servers with an LRU cache of whole dialogues, with randomly chosen turns. It compares the post's sticky sessions against sending each turn to a random server. All inputs are illustrative.
-
-- **Roomy cache.** 8,000 open dialogues, 1,000 per server, and room for 1,500. With 99% of turns sticky and 3% rewinding, sticky sessions reach a 96.4% cache rate and prefill 340 tokens per turn. Random routing reaches 18.9% and prefills 7,750. Sticky does 3.6% of the no-cache work, random 81.1%.
-- **Cache too small.** Drop the room to 600 dialogues per server, below the 1,000 each server must hold. Sticky falls to 57.9%. An LRU cache that is too small evicts a dialogue just before its next turn. Room well below the working set is a cliff, not a slope.
-- **Leaky routing.** Only 70% of turns follow the rule (the rest model deploys, failures, rebalancing). Sticky falls to 63.6%. A leaked turn misses, and it also fills another server with a copy that pushes out useful dialogues.
-
-The lesson: a 95% cache rate is reachable, and our model happens to reach 96.4%. That says nothing about their setup. The rate depends on three numbers: cache room per server against its dialogues, how well routing holds, and how many turns rewind. **Before you quote a cache rate, define it.** In our model the ceiling is 99%, because each new user message is never in the cache yet.
-
-### The stack in 2026
-
-**Our reading.** The 2024 design needs a model built for it: MQA in every layer, hybrid layers, tied KV, and int8 from training. None of that can be added to a model you did not train. The 2026 write-up describes Qwen3-235B and Mistral models served with vLLM, using its generic prefix cache and a "persistent user session". Those two facts fit together if some of the workload now runs on open-weight models. The posts do not say what share of traffic runs where, or whether the 2024 model is retired. We also cannot reconcile the write-up's own figures. It says two TP4 groups give "~2x QPS compared to DP1 / TP8 / EP8", and then "~45% better on throughput", and "~91% better compared to generic setup". DP is data parallel, which runs copies of the model. TP and EP name how a model is split across GPUs. The text does not explain how 2x and 45% describe the same comparison. Read the 2x as somewhere between 1.45x and 2x.
-
-What carries over to any stack is the cache idea: keep the prefix, route by dialogue, and spill to host memory. What does not is the model design.
-
-### Business context
-
-**Company claim** (2024-06-20): "these sorts of inference improvements unlock the ability to create a profitable B2C AI business at scale". B2C means business to consumer: selling directly to the public. **Company claim** (2026-10-12): Character.ai "has initiated a voluntary Chapter 11 bankruptcy process to facilitate a court-supervised sale of the company", after "significant legal, regulatory, and operational headwinds". The platform "remains up and running". **Our reading**: this lesson does not say what caused the filing. The posts publish no revenue or cost totals, and they name legal and regulatory pressure, not GPU cost. The one lesson we take: cost per hour is half of unit economics. A design review also needs revenue per hour.
-
-## What to copy and what not to
-
-| Idea | When it fits | When it does not |
+| Idea | Copy it when | Not when |
 |---|---|---|
-| Keep the KV between turns | Long chats, where history dwarfs each new message | Short one-shot calls with nothing to reuse |
-| Sticky sessions by dialogue | A cache that lives on one server | Skewed load with a few huge chats. Then add load-aware routing ([ChatGPT-style Assistant](/learn/ai/a13-cases/chatgpt-assistant/)) |
-| A host-memory tier under the GPU | KV is small enough that thousands of dialogues fit | Large KV per token, where the cabinet fills fast |
-| Match the longest prefix | Users edit or regenerate | Prompts that change early, so the prefix never matches |
-| MQA, hybrid layers, tied KV | You train your own model | You call an API or host a model you did not train |
-| Native int8 training | Same, and you can test quality loss | Teams without training budget. Use post-training methods and a golden set (the [Golden Sets, Synthetic Data, and Contamination](/learn/ai/a8-evals/golden-sets/) lesson) |
-| Define "cache rate" first | Always | Never skip |
+| Keep the cache between turns | Chats are long | Each request stands alone |
+| Send a chat to the same server | The cache lives on one server | A few chats are very busy. Then [route by cost](/learn/ai/a13-cases/chatgpt-assistant/) |
+| A second level in normal memory | The cache of a chat is small | Large caches fill it at once |
+| Shared heads, short view, shared layers | You train the model | You use a model from others |
 
-For a team that hosts an open model, the practical copy is the first three rows: turn on prefix caching in the engine, route by dialogue, and watch your own hit rate by chat length. For a team that calls an API, the provider's prompt cache does this work (the [Prompt Caching and Prompt Layout](/learn/ai/a2-inference-cost/prompt-caching/) lesson).
+If you host an open model, turn on prefix caching, keep each chat on one server, and measure the reuse by chat length. If you call an API, the provider's [prompt cache](/learn/ai/a2-inference-cost/prompt-caching/) does this for you.
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "In long chats the history is the cost. I keep the KV between turns, in host memory under the GPU, indexed by a rolling hash of the prefix so an edit still matches its start. I route a dialogue to one server, and I check that the cache has room for the dialogues that server owns. The model shape sets how many fit, so MQA and tied layers, if I own the model. I would ask how 'cache rate' is counted before I trust 95%. And I turn any cost-per-hour claim into GPU time, then ask what model and hit rate make it possible."
+Say: "In long chats, the history is the cost. I keep the cache between turns in normal memory, find the longest known beginning, and keep each chat on one server. The size of the cache decides how many chats fit. And I check that there is room for all active chats, because a cache that is slightly too small almost stops working."
 </Callout>
 
 <Callout type="mistake">
-Do not repeat "20x smaller KV" or "95% cache rate" as facts. They are company claims with no stated baseline or definition. Do not say sticky sessions fix the cache without naming what happens when a server restarts or the cache is too small. Do not copy MQA or int8 training advice for a model you only host.
+Do not promise a 95% hit rate because a company reported one. First ask how it is counted. And do not suggest a change of the attention design for a model that you only host.
 </Callout>
 
 ## Check yourself
@@ -226,8 +166,5 @@ Do not repeat "20x smaller KV" or "95% cache rate" as facts. They are company cl
 
 ## Further reading
 
-- [Optimizing AI inference at Character.AI](https://blog.character.ai/optimizing-ai-inference-at-character-ai-2/): the technical post, 2024-06-20. MQA, hybrid attention, KV sharing, the inter-turn cache and int8. This is the primary source.
-- [Optimizing AI inference at Character.AI, summary post](https://blog.character.ai/optimizing-ai-inference-at-character-ai/): the 20,000 queries per second, one cent and 33x claims, with the 100-million-user example.
-- [Optimizing AI inference at Character.AI (Part Deux)](https://blog.character.ai/optimizing-ai-inference-at-character-ai-part-deux-2/): the int8 attention kernel. You do not need the kernel details to use the ideas here.
-- [How DigitalOcean and AMD delivered a 2x production inference performance increase](https://blog.character.ai/technical-deep-dive-how-digitalocean-and-amd-delivered-a-2x-production-inference-performance-increase-for-character-ai/): vLLM, Qwen3-235B and parallelism settings, from the partners.
-- [SGLang paper](https://arxiv.org/abs/2312.07104): the RadixAttention idea the post compares its cache to. Optional.
+- [Optimizing AI inference at Character.AI](https://blog.character.ai/optimizing-ai-inference-at-character-ai-2/): the main source
+- [The partners' post from 2026](https://blog.character.ai/technical-deep-dive-how-digitalocean-and-amd-delivered-a-2x-production-inference-performance-increase-for-character-ai/): open models on vLLM

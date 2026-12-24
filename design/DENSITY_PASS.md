@@ -17,7 +17,7 @@ Update this table after every phase. A new session continues from the first phas
 | 1 | AI: Prompts and Context, How Agents Work, Running Agents Reliably. Merges 1 to 3 | done 2026-12-23 |
 | 2 | AI: Security and Guardrails, Operating AI in Production. Merges 4 and 5 | done 2026-12-23 |
 | 3 | Backend: merges 7 and 8, the three possible backend merges, case study split, trim Building Systems with AI and Shipping Changes Safely | done 2026-12-23 |
-| 4 | AI: Real Systems, Measuring Quality | open |
+| 4 | AI: Real Systems, Measuring Quality | done 2026-12-24 |
 | 5 | AI optional modules: Fine-tuning, Voice/Image/Video, Recommendations/Ads/Fraud, Training Large Models (merge 6), Inside an Inference Server | open |
 | 6 | Final check of the whole site, both track homes, and the docs | open |
 
@@ -166,3 +166,11 @@ print(n, 'links; broken:', {k: v[:2] for k, v in bad.items()})
 - **`ticketmaster` + `flash-sale`: kept both.** The waiting room and the hold with an expiry repeat. The core problems differ: one row per seat, and one shared counter. `flash-sale` links to `ticketmaster` for the waiting room.
 - **Case Studies split.** "Case Studies" has 12 core lessons: bitly, rate-limiter, dropbox, ticketmaster, news-feed, whatsapp, uber, web-crawler, ad-click-aggregator, job-scheduler, payment-system, google-docs. The new last module "More Case Studies" has the other 16. It is an optional part of the backend track. No URL changed.
 - **Building Systems with AI and Shipping Changes Safely: 13 lessons trimmed, none merged.** Lists of "what experienced teams know" and most study statistics are gone. The evidence about speed lives only in `driving-coding-agents`. Expand and contract lives in `schema-migrations`.
+
+### Phase 4
+
+- **No merges.** None was planned for these modules, and the full read found none.
+- **Nine case studies: 51,853 to about 15,100 words.** They are shorter than the target of 2,500 to 3,200. Price tables, latency sums, "staff vs senior" tables, and lists of vendor quotes are gone. Each keeps the bar, the test plan, the naive design, the build animation, two to four deep dives, the failure table, the puzzle, and the drills.
+- **Six teardowns: 23,851 to about 6,500 words.** The "company claim" labels and the full number tables became one sentence at the top. Each teardown now teaches ideas to copy, and says when not to.
+- **Measuring Quality.** The nine evals lessons were already short, so only the lists of "what experienced teams know" went. The best points moved into the text. `prompt-optimization` and `reading-benchmarks` were rewritten.
+- Homes: what to drop when no GPUs are left in `chatgpt-assistant`, retry budget and token quotas in `llm-gateway`, hand-over by the cost of an error in `support-agent`, leaks between tenants in `agent-platform`, public benchmarks in `reading-benchmarks`, model retirement in `versioning`.

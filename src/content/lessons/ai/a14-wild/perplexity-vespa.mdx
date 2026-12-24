@@ -1,5 +1,5 @@
 ---
-summary: 'Vespa says Perplexity chose one engine for hybrid retrieval, filtering, passage ranking and model inference instead of stitching stores together. Read the vendor page claim by claim, then reason about the filter, funnel and network-hop trade-offs it leaves out, and note that the page says the web index later moved.'
+summary: 'Perplexity put search, filters, and ranking into one engine, and not into five services. This teardown shows why a filter is hard in vector search, why ranking works like a funnel, and why moving the model next to the data saves less than it seems.'
 requires: ['ai/a5-rag/vector-db-filters', 'ai/a5-rag/reranking-rewriting', 'ai/a13-cases/deep-research']
 ---
 
@@ -9,186 +9,73 @@ import Diagnose from '../../../../components/lesson/Diagnose.tsx';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai14VespaHops from '../../../../components/anim/lessons/Ai14VespaHops.tsx';
 
-This lesson reads one page: [Why Perplexity Chose Vespa for AI Search](https://vespa.ai/perplexity/). The address redirects to `vespa.ai/case-studies/why-perplexity-chose-vespa-for-ai-search/`. **Vespa wrote the page, and Vespa sells the engine.** So it is a **vendor case study**: a story told by the seller of a product, about a customer. Every claim on it is labelled **Company claim (Vespa)** here. Every inference of ours is labelled **Our reading**.
+Perplexity answers questions with text from the web. A good answer needs good sources, so search is most of the product. The source here is a page by Vespa, the company that sold the search engine. It explains the problems well. It gives no speed measurements, and it also says that Perplexity later moved its web index to a system of its own.
 
-The page, read on 2026-10-20, shows no date on screen. Its page metadata says it was first published on 2025-04-14 and last modified on 2026-10-06. We also use two other Vespa sources. One is a blog post by Vespa's CEO, dated 2025-04-15. The other is Vespa's documentation, read on 2026-10-20. The documentation tells you what the product does by default. It does not tell you what Perplexity set.
+So read this lesson for the design ideas, and not as a picture of Perplexity today.
 
-[The Deep Research Agent lesson](/learn/ai/a13-cases/deep-research/) already used this page for a rent-versus-own estimate. We do not repeat that. Here we go deeper into three ideas the page names and does not teach: why a filter is hard in a vector search, why ranking runs as a funnel, and what a network hop costs in a request path.
+## The problem
 
-## What they built and why it was hard
+For each question, the system must search billions of pages, follow filters such as language and date, use pages that changed today, and finish in about a tenth of a second.
 
-An **answer engine** takes a question, finds text on the web, and asks a language model to write a cited answer. The page puts the weight on the finding step. **Company claim (Vespa):** "What separates a trustworthy answer from a plausible-sounding one is the quality of the information retrieved before the model ever runs." The same paragraph says this "meant owning retrieval instead of renting it".
+A common first design uses one service for each job:
 
-The page then says what the retrieval layer had to do. **Company claim (Vespa):** it "had to index a large, high-quality slice of the web, stay current as that web changed, and return results fast enough to feel instant, all while serving traffic at consumer scale". So the problem has four parts: **coverage**, **freshness**, **speed**, and **scale**.
+1. A model turns the question into a vector.
+2. A vector database finds similar text, and a keyword index finds exact words.
+3. A store of fields checks the language and the date.
+4. A simple ranker makes the list shorter.
+5. A model on a GPU sorts the best ones.
 
-Here are the three figures the page prints under "Perplexity at a Glance". Each is a **Company claim (Vespa)**.
+Each part is good at its job. The problems are between them.
 
-- "780m+" queries a month.
-- "20%+" monthly query growth.
-- "170M+" monthly website visits.
+## Problem 1: the filter and the vectors do not know each other
 
-**Our reading.** 780 million queries a month is a few hundred queries a second on average. Peak load is higher than the average, and the page gives no peak. Growth of 20% a month, if it held for a year, would multiply traffic several times. The page does not say how long the growth lasted. Do not divide 780m by 170M to get 4.6 queries per visit. The visits count website visits only. The page does not say how many queries come from the apps or an API.
+A vector index is a map of what is near. It does not know which text is in German or from this week.
 
-One more point matters before the design. The page has a section called "An Evolving Search Architecture". **Company claim (Vespa):** "It has moved its web index to a purpose-built internal search system and continues to use Vespa for other use cases." The figures above are printed as current. The page does not say which part of that traffic Vespa serves today. We come back to this in "Our reading".
+Suppose that it returns the 40 nearest pieces, and one in ten is in the right language. Four are left. If one in a hundred passes, often nothing is left. There is no error. The answer is just built from too little.
 
-## The before: separate stores
+The cure is to **filter inside the search**. One engine keeps the vector and the fields together, finds what passes, and searches only there. [Vector DB Choice and Filtered Search](/learn/ai/a5-rag/vector-db-filters/) explains the methods. The page says that vector databases could not do this well when Perplexity tested them. Many can today. So test the engine that you choose with your rarest filter.
 
-**Company claim (Vespa):** "Rather than stitching together separate databases, vector stores, ranking services, and model-serving infrastructure, Perplexity looked for a single platform capable of performing retrieval and ranking as one integrated system." The page does not show the stitched design. It does not give a hop count or a diagram. So the design below is **our illustration**, built to count what such a stack costs.
+## Problem 2: three copies of one page
 
-The illustrated stack has six calls for one question. An embedding server turns the question into a vector. A vector database finds near vectors. A keyword index finds exact words. A metadata store holds fields such as date and language. A light ranker service cuts the list. A GPU service reranks the survivors. A GPU is a chip that does many calculations at once, and AI models run on GPUs. Three things go wrong in a stack like this. We take them one at a time.
+A page changes. Now the vector, the words, and the fields must change in three stores. For a moment, one is new and two are old. A filter can then pass a page by its old date.
 
-### Why a filter is hard in a vector search
+In one engine, all three are parts of one record. One write changes them together.
 
-**Company claim (Vespa):** "Perplexity found that vector databases could not reliably support even simple boolean filters, while traditional search backends offered only primitive semantic ranking." Read the first half closely.
+## Problem 3: the best ranker is slow
 
-A **boolean filter** is a yes-or-no test on a stored field, such as `language = en` or `published after 2026-01-01`. An answer engine needs many of them. It needs fresh pages for news, one language for one user, and no blocked sites.
+The most exact ranker, a **cross-encoder**, reads the question together with each piece of text. That takes far too long for a thousand pieces.
 
-A vector search uses **ANN**, approximate nearest neighbour search. It finds the vectors closest to the question vector without checking every vector. The index is a map of distances. It does not know which vectors pass your filter. The [Vector DB Choice and Filtered Search](/learn/ai/a5-rag/vector-db-filters/) lesson shows the trap. If the index returns its 40 nearest candidates and then the filter drops the ones that fail, a filter that 10% of rows pass leaves 40 x 0.10 = **4 rows**. A filter that 1% pass leaves 0.4 rows. The query returns without an error. It just returns too few results. The share of rows a filter keeps is its **selectivity**. The lower it is, the worse the trap.
+So ranking is a **funnel**, like hiring. You read a thousand applications quickly, and invite only a few people:
 
-Vespa's own documentation describes how an engine can avoid the trap. **Company claim (Vespa docs, as of 2026-10-20):** the query operator can be combined with other filters; there are "two high-level strategies", pre-filtering (the default) and post-filtering; and the nearest-neighbour search supports "both pre-and post-filtering, beam exploration, and filtering before distance calculation". The strategy is chosen with two settings, `approximate-threshold` and `post-filter-threshold`. Pre-filtering means: find the rows that pass the filter first, then search only those. The engine can do this because the filter fields and the vectors live in one index.
+| Stage | How many | Cost of each |
+|---|---|---|
+| Search with words, meaning, and filters | Millions to about 1,000 | Almost nothing |
+| A simple score | 1,000 to 100 | Very small |
+| The cross-encoder | 100 to 10 | Large |
 
-**Our reading.** The page's sentence has no product name, no test, no selectivity and no date. It says what Perplexity found with the tools it tried, at an unknown time. Products change. In the [Vector DB Choice and Filtered Search](/learn/ai/a5-rag/vector-db-filters/) lesson, pgvector 0.8.0 added iterative scans for exactly this problem. So do not repeat the sentence as a rule about all vector databases. Do repeat the lesson under it. Ask any store: how does my filter meet your index, and what comes back at 0.1% selectivity?
+The numbers are our example. In it, the funnel makes ranking about ten times faster. [Reranking and Query Rewriting](/learn/ai/a5-rag/reranking-rewriting/) covers the method.
 
-### What a network hop costs
+The engine also ranks **passages**, not full pages. Ten full pages can be 40,000 tokens for the model to read. The ten best passages can be 2,000, with less noise.
 
-A **network hop** is one call from one service to another over the network. A **round trip** is the call and the reply together. Picture asking a colleague at the next desk compared with sending a courier across town. The question is the same. The wait is not.
+## Problem 4: every call to another service costs something
 
-<CrossTrackLink id="01-one-machine/latency-numbers">
-A round trip inside one data centre takes about 500 microseconds, which is 0.5 ms. That is about 5 times an SSD read. Across an ocean it is 70 to 150 ms. That is the one sourced number we use for hops below.
-</CrossTrackLink>
+In the first design, lists of text travel between services. Vespa runs the ranking model inside the engine, on the machines that hold the data. The work goes to the data.
 
-A hop costs four things, and only the first is a fixed price.
-
-1. **The round trip.** About 0.5 ms each, and hops in a row add up.
-2. **The bytes.** A candidate list must be sent and received. A thousand passages are megabytes, and a real link carries less than its label.
-3. **The tail.** A call that is slow once in a while hurts more when you make more calls, because any one slow call slows the request. The same rule appeared in [Deep Research Agent](/learn/ai/a13-cases/deep-research/) for parallel fetches.
-4. **The copies.** Each store holds its own copy of the data. A page that is updated in the vector database before the metadata store gives a candidate that the filter has not seen yet.
-
-The fourth cost is the one the page leans on. It lists "real-time updates" as one of its capabilities, which we take up below.
-
-## The design
-
-**Company claim (Vespa):** the engine "brought these capabilities together in a single distributed serving engine, with support for continuous indexing and machine learning inference". The page then lists seven features under "One Engine for Retrieval, Ranking and Inference". We take five that matter for this lesson. Each gets the claim, the idea from scratch, and our reading.
-
-### Hybrid retrieval with structured filtering
-
-**Company claim (Vespa):** "Combine lexical, semantic, and structured signals within a unified retrieval and ranking pipeline, so results are both semantically relevant and exactly matched on names, terms, and filters."
-
-**Lexical** search matches words. **Semantic** search matches meaning through vectors. **Structured** signals are the filter fields. The page says the AI ecosystem had "split into lexical systems and semantic systems, each strong on one side and weak on the other". The [Hybrid Search and Reciprocal Rank Fusion](/learn/ai/a5-rag/hybrid-rrf/) lesson taught why you need both. A search for the error code `ERR_4012` needs the words. A search for "get my money back" needs the meaning. The page's claim is about where they run. It says they run in one engine and in one pipeline, with the filter applied inside the same search.
-
-### Passage-level retrieval and ranking
-
-**Company claim (Vespa):** "Rank and return the most relevant passages within documents, not just entire pages, giving the language model more focused, grounded context."
-
-A **passage** is a short piece of a page, a few sentences long. Retrieval at page level returns the whole page. The model then reads thousands of tokens to use one paragraph. **Illustrative numbers:** if a page is 4,000 tokens and the answer sits in a 200-token passage, ten pages cost 40,000 input tokens and ten passages cost 2,000. That is 20 times fewer. The [Chunking and Contextual Retrieval](/learn/ai/a5-rag/chunking-contextual/) lesson taught how to cut pages into chunks. The page's claim is that the engine ranks the passages inside each document, so you do not need a separate chunk store.
-
-### Real-time updates
-
-**Company claim (Vespa):** the engine can update "content, vectors, metadata, and behavioral signals" "without interrupting live queries or rebuilding the index".
-
-**Real-time indexing** means a new or changed page becomes searchable in seconds, with no batch rebuild. The page says Perplexity's index had to "stay current as that web changed". The [Freshness and Index Updates](/learn/ai/a5-rag/freshness-updates/) lesson covers update paths. The one-engine point is this: the vector, the words and the metadata are in one record. One write updates all of them. In a stitched stack, three stores take three writes, and a reader can see a half-updated page.
-
-### Multi-stage ranking: the funnel
-
-**Company claim (Vespa):** "Narrow large candidate sets efficiently with lightweight ranking, then apply richer neural models to the most promising results."
-
-A **multi-stage ranker** is a funnel. A cheap scorer looks at many candidates and keeps a few. An expensive scorer looks at only the few. Picture a hiring process. A resume screen reads 1,000 resumes in an afternoon. Interviews take an hour each, so you run them for 20 people. The reason is cost. A **cross-encoder** reads the question and one passage together, so it is precise, and it must run once per pair. The [Reranking and Query Rewriting](/learn/ai/a5-rag/reranking-rewriting/) lesson taught this.
-
-The page publishes no candidate counts. Vespa's documentation gives product defaults. **Company claim (Vespa docs, as of 2026-10-20):** the first-phase expression is "computed for every document retrieved by the query" and must be cheap. The second phase is, by default, "evaluated for the 100 best hits from the first-phase ranking per content node". A **content node** holds a share of the data and its index. The **stateless container** takes the query, sends it to the content nodes, and merges what they return. A third phase, the **global phase**, will "run in the stateless container after gathering the best hits". The docs say: "By default, global-phase ranking runs on the 100 globally best hits for a schema." They say the phase "is optimized for inference with ONNX models" (**ONNX** is a file format that many runtimes can load, for a trained model). They add: "A typical use case is re-ranking using cross-encoders". The docs also let you run it on a GPU. These are product defaults. Do not read them as Perplexity's settings.
-
-Now the idea. **Illustrative:** retrieve about a thousand candidates. A light ranker scores each one in microseconds and keeps about a hundred. A cross-encoder is slow per pair, so it scores only those hundred and keeps about ten. If the cross-encoder scored all thousand, it would take roughly ten times longer. The funnel avoids most of that neural cost for a tiny cost of light ranking. The per-pair time comes from the same example as the [Reranking and Query Rewriting](/learn/ai/a5-rag/reranking-rewriting/) lesson and is also an assumption.
-
-The funnel is the big saving. The next section looks at the smaller one.
-
-### Machine learning in the serving layer
-
-**Company claim (Vespa):** "Execute ranking models and cross-encoders directly within the serving layer, eliminating external orchestration and its added latency." And: "Co-locating data, indexes, and computation on the same nodes avoids bandwidth bottlenecks and keeps infrastructure spend in check as traffic grows."
-
-The **serving layer** is the part of the system that answers live queries. **Inference** is running a trained model to get a score. **Co-location** means the model runs on the same machines that hold the data. Picture a cook who works in the pantry compared with one who sends a runner to a warehouse for every ingredient. The idea is to bring the computation to the data.
-
-Step through the three designs. The first is the stitched stack. The second is one engine with the model still outside. The third runs the model inside.
+Step through the three designs:
 
 <Ai14VespaHops client:visible />
 
-Two details in the picture follow the page strictly. The page says the engine runs "ranking models and cross-encoders". It does not say the engine also turns the question into a vector, so the embedding call stays in all three designs. And the page does not say what happens inside the engine between its own nodes. Every store fans a query out to its nodes. We left that out of all three designs so the count is fair.
+How much does this save? In our example, the total falls only from 61 to 56 ms. A call inside one data centre takes about half a millisecond. **The funnel is the big saving. The calls are the small one.** You can build a funnel in any design.
 
-## The numbers
+The calls matter more in three cases:
 
-Every figure the sources publish about Perplexity or Vespa, and what each one measures.
+- **You rank very many pieces**, so a lot of text travels.
+- **The services are far apart**, and each call takes several milliseconds.
+- **The slowest requests matter.** One slow call makes the whole request slow. With six calls, this happens about three times as often as with two.
 
-| Figure | What it measures, exactly | Source and date | Label |
-|---|---|---|---|
-| 780m+ | Queries a month. Which channels (web, app, API) is not said | Vespa page, as of 2026-10-20 | Company claim (Vespa) |
-| 20%+ | Monthly query growth. The period is not said | Same page | Company claim (Vespa) |
-| 170M+ | Monthly website visits, not queries | Same page | Company claim (Vespa) |
-| Billions of documents; thousands of low-latency queries a second | Listed under "About Vespa" as what the engine does. Not stated as Perplexity's index size or traffic | Same page | Company claim (Vespa) |
-| About 100 ms, thousands of times a second | "All of this must happen in about a hundred milliseconds, thousands of times per second." It is a need of AI search in general, not a measurement of Perplexity | Vespa CEO blog, 2025-04-15 | Company claim (Vespa) |
-| Billions of web pages and attached user files | What Perplexity indexes, in the blog's words | Same blog | Company claim (Vespa) |
-
-From Vespa's documentation (as of 2026-10-20), these are product defaults and not Perplexity's settings: second phase on the best 100 hits per content node; global phase on the 100 globally best hits.
-
-**What is not published.** The page gives none of these, so do not quote a number for them:
-
-- Perplexity's latency in milliseconds, at p50 or p99.
-- Candidate counts at any stage, or the size of any funnel.
-- The number of nodes, the index size, or the cost.
-- Which vector databases Perplexity tried, how, and when. No recall numbers are given.
-- Any count of network hops, before or after.
-- When and why the web index moved, and what share of traffic Vespa serves now.
-- Any measured gain in answer quality from the one-engine design.
-
-## Our reading
-
-**The page describes a choice made at one time.** The headline reads like a current setup. The text says the web index has since moved to a "purpose-built internal search system". The phrase "purpose-built" does not tell you whether the new system keeps the one-engine idea. It does not give a reason or a date. A reasonable guess is that a company at this scale wants more control, but that is a guess. So the page is good evidence for the problem list: filters, hybrid retrieval, freshness, a funnel. It is weak evidence for "Vespa is how Perplexity searches today".
-
-**The funnel is the big saving. The hop is the small one.** The example uses 1,000, 100 and 10 candidates, and 0.5 ms a round trip.
-
-| Design | Network | Total | Calls and round trips in a row |
-|---|---|---|---|
-| Separate stores | 6.0 ms (2.5 ms round trips, 3.5 ms for 4.4 MB) | 61.0 ms | 6 calls, 5 round trips |
-| One engine, reranker outside | 1.8 ms | 56.8 ms | 3 calls, 3 round trips |
-| One engine, inference inside | 1.0 ms | 56.0 ms | 2 calls, 2 round trips |
-| No funnel (neural on all 1,000) | not counted | 410 ms | not counted |
-
-All of these are **illustrative**. On them, going from separate stores to one engine with inference inside saves about 5 ms of 61, which is 8%. Dropping the funnel costs about 350 ms. The page says external orchestration adds latency. That is true in direction. At 0.5 ms a hop it is a small part of a request.
-
-Three things make the hop matter more than that.
-
-1. **Retrieval width.** Raise the retrieved candidates to 10,000. The stitched design now ships 40.4 MB, which takes 32 ms, and its network share rises to 26% of 135 ms. The one-engine design with inference inside ships 20 KB. This is the bandwidth claim in numbers. It bites when you rank many candidates.
-2. **Round-trip time.** At 5 ms a hop (a busy network, or a call across zones), the stitched total is 83.5 ms against 65.0 ms. The Vespa CEO's blog says the whole path must fit in "about a hundred milliseconds", so that gap matters.
-3. **The tail.** Six calls give a 5.9% chance that one is in its slowest 1%. Two calls give 2.0%. The median hides this.
-
-**What does not change.** The embedding call stays unless the engine also makes the query vector, which the page does not claim. The funnel is a design of ours that you can build in any stack. A stitched stack with a funnel keeps most of the saving.
-
-**What we would test before copying the design.**
-
-- Filtered recall: run your real filters at 0.1% selectivity and count the rows that return.
-- The p99 of the full path in both designs, under the same load. Not the average.
-- Freshness lag: the time from a write to the page being searchable and filterable, in each store.
-- GPU cost. A model inside the engine ties GPU capacity to the nodes that hold the index. If the two need to scale at different rates, you may pay for idle GPUs. The page does not discuss this.
-
-## What to copy and what not to
-
-| Idea | Copy it when | Do not copy it when |
-|---|---|---|
-| Filter inside the search, with a pre-filter | Filters are common and can be very selective (a tenant, a date, a language) | The filter keeps most rows, so a plain post-filter works |
-| Two-stage funnel, cheap then neural | The neural model costs milliseconds per pair and you retrieve hundreds | You retrieve under 20 candidates, so a funnel saves nothing |
-| Passage-level ranking | The answer is a few sentences inside long pages | The pages are already short, such as FAQ entries |
-| One engine for retrieval and ranking | The index is large, updates are frequent, and the team can run it | A small corpus fits in one Postgres, or the team cannot run a cluster |
-| Inference inside the serving layer | You score thousands of candidates, or you have a tight tail budget | The model must scale apart from the index, or it changes weekly |
-| A vendor page as evidence | You want the problem list and the vocabulary | You want a number you can plan from. This page gives none for latency |
-
-## Interview lens
-
-<Callout type="tip">
-Say what you read and what you infer: "The source is a vendor page, so these are company claims. It names filtering, hybrid retrieval, a ranking funnel and models in the serving layer. I would build the funnel first, since a cross-encoder on 1,000 candidates is 400 ms and on 100 it is 40. Then I would count hops, with 0.5 ms a round trip and a 1% slow chance per call. For filters I would test recall at 0.1% selectivity."
-</Callout>
-
-<Callout type="mistake">
-Do not quote 780m queries as Perplexity's current Vespa load. The page says the web index moved. Do not quote a latency, a candidate count or a hop count from this page, because it has none. Do not say vector databases cannot filter. The page says Perplexity found they could not "reliably", with no product named. And do not claim that co-location saves a lot of time per hop. On our numbers it saves a few milliseconds. Its larger value is at wide candidate sets, in the tail, and in fewer copies.
-</Callout>
-
-## Check yourself
+<CrossTrackLink id="01-one-machine/latency-numbers">
+A call inside one data centre takes about 0.5 ms. Across an ocean, it takes 70 to 150 ms.
+</CrossTrackLink>
 
 <Diagnose
   client:visible
@@ -240,20 +127,37 @@ Do not quote 780m queries as Perplexity's current Vespa load. The page says the 
   ]}
 />
 
+One engine has a price too. If the model runs on the same machines as the index, you must grow both together. You may then pay for GPUs that do nothing.
+
+## What to copy
+
+| Idea | Copy it when | Not when |
+|---|---|---|
+| Filter inside the search | Filters remove most of the text | Nearly everything passes |
+| The funnel | You find hundreds of pieces | You find fewer than 20 |
+| Rank passages | The answer is a few sentences in a long page | Pages are already short |
+| One engine | Large index, many updates, a team to run it | The data fits in one Postgres |
+| The model inside the engine | Very many pieces to rank | The model changes every week |
+
+## How to read a page from a seller
+
+It tells you the problems truly, because customers have them. It does not tell you what failed, what it cost, or what a competitor does as well. Take the list of problems. Measure the rest.
+
+## Interview lens
+
+<Callout type="tip">
+Say: "I start with the funnel, because it saves the most: a cheap score for a thousand pieces, and the slow model for a hundred. The filter runs inside the vector search, or rare filters return almost nothing. I keep the vector and the fields in one record, so one write updates both. Then I count the calls between services."
+</Callout>
+
+<Callout type="mistake">
+Do not say that vector databases cannot filter. Ask how they do it, and test a rare filter. And do not promise a large speedup only from fewer calls.
+</Callout>
+
+## Check yourself
+
 <Quiz
   client:visible
   questions={[
-    {
-      q: 'The Vespa page says Perplexity found vector databases "could not reliably support even simple boolean filters". How do you label this sentence in a design review?',
-      options: [
-        'A fact Perplexity measured on a public benchmark of vector databases',
-        'A company claim, with no product, test or number shown',
-        'Our reading, because Vespa gave an opinion about its rivals',
-        'Proof that no vector database can apply a filter at all',
-      ],
-      answer: 1,
-      explain: 'Vespa wrote the page, so the sentence is a company claim. It names no product, selectivity, test or date. A measured fact would show the test. It is not our reading, and later products such as pgvector with iterative scans may behave differently.',
-    },
     {
       q: 'Why does a retrieval funnel rank cheaply first and run the slow cross-encoder only on a few survivors?',
       options: [
@@ -266,17 +170,6 @@ Do not quote 780m queries as Perplexity's current Vespa load. The page says the 
       explain: 'The cross-encoder is accurate but slow per pair. Cheap stages cut the list so the slow stage sees few items. It has no hard limit of a hundred, and the light ranker is less accurate, not more.',
     },
     {
-      q: 'Which statement does the Vespa page support?',
-      options: [
-        'It prints 780m+ queries a month and gives no latency in ms',
-        'It says Perplexity cut its latency below 100 ms after moving to Vespa',
-        'It says Perplexity ran five network hops before it chose Vespa',
-        'It says Perplexity still serves its whole web index on Vespa today',
-      ],
-      answer: 0,
-      explain: 'The page prints the traffic and growth figures and gives no latency. The "about a hundred milliseconds" line is in the CEO blog and states a need, not a result. The page gives no hop count. It also says the web index moved to an internal system.',
-    },
-    {
       q: 'Each call in a request path is occasionally slow. Why does a request with many calls get slow more often than one with a single call?',
       options: [
         'One slow call is enough to slow the whole request',
@@ -287,12 +180,21 @@ Do not quote 780m queries as Perplexity's current Vespa load. The page says the 
       answer: 0,
       explain: 'The request is fast only if every call is fast. More calls give more chances for one slow call. Calls do not slow each other, and each call is not more likely to be slow.',
     },
+    {
+      q: 'The Vespa page says Perplexity found vector databases "could not reliably support even simple boolean filters". How do you label this sentence in a design review?',
+      options: [
+        'A fact Perplexity measured on a public benchmark of vector databases',
+        'A company claim, with no product, test or number shown',
+        'Our reading, because Vespa gave an opinion about its rivals',
+        'Proof that no vector database can apply a filter at all',
+      ],
+      answer: 1,
+      explain: 'Vespa wrote the page, so the sentence is a company claim. It names no product, selectivity, test or date. A measured fact would show the test. It is not our reading, and later products such as pgvector with iterative scans may behave differently.',
+    },
   ]}
 />
 
 ## Further reading
 
-- [Why Perplexity Chose Vespa for AI Search](https://vespa.ai/perplexity/): the vendor page this lesson reads. Redirects to the case-studies address.
-- [Perplexity builds AI Search at scale on Vespa.ai](https://blog.vespa.ai/perplexity-builds-ai-search-at-scale-on-vespa-ai/): the Vespa CEO's blog post of 2025-04-15, the source of the "about a hundred milliseconds" line.
-- [Vespa documentation, Phased ranking](https://docs.vespa.ai/en/ranking/phased-ranking.html): the first-phase, second-phase and global-phase defaults used above.
-- [Vespa documentation, Approximate nearest neighbor search](https://docs.vespa.ai/en/querying/approximate-nn-hnsw.html): pre-filtering and post-filtering, and the two threshold settings.
+- [Vespa: Why Perplexity chose Vespa](https://vespa.ai/perplexity/)
+- [Vespa: phased ranking](https://docs.vespa.ai/en/ranking/phased-ranking.html): the funnel in one engine

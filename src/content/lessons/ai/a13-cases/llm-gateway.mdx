@@ -1,246 +1,112 @@
 ---
-summary: 'A shared LLM gateway must give each team a quota that no other team can drain, route by eval results, survive a provider outage without a retry storm, and match the invoice. Build it with token buckets that reserve and refund, a retry budget, tenant-scoped cache keys, and a ledger.'
-requires: ['ai/a3-llm-apis/multi-provider-gateway', 'ai/a3-llm-apis/limits-retries-idempotency', 'ai/a9-llmops/cost-engineering']
+summary: 'Many teams share one provider account, so one team can stop all the others. Give each team a token quota that reserves and refunds, send easy work to a cheap model only when an eval allows it, limit retries as a share of traffic, and count money from the real usage.'
+requires: ['ai/a3-llm-apis/multi-provider-gateway', 'ai/a3-llm-apis/limits-retries-idempotency', 'ai/a3-llm-apis/cost-metering']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai13GatewayBuild from '../../../../components/anim/lessons/Ai13GatewayBuild.tsx';
-import Ai13GatewayCiGate from '../../../../components/anim/lessons/Ai13GatewayCiGate.tsx';
 import FairLive from '../../../../components/anim/lessons/FairLive.tsx';
+import Ai13GatewayCiGate from '../../../../components/anim/lessons/Ai13GatewayCiGate.tsx';
 
 ## The problem
 
-A company has 25 teams that call model APIs. They share one provider account, so they share one rate limit. At 03:10 one team's batch job starts to send prompts 13 times longer than usual. The request count stays flat. The token count does not. Within minutes the checkout assistant and the support bot get 429 errors, and the invoice for the hour is eight times normal (an illustrative night, rebuilt in the incident drill below).
+A company has 25 teams that call model APIs. They share one provider account, so they share one rate limit. At 3 a.m. a batch job of one team starts to send prompts that are 13 times longer than usual. The number of requests stays the same. The number of tokens does not.
 
-The [Multi-provider Gateway and Fallbacks](/learn/ai/a3-llm-apis/multi-provider-gateway/) lesson built a gateway for one team. This case asks what it must do as a **shared platform**: many **tenants** (here, teams), one pool of capacity, one invoice. Three words hold the case. **Isolation:** one team's mistake must not become another team's outage. **Exactness:** the platform knows what each team spent, and the total matches the invoice. **Evidence:** a route change, a fallback, and a cheaper model each need an eval.
+Within minutes, the checkout assistant and the support bot get 429 errors. The bill for that hour is eight times normal.
 
-## Requirements and the quality bar
+[Model Gateway and Failover](/learn/ai/a3-llm-apis/multi-provider-gateway/) built a gateway for one team. This case turns it into a shared platform, where each team is a **tenant**.
 
-**Functional.** A team calls one internal API with its own key. Each team has a quota on tokens per minute (TPM) and requests per minute (RPM), and a monthly budget. The gateway fails over, caches repeats, and writes a usage record per call. An eval-owned route table says which model serves which alias. **Below the line:** prompt tools, fine-tuning, content filters, semantic caching.
+## What it must do
 
-**Non-functional.** These bars are ours, not a vendor's.
+A team calls one internal address with its own key. The gateway enforces the team's quota and budget, chooses the model, survives a provider failure, and records the cost.
 
-| Bar | Target | How we measure it |
+| Quality bar (our example) | Target | How to measure it |
 |---|---|---|
-| Isolation | A team inside its guarantee sees at most 0.1% gateway-made 429s while another team sends 6 times its load | Weekly surge test in staging, 429s per team |
-| Failover | A request that hits a failing primary reaches the backup within 5 s | Failure drills: 529, timeout, spend-cap 429, error inside a stream |
-| Cost exactness | Ledger total within 0.5% of the invoice | Monthly reconcile |
-| Overhead | At most 10 ms added at p95 | Trace spans on the gateway path |
+| Isolation | A team inside its share almost never gets a 429 while another team sends 6 times its load | A surge test every week |
+| Failover | A failing request reaches the backup within 5 seconds | Failure drills |
+| Exact cost | Our total is within 0.5% of the invoice | A monthly comparison |
+| Speed | At most 10 ms added for 95 of 100 calls | Traces |
 
-**The bar that justifies a shared platform is isolation.** A gateway can be fast, cheap, and exact and still fail it.
+Isolation is the bar that justifies the platform. A gateway can be fast and exact and still fail it.
 
-**Scale (illustrative).** Peak traffic is tens of requests per second, each with a long prompt and a short answer. Provider limits are from the Anthropic [rate limits page](https://platform.claude.com/docs/en/api/rate-limits), Sonnet 5.5, Scale tier, as of 2026-10-19: they cap requests per minute (RPM), input tokens per minute (ITPM), and output tokens per minute (OTPM).
+## Test plan
 
-At this traffic, input tokens run closest to their limit. A request-count quota sees a quiet system while the input bucket empties. That is how the 03:10 job got through.
+- **A golden set for each route.** A cheaper model gets traffic only when it passes. See [Golden Sets](/learn/ai/a8-evals/golden-sets/).
+- **Failure drills.** Each week, cause a timeout, an overload error, and an error in the middle of a stream.
+- **Our record against the invoice**, each month.
 
-## Eval plan
+## Naive solution: one proxy, one key
 
-The [AI Design Method](/learn/ai/a0-orientation/ai-design-method/) lesson puts the eval before the design. A gateway has three.
+One proxy holds the provider key, passes everything through, and tries again on errors. It breaks in four places:
 
-1. **Route quality.** Each route has a golden set (the [Golden Sets, Synthetic Data, and Contamination](/learn/ai/a8-evals/golden-sets/) lesson). A cheaper model enters a route only when its pass rate clears the bar there, graded by code checks and by a judge tested against human labels (the [Code Checks and LLM Judges](/learn/ai/a8-evals/judges/) lesson). The slice that matters most is the **accepted slice** of a cascade: the requests the cheap model kept. Nobody re-checks those.
-2. **Failover drills.** Weekly, inject each failure into staging. Record time to backup and the backup's pass rate (the [Provider and Region Failover](/learn/ai/a9-llmops/provider-failover/) lesson). We add the clock: 5 s.
-3. **Budget accuracy.** Ledger against invoice, as a share of the invoice.
+1. **No quota by tokens.** One team empties the shared limit, as in the story.
+2. **Retries in every layer.** Three layers with three tries each make 27 calls from one user action.
+3. **A careless cache key.** One team can read an answer that was made for another.
+4. **Guessed cost.** The guess is wrong when the token count changes or a stream is cut.
 
-Online signals: 429 rate per team, share of calls that fell back, escalation rate per cascade, cache hit rate, and cost per successful task (the [Cost Engineering](/learn/ai/a9-llmops/cost-engineering/) lesson).
-
-## Budgets
-
-**Latency.** LiteLLM, an open-source gateway, publishes its own benchmark on a [benchmarks page](https://docs.litellm.ai/docs/benchmarks): overhead of a few milliseconds at the median and under 30 ms at p95, depending on instance count. The page gives no date or version (company claim). It shows that a few milliseconds are possible, not that your build will reach them. In our plan, the quota take and the cache lookup each cost one round trip to a shared store, and the rest is small. The ledger write stays off the request path. That keeps the total under the 10 ms bar.
-
-Failover costs more. If the first-token timeout is a few seconds, one extra try on the primary breaks the 5 s bar. So the bar sets the retry count: one attempt on the primary, then the backup.
-
-**Dollars.** Prices are USD per million tokens, as of 2026-10-19, from [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI pricing](https://developers.openai.com/api/docs/pricing) (standard text, under 272K tokens).
-
-| Model | Input | Output | Relative cost of a request |
-|---|---|---|---|
-| Anthropic Opus 5.5 | $4 | $20 | Highest |
-| Anthropic Sonnet 5.5 | $2 | $10 | Mid |
-| Anthropic Haiku 5.5 (prompts up to 100,000 tokens) | $0.10 | $0.50 | About 20 times cheaper than Sonnet |
-| OpenAI gpt-6.1-sol | $2.00 | $10.00 | Mid, like Sonnet |
-| OpenAI gpt-6-luna | $0.10 | $0.50 | Cheapest, like Haiku |
-
-From the same pages: a Sonnet 5.5 cache read is far cheaper than normal input, Haiku 5.5 costs five times more per token above 100,000 prompt tokens, and the Batch API takes 50% off.
-
-## Core entities and API
-
-**Team**, **Key** (one team, a feature tag), **Alias** (`chat-main`, points at a route), **Route** (ordered targets, shares, the eval score and date that admitted each, a rollback target), **Quota**, **Budget**, and **Ledger row** (team, feature, model, token classes, dollars).
-
-```
-POST /v1/messages     the key names the team
-  200  answer + x-gw-model (who answered), x-gw-fell-back
-  429  team quota: retry-after set, body names the bucket
-  402  budget cut-off: no retry-after, a human must act
-GET  /admin/usage?group_by=team,feature
-```
-
-A quota 429 may be retried after the wait. A 402 must not be, the same rule as the spend-cap 429 of the [Rate Limits, Retries, and Idempotency](/learn/ai/a3-llm-apis/limits-retries-idempotency/) lesson.
-
-## A naive design and where it breaks
-
-One proxy, one shared provider key, no quota, three retries at every layer, a cache keyed by a hash of the body, cost estimated from prompt length. Each part fails with a number.
-
-1. **No quota.** Team B surges to several times its load for 30 s against a shared limit. With one shared bucket every team loses requests, including teams A and C, both inside their own share.
-2. **Retries everywhere.** Three layers of three tries make 27 provider calls per user action (the [Rate Limits, Retries, and Idempotency](/learn/ai/a3-llm-apis/limits-retries-idempotency/) lesson).
-3. **A body-hash cache.** If the key drops part of the context, one tenant can read an answer built for another.
-4. **Estimated cost.** The estimate breaks when the tokenizer changes or streaming hides usage.
-
-## High-level design
-
-Five terms first. A **token bucket** is a counter that refills at a fixed rate up to a cap. A call takes tokens, and an empty bucket refuses it (the [Rate Limiting Algorithms](/learn/backend/07-reliability/rate-limiting/) lesson). The **quota store** keeps the buckets in one shared fast store so every gateway instance sees one count. The **ledger** is a table with one row per model call. The **route table** says which model serves each alias and with what share. To **reconcile** is to compare two records of the same money and explain the gap.
+## The design
 
 <Ai13GatewayBuild client:visible />
 
-## Deep dive 1: quotas that no team can drain
+The next sections open the three hard parts, then two rules about the cache and the money.
 
-<CrossTrackLink id="07-reliability/rate-limiting">
-A token bucket refills at rate r and holds at most b tokens. The rate sets the long-run average. The depth sets the largest burst. Counters must live in one shared place when many servers enforce one limit. The backend lesson teaches this. Here we cover what changes when the thing counted is a model call.
-</CrossTrackLink>
+## Deep dive 1: a quota that nobody else can drain
 
-### The cost is unknown until the call ends
+A **token bucket** refills at a fixed rate, up to a cap. A call takes tokens out, and an empty bucket refuses the call. [Rate Limiting Algorithms](/learn/backend/07-reliability/rate-limiting/) teaches the basic form. Model calls add one problem: **the cost is unknown until the call ends**, because nobody knows how long the answer will be.
 
-An ordinary request costs one unit. A model request costs input tokens plus output tokens, and the output count is unknown until the model stops. The gateway must decide at the door.
+So the gateway **reserves, then refunds**. At the start it takes the input tokens plus a reserve for the output. At the end it puts the unused part back. The final charge is exact.
 
-Providers face this too, and answer it differently. Anthropic says ITPM "rate limits are estimated at the beginning of each request, and the estimate is adjusted during the request to reflect the actual number of input tokens used". For output, "the `max_tokens` parameter does not factor into OTPM rate limit calculations". OpenAI says "Your rate limit is calculated as the maximum of `max_tokens` and the estimated number of tokens", with the estimate "based on the character count of your request" (both as of 2026-10-19). One field, two rules.
+The reserve has a danger. Suppose that a deploy raises `max_tokens` from 1,000 to 8,000, while the answers stay short. Now each running call holds far more than it needs. The bucket is empty before the first refunds return, and a team gets 429s inside its own share. So reserve what the route normally writes, not the maximum of the model.
 
-The gateway protects teams from each other, so it should be strict in the safe direction. It **reserves, then refunds**. At admission it takes input tokens plus a reserve for output. When the call ends, it puts back the unused part.
-
-**Worked example.** A request has a few thousand input tokens and a `max_tokens` of 1,000. The model writes only 250. The gateway takes the input plus the full 1,000 at the door. When the call ends it refunds the 750 the model did not use. The final charge is the input plus the real output. The refund makes the charge exact. The reserve matters only in between.
-
-**What the reserve costs.** Tokens stay held while the call runs. Say a deploy raises `max_tokens` from 1,000 to 8,000 while the model still writes about the same. Now every request holds far more tokens for the full duration of the call. The bucket empties before the first refunds return. For a short time, team A gets 429s while it is inside its guarantee.
-Two rules follow. Reserve the p95 of the route's output length, not the model maximum. And let the bucket go a little negative when an answer runs over, then refuse new calls until it recovers. Azure's token-limit policy has the same weakness: "concurrent or near-concurrent requests can temporarily exceed the configured token limit". Plan for overshoot.
-
-A call must also pass a request bucket, which stops a flood of tiny calls. Only tokens are refunded.
-
-### Fair share and burst credit
-
-**Guarantee.** Each team gets a share of the provider limit. Keep the sum below the limit, or the guarantee is a lie. We allocate most of the provider limit and keep some as headroom. In this example, teams A, B, and C have guarantees in a 5 to 3 to 2 ratio.
-
-**Depth.** A bucket holds guarantee x depth: burst credit that a quiet team banks. A deeper bucket lets a team send a larger burst at once. Keep the sum of depths well under the provider's own bucket.
-
-**Borrowing.** A strict per-team bucket wastes capacity: when A's bucket is full, its refill is thrown away. Fair sharing lends that overflow, and only the overflow, to teams that still want more, in proportion to their guarantees. The lender loses nothing. This is weighted max-min fairness: nobody gets more than it asks for, and spare capacity goes to those still asking.
+**Shares and lending.** Each team has a guaranteed share, and the shares together stay below the provider's limit. When a team is quiet, its bucket is full and the refill would be lost. Lend only that overflow to teams that want more. The lender loses nothing.
 
 <FairLive client:visible />
 
-Borrowing has a limit. When all teams surge at once, no bucket overflows, and each team gets only its guarantee. Quotas do not create capacity. They decide who waits.
+When all teams surge together, there is nothing to lend, and each gets its share. A quota does not create capacity. It decides who waits. Batch jobs and evals wait first.
 
-**Priority.** When the provider itself is short, drain batch and eval traffic first.
+Keep the count in one shared store. If each of four gateway servers counts alone, a team gets four times its quota.
 
-**Where the count lives.** With four gateway instances, a local full-limit counter gives a team four times its quota. Azure's page says its policy "tracks token usage independently at each gateway". Count in a shared store. If it fails, fall back to share divided by N per instance and alert. Overshoot beats an outage.
+## Deep dive 2: a cheap model first
 
-## Deep dive 2: routing by eval, and cascades
+In a **cascade**, every request goes to the cheap model first. A check then keeps the answer, or sends the request to the strong model. Think of a help desk where a new person takes every call and passes on the hard ones.
 
-The [Multi-provider Gateway and Fallbacks](/learn/ai/a3-llm-apis/multi-provider-gateway/) lesson gave a formula for a split, where each request goes to one model. A **cascade** differs. Every request goes to the cheap model first. A **check** decides whether to keep the answer. If not, the request **escalates** to the strong model, and the user waits for both. Think of a help desk: a new agent takes every call and passes up the hard ones. The company pays for the junior on every call and for the senior on the passed ones.
+You pay for the cheap call and the check each time, and for the strong call only when it is needed. When the cheap model costs 20 times less, the price almost never stops you. **Quality does.** The dangerous error is a wrong answer that the check accepts, because nobody looks at it again. So measure exactly that group: the answers that the cheap model kept.
 
-The check can be a code check (valid structure, valid tool arguments), a small judge model, or both. Its dangerous error is the **false accept**: it keeps a wrong answer and the user sees it.
+Two costs are easy to miss. The gateway cannot stream the cheap answer while the check runs, or the user sees text that is then replaced. And a request that goes on waits for both models.
 
-### The cost, in words
+**The route table is data.** A row names the model, its share of traffic, the eval score that allowed it, and the model to go back to. Shares rise in steps, as in [Shadow, Canary, and Rollback](/learn/ai/a8-evals/rollout/).
 
-A cascade costs the cheap call and the check on every request. The escalated share also pays for the strong call. So the cost is the cheap call, plus the check, plus the escalation share times the strong call.
+## Deep dive 3: when the provider fails
 
-| Setup | Relative cost |
-|---|---|
-| All Sonnet 5.5 | Highest |
-| All Haiku 5.5 | Lowest, about 20 times cheaper than Sonnet |
-| Cascade, a third escalate, free check | Far below all-Sonnet |
-| Same, with a Haiku judge as the check | A little more than the free check |
-| Router that predicts, no double pay | A little below the cascade |
+**A retry budget.** When a provider fails, every client tries again. With three tries each, a provider that is already down gets three times the load. So allow retries only while they are under about 10% of the requests. Google describes this rule in its SRE book. Then the load grows by a tenth, not by three times. Retry in one layer only, the gateway.
 
-A judge check adds a small cost to every request. A cascade costs a little more than a perfect router, because escalated requests also paid for the cheap call. It needs no predictor, only a check.
+**A written order of fallbacks:**
 
-### The break-even escalation rate
+1. A second provider that passed the same golden set.
+2. A smaller model or a shorter answer, and say so in the reply.
+3. An old cached answer, with a label.
+4. A queue, for work that can wait.
+5. A fast error with a time to try again.
 
-There is an escalation rate above which the cascade costs more than sending everything to the strong model. With a 20-times price gap between the cheap and strong model, that rate is very high, so **cost is rarely the limit. Quality is.** The margin shrinks when the cheap price jumps. A very long prompt puts Haiku 5.5 in its long-context price tier, the gap narrows, and the break-even rate falls.
+**A provider can fail without an error.** In August 2025, a routing mistake at Anthropic sent some requests to servers with the wrong setup. In the worst hour, it touched 16% of the requests to one model. Every reply had a normal status. A gateway that watches only errors sees nothing. So send a small, fixed set of test prompts through each route every few minutes, and move the traffic when the score falls.
 
-### Quality decides
+## Two rules: the cache key and the money
 
-Say, illustratively, all-Sonnet passes 95% of the eval. In the cascade, Haiku keeps most requests and nearly all of those pass. Sonnet handles the harder rest at a slightly lower pass rate. Overall the cascade matches the pass rate and costs much less per passing answer. But if Haiku's accepted answers passed less often, the total would fall below the bar and the cascade would fail. The eval gates the cascade, not the price table.
+**Put the tenant in the cache key.** A key made from only the last message mixes teams with different instructions and private data. Build it from the tenant, the real model, the system prompt, the tools, all messages, and the documents that were added. The price is a lower hit rate. A leak cannot be undone.
 
-Two practical points (our reading). A cascade cannot stream the cheap answer while the check runs, or an escalated request would show text and then replace it, so buffer it. That adds the check time to every request. And the escalated path sets p95 latency: cheap call, check, strong call.
+**Count from the provider's numbers.** Write one row for each call: team, feature, model, tokens of each type, and price version. Compare the total with the invoice each month. A gap has a cause, such as a script that uses the provider key directly, or streams that the user cut. At 100% of a budget, stop that one team with a clear error (402), which clients must not retry.
 
-### Eval-gated routes
+## Failure modes
 
-The route table is data. A row says: alias `chat-main`, target Haiku 5.5, share 70%, admitted by golden set `chat-v14` at 96.8% on 2026-10-12 (illustrative), rollback target Sonnet 5.5. A target enters a route only when it clears the bar. Its share then rises in steps with the gates of the [Shadow, Canary, and Rollback](/learn/ai/a8-evals/rollout/) lesson. A drop in the online pass rate moves the share back.
-
-Published savings are upper bounds. The FrugalGPT paper says its cascade can "match the performance of the best individual LLM (e.g. GPT-4) with up to 98% cost reduction". An LLM is a large language model, the kind of AI model that reads and writes text. The RouteLLM paper reports cost cuts "by over 2 times" on some benchmarks. The [Cost Engineering](/learn/ai/a9-llmops/cost-engineering/) lesson shows 2.49 times on one test and 1.14 times on another. "Up to" is a ceiling. Measure on your own traffic.
-
-## Deep dive 3: outages, retry budgets, and degraded modes
-
-The [Provider and Region Failover](/learn/ai/a9-llmops/provider-failover/) lesson taught which errors justify a switch. This dive adds what a shared gateway needs: a retry budget, a fallback order, and proof that a provider can fail with no error.
-
-### The retry budget
-
-When a provider fails, every client retries. With three attempts each, one failing call becomes three at a provider that is already down. Google's SRE book sets "a per-request retry budget of up to three attempts" and a per-client rule: "A request will only be retried as long as this ratio is below 10%". The first rule alone lets traffic grow "to somewhere just below 3X". Adding the ratio "reduces the growth to just 1.1x in the general case". The book warns that if several layers retried, "we'd have a combinatorial explosion".
-
-**Worked example.** Provider A returns 529 on every call. With no budget, load on A triples. With a 10% budget, load rises only a little.
-
-Build it as a token bucket that requests fill. Each first attempt adds 0.1 token. Each retry spends 1. An empty bucket means no retry: the call goes to the fallback or fails fast. Retry in one layer, the gateway. Give apps a fast error with `retry-after`. Never retry a spend-cap 429 or a 402. A fallback is a first attempt at B, but B has limits too, and a sharp rise can trigger an acceleration-limit 429 (the Anthropic page says to ramp up gradually). So B gets its own budget and ramp.
-
-### Fallback order and degraded modes
-
-Walk down a list. The order is a product decision.
-
-1. **Same quality, second provider**, one that passed the route's golden set. Its cache is cold: a cache read costs a small fraction of normal input, so the cached part costs far more at first.
-2. **Lower quality:** a smaller model, a lower `max_tokens`, a lower reasoning budget (the [Reasoning Models and Thinking Budgets](/learn/ai/a4-context/reasoning-budgets/) lesson). Mark it in `x-gw-model`.
-3. **Stale cache**, labeled.
-4. **Queue** work that can wait, through the batch path.
-5. **Fail fast** with `retry-after`, not a 60 s hang.
-
-Shed by priority: batch and eval traffic stop first. Guarantees scale down together as the pool shrinks.
-
-### A provider can fail with no error
-
-Anthropic's [postmortem of three bugs](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues) shows a failure no status-code monitor sees. Between August and early September 2025, a routing error sent some Sonnet 4 requests to servers set up for a longer context window. It began on 5 August at about 0.8% of Sonnet 4 requests. In the worst hour, 31 August, "16% of Sonnet 4 requests were affected". Routing was "sticky", so a user who landed on a wrong server tended to stay. About 30% of Claude Code users who made requests in the period had at least one message misrouted. Two other bugs corrupted output from 25 August. Every response carried a normal status. The postmortem says: "The evaluations we ran simply didn't capture the degradation users were reporting."
-
-Our reading: a gateway that fails over on errors would have seen nothing. Run an **eval probe per route and provider**: a small fixed prompt set sent every few minutes through the real path, graded by code checks where possible. When a provider's score falls under its bar, the route table moves that share to the next target and pages a human. The route table is data, so the move takes seconds.
-
-## Design point: the cache key carries the tenant
-
-<CrossTrackLink id="05-caching/why-cache">
-A cache can sit in the browser, at a CDN, in a gateway, or in a shared store. A shared cache serves many users, so the key must include everything that makes the answer differ between them. If it does not, one user receives another's data. The backend lesson names the places. Here we apply the rule to model answers.
-</CrossTrackLink>
-
-Cloudflare's AI Gateway says its caching "is based on exact match of the entire request", with a time to live (TTL) of 60 seconds to one month. That is safe if the entire request is in the key. It stops being safe when someone trims the key for a better hit rate, for example by hashing only the last user message. Then two tenants with different system prompts and private context can share one entry. The Apache APISIX AI cache plugin states the risk: "a cached response produced for one consumer could be served to another". Its fix is `cache_key.include_consumer: true`.
-
-```
-key = hash(tenant_id, resolved_model_id, system_prompt, tools, params, messages, context_hash)
-```
-
-Put `tenant_id` in. Use the resolved model id, not the alias, so a route change cannot serve an old model's answers. The `context_hash` covers retrieved documents and tool results.
-
-**Poisoning.** A cache also stores bad answers. Say a retrieved page holds hidden instructions (the [Prompt Injection and the Lethal Trifecta](/learn/ai/a10-safety/prompt-injection/) lesson) and the model follows them. If that answer is cached under a key other tenants reach, every reader gets it. Keep the tenant in the key, and do not cache answers built from untrusted context unless its hash is in the key. Metric: cross-tenant cache hits must read 0, except in a namespace a team opts into for public data.
-
-**Cost of isolation.** If many tenants send one public prompt, a shared cache has one miss and many hits, while tenant keys have a miss for each tenant. That is a small price for a leak you cannot undo.
-
-## Design point: exact cost attribution
-
-The [Cost Metering per Request and per Tenant](/learn/ai/a3-llm-apis/cost-metering/) lesson taught metering one call. A platform adds four rules.
-
-1. **Tag at the door.** The gateway reads the team from the key and the feature from a header checked against a registry. Reject unknown features, since free text breaks every report.
-2. **Write rows from the provider's usage fields.** Keep the four token classes, the answering model, and the price version, so a price fix can be replayed.
-3. **Mirror tags at the provider where you can.** On AWS Bedrock, an application inference profile takes tags, and "Usage and costs for requests made to that Region with that model will be tracked". That is a second ledger you did not write.
-4. **Reconcile monthly.**
-
-**Worked example (illustrative).** The ledger total for all teams is a little below the invoice. The gap is above the 0.5% bar. The hunt finds a script using the raw provider key, and streams the client cut, which have no usage event in the ledger (check how your provider bills a cut stream). The fix: remove raw keys, and log a partial row from the last event seen.
-
-**Why estimates drift.** Tokenizers change: the [Cost Metering per Request and per Tenant](/learn/ai/a3-llm-apis/cost-metering/) lesson quotes noticeably more tokens from Anthropic's newer one, so an old estimator reads low. Streaming hides usage: Azure says that when streaming, "prompt tokens are always estimated". And token classes have different prices: a Sonnet 5.5 cache read costs a small fraction of input, and batch is half.
-
-**Enforcement.** At 80% of budget the budget service alerts. At 100% it zeroes that team's bucket and the gateway answers 402. Others keep running. Rotating the shared provider key would stop everyone.
-
-## Failure modes and an incident drill
-
-| Failure | What happens | How we detect it | What we do |
-|---|---|---|---|
-| Primary outage | 5xx, 529, timeouts | Error rate and first-token time; breaker after 5 failures in 10 s | Fall back in budget; probe, ramp back |
-| Silent degradation | Status 200, quality falls (2025: 16% of one model's requests in the worst hour) | Per-route probe under its bar | Move the share; page |
-| Provider spend-cap 429 | All teams fail until the 1st, 00:00 UTC | `enforced_spend_limit_reached` | Never retry; fail over; own limit lower |
-| One team burns the pool | Others get 429s | Tokens per request; spend per hour vs baseline | Team bucket; size cap; kill switch |
-| Retry storm | Attempts above 1.1 times first attempts | Retry ratio | Retry budget, one layer |
-| Cross-tenant cache read | One team sees another's answer | Cross-tenant hits above 0 | Tenant in key; purge |
-| Quota store down | Counts lost | Store health | Local share / N, alert |
-| Ledger drift | Chargeback wrong | Gap above 0.5% | Find bypass and cut streams |
+| Failure | How you see it | What to do |
+|---|---|---|
+| Provider down | Errors, slow first token | Fall back within the retry budget |
+| Quality drops, no error | The test prompts for that route | Move its share of traffic, call a person |
+| The provider's spending cap is reached | A specific 429 | Never retry. Set your own limit lower |
+| One team burns the pool | Tokens per request, cost per hour | Token quota, size limit, a switch for each team |
+| Shared count is down | Health of the store | Each server uses its part of the limit |
 
 <Diagnose
   client:visible
@@ -291,67 +157,37 @@ The [Cost Metering per Request and per Tenant](/learn/ai/a3-llm-apis/cost-meteri
   ]}
 />
 
-## Drill: Eval platform
+## Drill: an eval platform
 
-Spend 10 to 15 minutes. The gateway routes and fails over by evals, and those evals need a home: an **eval platform**, a service that tests model behavior and decides whether a change may ship.
+Routes and fallbacks depend on evals, so the evals need a home. Design a service that decides whether a change may ship. A bad change must not pass, and a good one must not be blocked by chance.
 
-**The bar.** A change that lowers quality on a slice that matters must not merge, and the gate must not block good changes on noise. Measure two rates over 30 days: regressions that reached production on gated slices (target 0), and blocked pull requests a human overrode as noise (target under 5%).
-
-**The parts.**
-
-- **Datasets.** Versioned golden sets, split into a dev half and a test half. Each case has a slice tag such as `refund`.
-- **Runners.** They call the gateway as their own tenant, `evals`, at low priority, so eval load cannot starve production. Non-urgent runs can use the Batch API (50% off, its own limits).
-- **Judges.** Pin the version and test it like a classifier. Hamel Husain's guide says to "report the judge's True Positive Rate and True Negative Rate separately", and warns "Raw agreement can be misleading when classes are imbalanced". It aims for "30 to 50 examples of each label in each set when possible", and says that below 60 examples "the confidence intervals are often too wide to support a useful conclusion". Use a different model family for the judge than for the candidate.
-- **Scoreboards.** Pass rate per slice per version, with the margin.
-- **CI gates.** CI means continuous integration: a check on each pull request. The gate script returns an **exit code**, 0 for pass and 1 for fail, and a 1 blocks the merge button. The promptfoo docs mark `--fail-on-error` with "Fail on any test failures". Their pass-rate example is a script that exits with status 1 below 95%.
-- **Trace import and labeling.** Bad production traces (the [Tracing and Observability](/learn/ai/a9-llmops/tracing/) lesson) go to a human labeling queue (the [Feedback Flywheel](/learn/ai/a8-evals/feedback-flywheel/) lesson). Labels become new cases and retest the judge.
-
-**A failure to design for: a noisy gate.** A golden set is a sample, so its pass rate has a margin of error. A hard pass line on a small set blocks good changes about as often as it passes them when the true rate sits near the line. Two fixes: compare with the baseline on the same cases and count flips (the [Eval-Driven Design](/learn/ai/a8-evals/eval-driven-design/) lesson), and gate by slice, so no slice may fall more than a set number of points. A flaky gate gets switched off, so stability is part of the bar.
-
-Step through the gate. First a regression, then the fix.
+- **Datasets** with versions and a tag for each kind of case, such as `refund`.
+- **Runners** that call the gateway as their own tenant, with low priority, so that tests never starve users.
+- **Judges** with a fixed version, tested against people. See [Code Checks and LLM Judges](/learn/ai/a8-evals/judges/).
+- **A gate** in the build that returns pass or fail.
 
 <Ai13GatewayCiGate client:visible />
 
-**Cost of the gate.** Eval cost per release is cases times runs times the price per judged answer, plus the candidate calls. A full golden set at release is a modest bill. A small smoke set on each pull request is far cheaper. So run the full set at release and the smoke set on each pull request. Labels cost more, as people's time, which we do not price.
-
-## Staff answer vs senior answer
-
-| Topic | Senior answer | Staff answer |
-|---|---|---|
-| Quotas | A proxy with keys and a request limit | Token buckets on TPM and RPM that reserve and refund, guarantees per team, borrowed overflow, a surge test |
-| Routing | The cheapest model that seems fine | Eval-gated routes, a cascade with a measured false-accept rate, a break-even rate |
-| Failure | Retry, then fall back | One retry layer, a 10% budget, a fallback order, eval probes per provider |
-| Isolation | Separate keys | Tenant in the cache key, a cross-tenant hit counter at 0, a per-key kill switch |
-| Cost | A monthly total from estimates | Tags at the gateway, rows from usage fields, a monthly reconcile with a 0.5% bar |
-
-## What experienced teams know
-
-1. **A spend-cap 429 never clears.** Retrying, "including the SDK's automatic retries, fails until access resumes", at 00:00 UTC on the first of next month. Our reading: set your own limit lower and stop retries on `enforced_spend_limit_reached`. [Rate limits](https://platform.claude.com/docs/en/api/rate-limits).
-2. **`max_tokens` counts under one provider and not another.** Anthropic leaves it out of OTPM. OpenAI uses the maximum of it and an estimate, and advises setting it close to the expected answer. A gateway that reserves output should do the same. [OpenAI rate limits](https://developers.openai.com/api/docs/guides/rate-limits).
-3. **A provider can degrade with no error.** Anthropic's own evals "simply didn't capture the degradation". Our reading: probe each route yourself. [Postmortem](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues).
-4. **Cap retries as a ratio.** Retry only while retries are under 10% of requests, which cuts the worst case from about 3 times the load to barely above 1. [Google SRE book](https://sre.google/sre-book/handling-overload/).
-5. **Gateway token limits are approximate.** Azure says concurrent requests "can temporarily exceed the configured token limit", and each gateway counts alone. Our reading: leave headroom, count in a shared store. [Azure policy](https://learn.microsoft.com/en-us/azure/api-management/llm-token-limit-policy).
-6. **Shared caches need the tenant in the key.** APISIX warns of cross-consumer reads. Cloudflare keys on the entire request and lets the caller set a custom key. Our reading: audit everything that can shorten the key. [APISIX](https://apisix.apache.org/docs/apisix/plugins/ai-cache/), [Cloudflare](https://developers.cloudflare.com/ai-gateway/features/caching/).
+The hard part is noise. On a small set, a fixed line such as "95% must pass" blocks good changes by chance, and people switch such a gate off. So compare both versions on the same cases, and look at each kind of case separately, because an average hides a broken one. Run a small set for each change, and the full set before a release.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Bucket per team + borrowing | Isolation and high use | A borrowing rule to test | A shared platform with spiky teams |
-| Reserve max_tokens, then refund | Safe under unknown output | Held tokens; a startup drain if too large | You must protect other tenants |
-| Cascade | Large cost cut | Check cost, double pay, buffered output | Many easy requests, a reliable check |
-| Retry budget | No retry storm | Some recoverable calls fail fast | Any shared provider path |
-| Tenant in cache key | No cross-tenant reads | Lower hit rate | Always, with an opt-in shared namespace |
-| Eval probe per route | Catches silent degradation | Probe cost | Quality is the product |
+| Bucket for each team, with lending | Isolation, little waste | A rule that needs testing | Teams with uneven traffic |
+| Reserve, then refund | Safe with unknown output | Tokens are held during the call | You protect other tenants |
+| Cascade | A much lower bill | A check, and no early streaming | Many easy requests |
+| Retry budget | No storm | Some calls fail that a retry could save | Always, on a shared path |
+| Test prompts for each route | Finds silent failures | Their cost | Quality is the product |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "The bar is isolation: a team inside its guarantee sees almost no 429s when another surges. Each team gets token buckets on TPM and RPM. I reserve input plus the route's p95 output and refund the rest, because cost is unknown until the call ends. Guarantees sum under the provider limit, and overflow is lent to teams that still want more. Routes are gated by evals. I retry in one layer under a 10% budget, and I run eval probes per provider, because a provider can degrade with a 200. The cache key has the tenant. Spend comes from usage fields and is reconciled against the invoice." That names the bar, the mechanism, and the proof.
+Say: "The bar is isolation. Each team has a token bucket. I reserve the input plus the usual output, and refund the rest. Unused refill is lent. Evals decide the routes. Retries stay under 10%, in one layer. And I test each route, because a provider can get worse with a normal status."
 </Callout>
 
 <Callout type="mistake">
-Do not limit by request count alone: one team can send huge prompts at a normal rate. Do not reserve the model maximum. Do not call a cascade cheaper without a pass rate. Do not retry in three layers. Do not hash only the last message into a shared cache key. Do not estimate cost when the response carries the real count.
+Do not limit only the number of requests. One team can send huge prompts at a normal rate. And do not call a cascade cheaper without saying how many answers pass.
 </Callout>
 
 ## Check yourself
@@ -419,26 +255,11 @@ Do not limit by request count alone: one team can send huge prompts at a normal 
       answer: 0,
       explain: 'Escalated requests pay twice, but the cheap model costs a small fraction of the strong one, so the escalation rate must be very high before the cascade loses on price. Quality is the real limit: the cheap model\'s accepted answers must still pass the eval. A small check cost or one eval miss does not flip the sums.',
     },
-    {
-      id: 'ai13-gw-q-eval-cost',
-      q: 'A team runs its full golden set, several runs per case, on every pull request. The eval bill grows fast. Which change keeps the gate and cuts the bill?',
-      options: [
-        'Drop the judge and read every verdict by hand',
-        'Run only a small smoke set on pull requests, the full set at release',
-        'Skip the eval whenever the diff looks small to the author',
-        'Use one run per case and raise the pass line to match',
-      ],
-      answer: 1,
-      explain: 'A small smoke set on each pull request catches gross regressions cheaply, and the full set at release gives the real score. Hand review costs more, as people\'s time. Skipping on a hunch removes the gate. One run raises noise, and a higher line blocks good changes.',
-    },
   ]}
 />
 
 ## Further reading
 
-- [Anthropic, Rate limits](https://platform.claude.com/docs/en/api/rate-limits): token bucket, ITPM and OTPM, spend caps, workspace limits.
-- [OpenAI, Rate limits](https://developers.openai.com/api/docs/guides/rate-limits): how `max_tokens` counts, `Retry-After`.
-- [Anthropic, A postmortem of three recent issues](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues): a provider failure with no error code.
-- [Google SRE book, Handling Overload](https://sre.google/sre-book/handling-overload/): retry budgets and client-side throttling.
-- [Hamel Husain, Using LLM-as-a-judge](https://hamel.dev/blog/posts/llm-judge/): judge validation with true positive and negative rates.
-- The [RouteLLM](https://arxiv.org/abs/2406.18665) and [FrugalGPT](https://arxiv.org/abs/2305.05176) papers are the source of the cost-cut upper bounds quoted above. You do not need them for this lesson.
+- [Anthropic: rate limits](https://platform.claude.com/docs/en/api/rate-limits) and [OpenAI: rate limits](https://developers.openai.com/api/docs/guides/rate-limits): they count `max_tokens` differently
+- [Anthropic: a postmortem of three recent issues](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues)
+- [Google SRE book: Handling Overload](https://sre.google/sre-book/handling-overload/): retry budgets

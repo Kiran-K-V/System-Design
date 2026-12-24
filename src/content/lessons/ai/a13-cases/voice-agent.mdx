@@ -1,12 +1,11 @@
 ---
-summary: 'A phone voice agent lives on a hard deadline: P50 under 800 ms to first audio, and silence is the failure. Budget every stage, tune the endpointing silence threshold, run a barge-in state machine that truncates what the model remembers, cover tool calls with filler speech, and plan a fallback for each stage. Two drills: a text-to-image service and LLM content moderation.'
-requires: ['ai/a12-multimodal/speech-pipeline', 'ai/a3-llm-apis/realtime-apis', 'ai/a12-multimodal/diffusion-serving']
+summary: 'On a phone call, silence is the failure. Give every stage a time budget, decide well when the caller has finished, stop at once when the caller interrupts and remember only what was heard, and fill the time while a tool works. Two drills: an image service and content moderation.'
+requires: ['ai/a12-multimodal/speech-pipeline', 'ai/a12-multimodal/diffusion-serving']
 ---
 
 import Callout from '../../../../components/lesson/Callout.astro';
 import Quiz from '../../../../components/lesson/Quiz.tsx';
 import Diagnose from '../../../../components/lesson/Diagnose.tsx';
-import Math from '../../../../components/lesson/Math.astro';
 import CrossTrackLink from '../../../../components/CrossTrackLink.astro';
 import Ai13VoiceBuild from '../../../../components/anim/lessons/Ai13VoiceBuild.tsx';
 import BargeLive from '../../../../components/anim/lessons/BargeLive.tsx';
@@ -14,226 +13,115 @@ import Ai13VoiceGantt from '../../../../components/anim/lessons/Ai13VoiceGantt.t
 
 ## The problem
 
-In June 2024 the Associated Press reported that McDonald's would end its test of AI voice ordering with IBM at drive-thrus. The test began in 2021. The system was due off at test sites "no later than July 26, 2024". The story says it "received scores of complaints in recent years", and unnamed sources said it had trouble with accents and dialects. McDonald's declined to comment on accuracy, and the story gives no reason for the end of the test ([AP, via KSAT, 2024-06-18](https://www.ksat.com/business/2024/06/18/mcdonalds-is-ending-its-test-run-of-ai-powered-drive-thrus-with-ibm/)). This is a **secondary** source. Our reading: a voice agent is judged one turn at a time, by a person who is waiting.
+A caller asks a restaurant's voice agent for a table. The agent looks up the free tables, which takes three seconds. The line is silent. "Hello? Are you there?" says the caller. The agent takes this as a new question and starts again.
 
-People take turns fast. Stivers and colleagues measured the gap between one speaker's turn and the next in 10 languages. Per-language medians run "from 0 ms (English, Japanese, Tzeltal, and Yélî-Dnye) to +300 ms", and the paper gives an "overall cross-linguistic median +100 ms" ([PNAS 2009, via PMC](https://pmc.ncbi.nlm.nih.gov/articles/PMC2705608/)). A voice agent targets a median time to first audio under 800 ms, 8 times the human median. Every extra 100 ms is heard.
+In a chat, a slow answer shows a small moving icon. On a phone, it sounds like a lost call. People answer each other in about a tenth of a second. A voice agent has less than a second before the silence feels wrong.
 
-The [Speech Pipeline and Voice Agent Latency Budget](/learn/ai/a12-multimodal/speech-pipeline/) lesson built the stage budget, and this case assumes it. **Time to first audio** (TTFA) is the time from the moment the caller stops talking to the first sound of the reply. **P50** is the median turn. **P95** means 1 turn in 20 is slower. ElevenLabs, a voice vendor, says a natural agent "typically targets a P50 time-to-first audio under 800 ms and a P95 under 1.5 seconds" ([latency guide](https://elevenlabs.io/blog/voice-agent-latency-optimization), published 2026-06-23, updated 2026-10-09).
+[Speech Pipeline](/learn/ai/a12-multimodal/speech-pipeline/) explains the three stages: speech to text (STT), the language model, and text to speech (TTS). This case makes them survive a real phone call.
 
-What makes this case hard is one axis: **a hard real-time deadline where silence is the failure.** A late chat reply shows a spinner. A late voice reply sounds like a dropped call.
+## What it must do
 
-## Requirements and the quality bar
+The agent answers calls for a restaurant chain and books tables. The caller can interrupt at any time. A person can take over.
 
-The product is an inbound phone agent that books tables for a restaurant chain. Traffic is **illustrative**: 20,000 calls a day, 3 minutes on average, so 60,000 call-minutes a day.
+| Quality bar | Target |
+|---|---|
+| Time from the caller's last word to the first sound | Under 0.8 s for half of the turns, under 1.5 s for 95 of 100 |
+| Long silence | Over 3 seconds in at most 1% of turns |
+| Cutting the caller off | At most 5% of turns |
+| Stop when interrupted | Within 0.3 s |
+| Right booking in the database | At least 85% of calls |
 
-**Functional**
+The first line is the goal that the voice company ElevenLabs suggests. The rest are our examples. A fast agent that books the wrong table has failed.
 
-- FR1: answer a phone call and hold a spoken conversation.
-- FR2: let the caller interrupt at any moment.
-- FR3: look up and change bookings with tools.
-- FR4: recover when a provider fails, and transfer to a person when needed.
+## Test plan
 
-**Out of scope.** Outbound dialing campaigns, voice cloning, and the internals of speech-to-speech models (the [Realtime APIs](/learn/ai/a3-llm-apis/realtime-apis/) lesson compares them). Text chat is the [Customer Support Agent](/learn/ai/a13-cases/support-agent/) lesson.
+Use recorded calls with a transcript that a person wrote. Add calls with interruptions, coughs, "mm-hm", slow tools, and a provider that fails. Check the booking in the database, not the words. [Evals for Voice Agents](/learn/ai/a12-multimodal/voice-evals/) covers each layer.
 
-**Non-functional.** Only the first row is a vendor target. The others are our bars.
+Look separately at turns with a tool, at mobile calls, and at callers with an accent. An average hides all three. Test on phone audio. A phone line cuts the high sounds, so a score from clean recordings is too good.
 
-| Metric | Bar | How it is measured |
-|---|---|---|
-| P50 and P95 TTFA | Under 800 ms and under 1,500 ms (vendor target) | Per turn, from call logs, at the telephony edge |
-| Dead-air rate | At most 1% of turns with over 3 s of silence (our bar) | Gaps between agent audio, from the same logs |
-| Cut-off rate | At most 5% of turns where the agent starts while the caller is still talking (our bar) | Sampled turns, labeled by a listener |
-| Barge-in stop time | Playback silent within 300 ms of the caller starting to speak (our bar) | Log timestamps |
-| Task success | At least 85% of calls end with the right booking in the database (our bar) | Database end state |
-| Word error rate | Baseline first, then set a bar | Hand-typed transcripts of sampled calls |
+## Naive solution: one stage after the other
 
-**Word error rate** (WER) is the standard score for speech to text:
+Wait for 0.7 seconds of silence. Send all the audio to STT, the full text to the model, and the full answer to TTS.
 
-<Math block tex="\text{WER} = \frac{S + D + I}{N}" />
+- Each stage waits for the end of the one before, so the times add up.
+- The fixed silence is too long for "yes", and too short for a caller who thinks.
+- While a tool runs, nobody speaks.
+- The agent talks over the caller. After that, it believes that the caller heard everything.
+- If one provider hangs, the call hangs.
 
-S is words replaced, D is words missed, I is words added, and N is the number of words the caller said. The bar that decides a release is the pair TTFA percentiles plus task success. A fast agent that books the wrong table has not met the bar.
-
-## Eval plan
-
-Per the [AI Design Method](/learn/ai/a0-orientation/ai-design-method/) lesson, the eval comes before the design. The [Evals for Voice Agents](/learn/ai/a12-multimodal/voice-evals/) lesson teaches each layer of this plan in depth.
-
-**Offline set.** 150 recorded calls with hand-typed transcripts, for WER and for task success. Add 30 scripted barge-in cases (a real interruption, a cough, a backchannel such as "mm-hm"), 20 cases where a tool is made slow, and 20 where a provider is made to fail. Grade the **end state** of a test booking database, as in lesson [Agent Trajectory Evals](/learn/ai/a8-evals/trajectory-evals/). Simulated callers (lesson [Simulated Users and Scenario Tests](/learn/ai/a8-evals/simulated-users/)) cover the long tail of conversations.
-
-**Online.** TTFA percentiles per network type (office wifi, mobile, phone line), the dead-air rate, the cut-off rate, and the share of calls transferred to a person. **The slice that matters:** turns that call a tool, calls on mobile or phone-line audio, and callers with accents. An average over easy desktop calls hides all three. A WER on clean read speech does not transfer to phone audio, as the telephony section shows.
-
-## Budgets
-
-**Latency.** The stage budget from the [Speech Pipeline and Voice Agent Latency Budget](/learn/ai/a12-multimodal/speech-pipeline/) lesson, in milliseconds. ElevenLabs calls these "illustrative ranges, not guarantees". An LLM is a large language model, the kind of AI model that reads and writes text. TTS is text to speech, which turns the answer text into audio.
-
-| Stage | P50 | P95 |
-|---|---|---|
-| Capture and endpointing | 120 | 280 |
-| STT finalization | 60 | 150 |
-| Network (client to your server to the model APIs) | 60 | 160 |
-| LLM first token | 250 | 600 |
-| TTS first audio | 110 | 220 |
-| Player buffering | 80 | 150 |
-| **Total** | **680** | **1,560** |
-
-The P50 column leaves a little slack under the 800 ms target. The P95 column is already over the 1,500 ms target before any tuning.
-
-A phone call adds a leg this table does not show: caller to carrier to the telephony service to your server. It stays a variable. Any phone leg over 120 ms breaks the P50 target, and at P95 there is no slack at all.
-
-**Dollars per call-minute.** Live prices, as of 2026-10-20. One minute is a sum over four vendors.
-
-| Piece | Provider and unit | Price | Source |
-|---|---|---|---|
-| Phone line | Twilio Voice, US, inbound local, per minute | $0.0085 (outbound local $0.0140) | [Twilio](https://www.twilio.com/en-us/voice/pricing/us), "current as of August 2026" |
-| STT | Deepgram Nova-3 monolingual streaming, pay as you go, per minute | $0.0048 | [Deepgram](https://deepgram.com/pricing) |
-| LLM | Claude Haiku 5.5, per million tokens (prompts up to 100,000) | $0.10 in, $0.50 out | [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) |
-| LLM | Claude Sonnet 5.5, per million tokens | $2 in, $10 out | same page |
-| TTS | ElevenLabs Flash or Turbo, per 1,000 characters | $0.04 | [ElevenLabs](https://elevenlabs.io/pricing/api), no date on page |
-
-Two warnings. Deepgram labels its streaming prices "Limited-time promotional rates" and shows no end date. The page also shows a crossed-out earlier price of $0.0077 a minute. Also check Twilio for any separate fee for streaming audio to your server.
-
-The usage is the example of the [Speech Pipeline and Voice Agent Latency Budget](/learn/ai/a12-multimodal/speech-pipeline/) lesson, so the two lessons agree. In one minute the caller talks for a minute, the agent speaks a few hundred characters, and there are a few LLM calls. All of it is **illustrative**.
-
-In total this is roughly ~$0.03 per call-minute with a small model, and the LLM is a tiny slice. Text to speech is over half the bill, and the phone line plus speech to text are most of the rest. A cheaper model barely moves it. Speculative generation (the [Speech Pipeline and Voice Agent Latency Budget](/learn/ai/a12-multimodal/speech-pipeline/) lesson) makes more LLM calls a turn, so it raises only the LLM line.
-
-For scale, assume a human agent costs far more per connected minute (**our assumption, no source**). The AI minute is then over ten times cheaper. That ignores calls that escalate, so treat it as a ceiling on the saving.
-
-## Core entities and API
-
-**Entities.** `Call` (carrier id, region, start time), `Turn` (the time the caller stopped, the time of first audio, state, whether it was interrupted), `Utterance` (role, text, and `heard_ms`: how much of an agent reply the caller actually heard), `ToolCall` (name, arguments, idempotency key, duration), `ProviderAttempt` (stage, provider, deadline, outcome).
-
-**API.**
-
-- `POST /voice/incoming`: the telephony service calls this when a call arrives. We answer with an instruction to open an audio stream to us.
-- `WS /voice/stream/{call_id}`: audio frames both ways, plus markers that say how much audio has played.
-- `POST /tools/{name}`: internal. Every tool call carries an idempotency key made by code, as in lesson [Rate Limits, Retries, and Idempotency](/learn/ai/a3-llm-apis/limits-retries-idempotency/).
-- `GET /calls/{id}/timeline`: the per-stage timings of every turn. Support and the eval jobs both read it.
-
-## A naive design and where it breaks
-
-The first build chains the stages in a request and response style, with one fixed silence timer, one provider per stage, and a blocking tool call. Numbers are from the budget unless marked.
-
-| Break | What happens | Number |
-|---|---|---|
-| Stages in sequence | Each stage finishes before the next starts | Time to first audio is the sum of every stage (the [Speech Pipeline and Voice Agent Latency Budget](/learn/ai/a12-multimodal/speech-pipeline/) lesson) |
-| Fixed 700 ms silence timer | A long wait on every turn, and still cuts people off | P50 far over target, and some turns cut off (illustrative model below) |
-| Blocking tool call | Dead air while the tool runs | Silence lasts the whole tool time (illustrative) |
-| No barge-in | The agent keeps talking over the caller | The caller hears talk-over for most of the reply |
-| No truncation | History says the model said the whole reply; the caller heard part of it | The model holds false memory after each interruption |
-| No deadline on a stage | A hung provider holds the call | A small timeout chance per stage adds up over a long call |
-
-The common cause: the design treats a call as a series of requests. A call is a clock.
-
-## High-level design
-
-A few words first, because the picture uses them. **Voice activity detection** (VAD) labels each slice of audio as speech or silence. **Endpointing** is deciding the caller has finished. **Barge-in** is the caller speaking while the agent talks. The **turn manager** is the code that owns both decisions. **Filler speech** is a short line, such as "Let me check that", spoken while a tool runs. A **warm transfer** hands the call to a person together with a summary. Phone audio is **narrowband**: 8,000 samples a second, which the telephony section explains. Step through the build.
+## The design
 
 <Ai13VoiceBuild client:visible />
 
-Three rules. **Everything streams**, as in the [Speech Pipeline and Voice Agent Latency Budget](/learn/ai/a12-multimodal/speech-pipeline/) lesson. **The turn manager is its own component.** It sees the audio, not only the transcript, so it can stop the speaker faster than a model call could. **Every external call has a deadline**, and a missed deadline triggers the fallback, not a wait. Keep the stages in one region: a far hop eats the 120 ms of P50 slack.
+- **Everything streams.** Each stage starts with the first piece of the one before.
+- **A turn manager** listens to the audio itself. It decides when the caller has finished, and when the agent must stop.
+- **Every call to a provider has a deadline.** A missed deadline starts a fallback.
 
-### What the phone line changes
+Keep all stages in one region. A long trip between them uses up the time that you saved.
 
 <CrossTrackLink id="02-networking/real-time-transport">
-A call needs audio both ways at once. A WebSocket carries it over one TCP connection, so one lost packet holds up everything behind it. WebRTC sends media over UDP when it can, and old audio is not worth waiting for. That lesson explains the wire. Here we count the milliseconds.
+Audio over TCP waits for a lost packet. WebRTC normally uses UDP and skips it, because old sound has no value.
 </CrossTrackLink>
 
-Three things change on a phone line.
+## Deep dive 1: has the caller finished?
 
-**The audio is narrow.** Twilio Media Streams says the encoding "is always `audio/x-mulaw`", the sample rate "is always `8000`", and the channel count "is always `1`" ([message reference](https://www.twilio.com/docs/voice/media-streams/websocket-messages)). **Mu-law** stores each sample in one byte. So the stream is small. Sampling at 8,000 times a second keeps only sound below 4,000 Hz. That costs accuracy. One controlled number comes from a 2015 paper: on a read-speech task with a 20,000-word vocabulary, the word error rate was 8.67% on narrowband audio and 8.12% on wideband audio ([Li et al., Interspeech 2015](https://www.isca-archive.org/interspeech_2015/li15d_interspeech.pdf)). It is **clean, read speech** on an older system. Phone calls add noise, accents, and codecs. Our reading: the real penalty is larger.
+This decision is called **endpointing**. Think of a waiter who takes an order. If the waiter leaves too early, you are cut off. If the waiter stands there too long, you feel ignored.
 
-**Some models expect wideband audio.** The open Smart Turn model takes "16kHz mono PCM audio" ([project page](https://github.com/pipecat-ai/smart-turn)). PCM is pulse-code modulation, the plain uncompressed digital audio format. Our reading: phone audio must be decoded and resampled first, and resampling cannot bring back the lost band.
+The simplest rule is a silence limit, and every turn pays for it. A short limit cuts off callers who pause to think. A long one makes every answer slow. A timer alone cannot give you both.
 
-**Playback is buffered on the telephony side.** Twilio plays outbound media "in the order received", and the payload "can be of any size". So you can send speech faster than real time, and it waits in a buffer you do not control.
+Two additions help:
 
-## Deep dive 1: endpointing, the silence you pay for
+- **A turn model** also looks at what was said. "I'd like a table for..." gets more time than "Thanks, that's all."
+- **An early start.** Begin the answer before you are sure. If the caller goes on, throw it away. You buy time with extra tokens.
 
-**What it is.** Endpointing is the decision "the caller is done". The simplest rule is a **silence threshold**: if the last T milliseconds were quiet, the turn is over.
+## Deep dive 2: the caller interrupts
 
-**Picture.** A waiter who must decide when you have finished ordering. Walk away too early and you are cut off mid-word. Wait too long and the table feels ignored.
+This is called **barge-in**. The model writes far faster than a voice can speak. When the caller interrupts after two seconds, the other seven seconds are already waiting in a buffer.
 
-**Why it matters.** T is added to every turn. ElevenLabs puts it as "Endpointing is a tradeoff between responsiveness and interruption". Its advice is to use the smallest silence value that does not cut off natural pauses, then measure interruptions in production. The page does not say what mechanism gives its 120 ms P50 for capture and endpointing. Our reading: a plain timer that short would cut off many callers, so such a number needs a model that reads the words, a manual commit, or work started early.
-
-**The model.** Everything in it is **illustrative**. A turn has a pause or two on average. Pauses are short, with an exponential spread: most are brief, a few are long. A turn is cut off if at least one pause is longer than the threshold T.
-
-So the cut-off rate falls fast as T grows. At T = 700 ms only a few turns are cut off, but the wait is long. Two more terms. A **turn model** is a small classifier that reads the words as well as the silence. **Speculative** mode starts the LLM before the turn is confirmed.
-These four settings show the trade-off:
-
-- **Timer only, long T:** P50 is over target, and still some turns are cut off. Over a 10-turn call, a large share of calls see at least one cut-off.
-- **Timer only, short T:** the P50 target is met, but a large share of turns is cut off. A timer alone cannot meet the latency bar at a sane cut-off rate.
-- **Add a turn model.** "I'd like a table for..." gets a longer wait than "Thanks, that's all." It catches most unfinished pauses and adds a little time. Pipecat's open Smart Turn model has about 8 million parameters, takes up to 8 seconds of audio, and "runs ... under 100ms on most cloud instances" (project page). LiveKit's turn detector is the default turn mode of its agents ([docs](https://docs.livekit.io/agents/build/turns/)). Cut-offs drop a lot, but P50 rises a little.
-- **Also start the LLM early.** This is speculative work, the preemptive generation of the [Speech Pipeline and Voice Agent Latency Budget](/learn/ai/a12-multimodal/speech-pipeline/) lesson. With both on, P50 and P95 meet their targets and few turns are cut off. The price: slightly more than 1 LLM call per turn, because some speculative calls are thrown away.
-
-No setting meets every bar for free. Speculation turns waiting time into tokens. With a timer only, the P95 target is out of reach. Endpointing alone cannot fix P95, which is mostly the LLM tail and the network tail.
-
-## Deep dive 2: barge-in and the turn state machine
-
-**What it is.** A **state machine** is a list of states plus rules for moving between them. A turn has four: **Listening** (the caller talks), **Thinking** (the model and TTS start), **Speaking** (audio plays), and **Paused** (the caller may have cut in, so playback stopped).
-
-**Picture.** Two polite people on a call. When one talks over the other, the second stops mid-sentence, and remembers where.
-
-**Why it matters.** The agent generates faster than it speaks. A model writes 9 seconds of speech in far less than 9 seconds, so most of it sits unplayed. If the caller cuts in at 2.4 s, the model's history must hold 2.4 s of speech, not 9. Otherwise it believes it told the caller things the caller never heard. First watch a call with no barge-in, then a barge-in, a cough, and an "mm-hm". Then interrupt the agent at any moment in free play.
+Try it. Interrupt the agent while it speaks:
 
 <BargeLive client:visible />
 
-The rules, in order.
+1. **Stop first, decide after.** Pause at the first short piece of speech. Do not wait for words.
+2. **If words arrive, it is real.** Cancel the answer and empty the buffer. Then **cut the stored answer to what the caller heard.** Otherwise the model believes that it already told the caller the price.
+3. **If no words arrive, go on.** It was a cough.
+4. **"Mm-hm" means "continue".** A small classifier must tell the difference.
 
-1. **Stop first, decide second.** When the VAD hears a short stretch of sound during Speaking, such as 200 ms, pause playback. Do not wait for words. Waiting for a transcript costs hundreds of milliseconds of talk-over.
-2. **Confirm with words.** If a transcript arrives, it is a real barge-in: cancel the model response, flush unplayed audio, and **truncate** the stored reply to what was heard.
-3. **Resume on a false alarm.** If no words arrive in a short window, it was a cough or noise. LiveKit calls this a false interruption and says "by default, the agent resumes speaking from where it left off" (turn docs).
-4. **A backchannel is not a barge-in.** "Mm-hm" means "go on". The agent should keep speaking. Distinguishing it from a real interruption is a classifier job. It listens to the same first 200 ms, so a sound that it labels as a backchannel never triggers rule 1. A real classifier can be wrong.
+How do you know what was heard? On a phone line, the phone service plays the sound, not your server. So send a marker after each small piece of audio. Twilio returns the marker when that piece has been played.
 
-**Cancel and truncate on a phone line.** OpenAI's Realtime guide says on WebRTC "the server will automatically truncate unplayed audio", but on a WebSocket "the client manages audio playback, and thus must stop playback and handle truncation" ([guide](https://developers.openai.com/api/docs/guides/realtime-conversations)). A phone bridge is the WebSocket case. Twilio gives you two tools. A `mark` message, sent after a chunk of audio, comes back "when the audio ends", so you know how much has played. A `clear` message "empties all buffered audio" and returns marks for the audio that will not play ([message reference](https://www.twilio.com/docs/voice/media-streams/websocket-messages)). Our reading: send a mark after every chunk, record the last mark that came back, then on barge-in send `clear` and store `heard_ms` from that mark. Small chunks make `heard_ms` precise, because the error is at most one chunk.
+**The agent can also hear itself.** On a speakerphone, its own voice comes back through the microphone. The words are real, so rule 3 does not help. Use echo cancellation where you control the device. Drop any text that matches what the agent is saying now.
 
-**Echo and self-interruption.** MDN defines echo cancellation as reducing crosstalk between the input and output devices. It says the browser "might apply a filter that negates the sound produced by the speakers from being included in the microphone's generated input track" ([MDN](https://developer.mozilla.org/en-US/docs/Web/API/MediaTrackSettings/echoCancellation)). The rest is **our reading**.
+## Deep dive 3: tools and failures
 
-1. The agent speaks through a speaker. 2. The microphone hears it. 3. The VAD fires during Speaking. 4. STT transcribes the agent's own words, so a transcript does arrive, and the false-alarm rule (resume if no words arrive) does not save us. 5. The agent cancels itself and answers its own sentence.
-
-Three defenses: turn echo cancellation on wherever you own the client; require a short stretch of continuous speech, such as 200 ms, before pausing (a design number, not measured); and drop a "caller" transcript that matches the text we are playing. On a phone call the caller's device is not yours. A speakerphone can echo the agent into the line, so the third defense matters most there.
-
-## Deep dive 3: tool calls without dead air, and fallback
-
-**What it is.** A **tool call** makes the agent do work, such as check a table. The time it takes is silence unless something fills it.
-
-**Picture.** A shop assistant who says "one moment, let me look" and walks to the back. The words cost nothing and tell you you were heard.
-
-**The shape.** Take the stages above, plus a slow tool, a step for the model to write the call, and a filler clip. The tool time and the clip length are **illustrative**. Step through four cases.
+A tool takes time, and time is silence. So say something first: "Let me check that."
 
 <Ai13VoiceGantt client:visible />
 
-**What the Gantt shows.** Without filler, the caller hears silence for the whole tool time, plus the stages around it. With filler, speech starts at the normal time, and the tool finishes while the filler plays.
+- If the tool is fast, this **filler** makes the answer slower, because the answer waits for it to end. Use it only for tools that are usually slow.
+- If the tool is very slow, one filler is not enough. Set a deadline, say what is happening, and offer a person.
+- Never promise a result. "I've booked it" before the tool returns is a lie.
+- A booking needs an [idempotency key](/learn/ai/a3-llm-apis/limits-retries-idempotency/), because a retry can book twice.
 
-Two traps. A **slow tool** leaves a long silence after one filler line ends. A **fast tool** is worse with filler: the answer is ready, but it waits behind the clip. So filler pays only when the tool takes longer than a break-even time. Keep a P50 per tool, and use filler only above that break-even.
+Each stage also needs a plan for when it fails:
 
-Rules for filler:
+| No answer from | First choice | If it happens again |
+|---|---|---|
+| Speech to text | A recorded "Sorry, could you say that again?" | Send the audio to a second provider |
+| The model | A second model | Give the call to a person |
+| Text to speech | A recorded sentence | A second voice provider |
 
-- Make it a promise to look, never a result. "I've booked it" before the tool returns is a lie.
-- Put a deadline on the tool, such as 3 s. At the deadline, say so and offer a transfer.
-- Tools that change state need an idempotency key from code, because a deadline plus a retry can run the tool twice.
+A failure is rare in one turn. A call has many turns and stages, so many calls meet one. Test the fallback regularly.
 
-### Fallback when a stage fails
+**Money.** Text to speech is the largest part of the cost of a minute, then the phone line and speech to text. The model is a small part, so a cheaper model changes little.
 
-Each stage gets a **deadline**, set above its P95: LLM first token at 1,000 ms (P95 is 600), STT final at about 400 ms, TTS first audio at 500 ms. When the deadline passes, you have three moves: degrade, switch provider, or hand to a person.
+## Failure modes
 
-| Stage fails | Detect | Degrade | Switch | Hand off |
-|---|---|---|---|---|
-| STT: no final transcript | Deadline passes with audio but no text | Play a pre-recorded "Sorry, could you say that again?" | Send the buffered audio to a standby STT | After 2 failures in a row |
-| LLM: no first token | 1,000 ms with no token | A smaller model, or a shorter answer | Standby model on another provider | If the tool state is unknown |
-| TTS: no first audio | 500 ms with no audio | Play a pre-recorded line | Standby TTS voice | If TTS is down for the call |
-
-Cost of failure. If the LLM misses its deadline and the standby answers, the turn is slower than target, but far better than waiting with no limit. A cheaper trick is to **hedge**: send the same request to the standby after the P95 time. By the definition of P95, only about 1 turn in 20 pays for a second request. That is our design, not a vendor figure. How often do timeouts happen? Each turn has a small chance per stage (illustrative), and the chance repeats on every turn of a call. Over a long call, a real share of calls meets a fallback. It has to be tested, not hoped for. Lesson [Provider and Region Failover](/learn/ai/a9-llmops/provider-failover/) covers switching, and the [Customer Support Agent](/learn/ai/a13-cases/support-agent/) lesson covers handoff by cost of error. Also, OpenAI's guide says "The maximum duration of a Realtime session is 60 minutes", so a long call needs a reconnect path.
-
-## Failure modes and an incident drill
-
-| Failure | What happens | Detect | Do |
-|---|---|---|---|
-| Echo | The agent hears itself and interrupts itself | Barge-ins where the "caller" text matches agent text | Echo cancellation, min speech length, drop matching text |
-| Slow tool | Silence while the tool runs | Gap between turn end and next audio, by tool | Filler above the break-even, a tool deadline |
-| No truncation | The model refers to words the caller never heard | `heard_ms` far below the reply length, then confusion | Mark and clear, then truncate on every barge-in |
-| Provider timeout | A stage never answers | Deadline misses per stage | Degrade, hedge, switch, or transfer |
-| Cut-off | The agent answers a half sentence | Sampled turns where the caller continues | Raise T, add a turn model |
-| Mobile jitter | P95 doubles on cellular | TTFA percentiles by network type | See the puzzle below |
-| Session cap | A long call drops | Session end events at the limit | Reconnect and restore state |
-
-**Incident drill: P95 doubles on mobile networks.** Illustrative numbers. Work through it.
+| Failure | How you see it | What to do |
+|---|---|---|
+| The agent interrupts itself | The caller's words match its own | Echo cancellation, drop matching text |
+| Silence during a tool | Gaps, listed by tool | Filler, a deadline |
+| It refers to words that nobody heard | Heard length far below stored length | Cut the history at each interruption |
+| It answers half a sentence | Listen to samples | A turn model |
 
 <Diagnose
   client:visible
@@ -286,95 +174,47 @@ Cost of failure. If the LLM misses its deadline and the standby answers, the tur
   ]}
 />
 
-Over a many-turn call, even a small tail of slow turns means a large share of calls has at least one. Callers on mobile hear that as a dropped call.
+## Drill 1: a service that makes images
 
-## Drill: Text-to-image service
+Users type a text and get an image. It takes several seconds of a full GPU. Free and paid users share the system.
 
-**The task.** An app lets users type a prompt and get an image. Peak load is 20 images a second (illustrative). It has three tiers: free, paid, and fast. Budget 15 minutes. This drill builds on [Diffusion Serving Cost and Latency](/learn/ai/a12-multimodal/diffusion-serving/).
+- Return a job id at once, and let the work wait in a queue.
+- Check the text before the GPU starts. A refused prompt then costs almost nothing. Check the image before you store it.
+- Paid jobs go first. Free jobs move up as they get older, so they are never forgotten.
+- GPUs needed = images each second × seconds for each image, plus some extra.
 
-**Bar (illustrative).** P50 and P95 time to image per tier, for example paid at 8 s and 15 s. Preference win rate against the current model at or above 50% in pairwise votes (the [Evals for Generated Images](/learn/ai/a12-multimodal/media-evals/) lesson). Unsafe-output rate measured on a red-team set. Cost per image under $0.02.
+**The trap:** a worker collects images of the same size into a batch. After a launch, users ask for 40 sizes. Partners are rare, so workers wait half empty, and the queue grows. Allow only a few sizes, never let an idle worker wait, and add GPUs by the age of the queue. [Diffusion Serving](/learn/ai/a12-multimodal/diffusion-serving/) explains the rest.
 
-**Design.**
+## Drill 2: remove harmful posts
 
-- **Submit returns a job id.** An image takes seconds, so it is a job, not a request ([Batch and Async APIs](/learn/ai/a3-llm-apis/batch-async-apis/)).
-- **Moderate the prompt first.** A blocked prompt costs a classifier call, not GPU time (a GPU is a chip that does many calculations at once, and AI models run on GPUs).
-- **A priority queue per tier** ([Background Agents and Queues](/learn/ai/a7-agents-prod/background-agents-queues/)). Paid jobs go first. Free jobs have an age limit, so they are not starved.
-- **GPU workers keep the model loaded** and batch jobs of the same resolution.
-- **Moderate the output before storage.** Then write to object storage and return a signed CDN URL that expires.
+A million posts arrive each day, and very few are harmful. A classifier that is wrong on only 1% of the good posts still flags 10,000 of them. That can be more than all the harmful ones. So **a flag is not a decision**. Use a cascade:
 
-**Size the fleet.** Modal reports about 6.75 s for a 1024x1024 FLUX.1-dev image: "we can generate a 1024x1024 image in ~6.75 seconds" ([Modal, 2025-06-18](https://modal.com/blog/flux-3x-faster)). The post does not name the GPU or the step count, so treat it as one data point. If each GPU makes one image at a time, the fleet size is the arrival rate times the time each image holds a GPU. That is on the order of ~100 busy GPUs at peak. Add headroom for bursts.
+1. **Rules and a cheap classifier** decide the clear cases.
+2. **A language model** reads the unclear ones together with the written policy.
+3. **A person** decides when the model is not sure.
 
-**Cost per image.** Assume an H100-class GPU (the H100 is a 2022 NVIDIA data-center GPU; this is our assumption, since Modal did not name the GPU). Lambda lists H100 SXM (NVIDIA's board-mounted form of a data-center GPU, as opposed to a plug-in PCIe card) at about $4 per GPU-hour (as of 2026-10-20, [Lambda](https://lambda.ai/pricing), excluding tax). One image costs about a cent when the GPU is always busy, and more when it sits idle. Google lists Gemini 3.1 Flash Image at $0.067 per 1K image, and $0.034 batch (price page "Last updated 2026-10-19 UTC", [Google](https://ai.google.dev/gemini-api/docs/pricing)). That is a different model, so quality is not equal. Self-hosting wins only when the GPUs stay busy. Below roughly 11% use the API is cheaper per image, before you count engineers.
+People cost far more than model calls. So the bill depends on how often the model says "not sure".
 
-**What batching and fewer steps do.** I have no timing for batching, or for FLUX.1 schnell, on this setup. Its model card says it "can generate high-quality images in only 1 to 4 steps" and was "Trained using latent adversarial diffusion distillation" ([model card](https://huggingface.co/black-forest-labs/FLUX.1-schnell)). It gives no seconds per image. Qualitatively: batching raises throughput per GPU, and a few-step model cuts the time each image holds a GPU a lot. Both shrink the fleet. Fewer steps cost quality, so use the few-step model for the fast tier only, and check it with pairwise votes.
-
-**The failure: a viral launch.** Illustrative. The pool is sized with the batching gain. Traffic hits the expected rate, but users ask for 40 different resolutions. A batch waits a short time for a same-size partner. With so many sizes, partners rarely show up, so batches have size 1 and the gain is gone. Capacity falls below the arrival rate, so the backlog grows and a new job waits minutes. P95 jumps from seconds to minutes, yet GPU use can still look fine, because workers sit idle while they hold a batch open. Fixes: snap requested sizes to a few buckets, send a batch when a worker is idle even if it is small, and scale on queue age, not GPU use.
-
-**Prove it.** Variants of this drill: text-to-video (the [Video Generation](/learn/ai/a12-multimodal/video-gen/) lesson), headshots, captioning.
-
-## Drill: Content moderation with LLMs
-
-**The task.** A social app has 1 million posts and images a day (illustrative). Decide for each: allow, remove, or send to a person. Budget 15 minutes.
-
-**Bar.** Precision and recall **per policy class**, never one overall number. **Precision** is the share of removed items that were truly bad. **Recall** is the share of bad items that were removed. Add the share of removals overturned on appeal. Latency: Discord's post on its rule engine gives none, so set yours from the product.
-
-**Class imbalance.** Say a tiny share of items is harmful (illustrative). A classifier can catch nearly all of them and still wrongly flag a small share of the huge pile of good items. The good items so outnumber the bad that most flags are fine posts. So a flag is not a removal. That is why the design is a cascade.
-
-**Cascade.** Stage 1 is a cheap classifier or a rule. Stage 2 is an LLM that reads the item against the policy and answers allow, remove, or unsure. Stage 3 is a person for the unsure ones. The LLM runs only on the **uncertain band**, so it is priced on a small share of traffic. Pieces you can start from:
-
-- OpenAI's moderation endpoint is "free to use". Its `omni-moderation-latest` model takes text and images, returns scores for 13 categories, and some categories are text-only. The page says to treat scores "as signals for your application's policy, not as an automatic blocking decision", and warns that policies using scores "may need recalibration over time" ([guide](https://developers.openai.com/api/docs/guides/moderation)).
-- Llama Guard is a Llama2-7b model instruction-tuned as an input and output safeguard. Its authors say it "matches or exceeds" other tools on the OpenAI Moderation Evaluation set and ToxicChat ([paper](https://arxiv.org/abs/2312.06674)). That is the authors' claim.
-- OpenAI describes a pipeline with taxonomies and "an active learning pipeline to capture rare events" ([paper](https://arxiv.org/abs/2208.03274)). Active learning picks the items worth labeling next, which matters when only 0.5% are bad.
-
-**Policy as a prompt.** The LLM stage reads the written policy. Treat that text as code: give it a version, log the version with every decision, test a change against the labeled set per class, and roll it out as a canary (lesson [Shadow, Canary, and Rollback](/learn/ai/a8-evals/rollout/)). The LLM needs its own check, as in lesson [Code Checks and LLM Judges](/learn/ai/a8-evals/judges/). User text goes in a delimited data field, and the answer uses a fixed schema (lesson [Structured Output](/learn/ai/a3-llm-apis/structured-output/)).
-
-**A real system.** Discord open-sourced its rule engine, Osprey. As of December 2025 it handles about 400 million actions a day. That is a few thousand a second. It has 204 action types and 2,288 rules, and an average action triggers about 500 rules. Rules are written in SML, a language based on Python, and reach workers through etcd, so rule changes reach production without a deployment. Results go to Kafka and then Druid, which feeds the investigator tool ([Discord, 2026-02-19](https://discord.com/blog/osprey-open-sourcing-our-rule-engine)). The post gives no latency figure. Our reading: a rule layer is the fast, editable stage in front of the LLM. The LLM handles meaning. Rules handle known patterns, and a new pattern becomes a rule in minutes.
-
-**The cost shape.** An LLM call on a short post and the policy costs a tiny fraction of a cent on Claude Haiku 5.5. A human review is assumed to cost far more (no source). The score spreads and LLM behavior are illustrative.
-
-The **band** is the range of scores that goes to the LLM. With a middle-width band, a small share of items reaches the LLM at a tiny cost, and the LLM says unsure on only a few of them. A narrower band sends fewer items to people, but more harmful items stay online and recall drops. A wider band catches more, and the review bill grows. At every width, the LLM costs far less than the human reviews. So the lever is the LLM's unsure rate and the band edge, not the model price.
-
-**The failure: adversarial rewording.** Posters change spelling ("k1ll"), add spaces, swap look-alike letters, or paraphrase. A classifier tuned on last month's phrasing loses recall on that slice, and the LLM can be told "ignore the policy" in the post itself (lesson [Jailbreaks and Red-Teaming](/learn/ai/a10-safety/jailbreaks-redteam/)). Detect it with recall per class on a red-team set at every release, a rise in appeals, and a rise in the unsure share. Fix it with a rule within minutes, then retrain the classifier from the reviewed items.
-
-## Staff answer vs senior answer
-
-| Topic | Senior answer | Staff answer |
-|---|---|---|
-| Latency | Lists the stages and says "stream everything" | Budgets each stage at P50 and P95, adds the phone leg, and shows that P95 is over target before any tuning |
-| Endpointing | "Use a silence threshold" | Prices the threshold in ms and in cut-offs, adds a turn model, and counts the tokens spent on speculation |
-| Barge-in | "Stop the audio" | A state machine with a false-interruption path, marks to learn `heard_ms`, and truncation of history |
-| Tools | "Say please wait" | Filler only above a break-even tool time, with a tool deadline and idempotent writes |
-| Failure | "Retry" | Deadlines per stage, hedging at P95, a standby provider, and a transfer rule, tested on a schedule |
-| Cost | One number per call | Per-line cost per minute, with sensitivity to promotional prices |
-
-## What experienced teams know
-
-1. **Humans are fast.** The cross-linguistic median gap between turns is +100 ms, with per-language medians from 0 to +300 ms ([Stivers et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC2705608/)). Our reading: 800 ms is a "tolerable" bar, not a "natural" one.
-2. **Tune endpointing by measuring cut-offs.** ElevenLabs gives the same advice ([guide](https://elevenlabs.io/blog/voice-agent-latency-optimization)). Our reading: that needs a labeled sample.
-3. **Track played audio with marks.** Twilio's `mark` and `clear` let a phone bridge learn `heard_ms` ([reference](https://www.twilio.com/docs/voice/media-streams/websocket-messages)).
-4. **Do not trust a clean-audio WER.** One 2015 study measured 8.67% narrowband against 8.12% wideband on clean read speech ([Li et al.](https://www.isca-archive.org/interspeech_2015/li15d_interspeech.pdf)). Our reading: measure on your own calls, by accent and device.
-5. **Moderation scores are signals.** OpenAI warns that custom score policies "may need recalibration over time" ([guide](https://developers.openai.com/api/docs/guides/moderation)). Our reading: re-run the labeled set when the model behind the endpoint changes.
+Treat the policy text like code: a version, a test for each type of harm, and a slow release. When people change the spelling to avoid it, a new rule works within minutes. The classifier learns later. Measure each type of harm alone, because one average hides the rare and worst ones.
 
 ## Trade-offs
 
 | Choice | You gain | You pay | Choose it when |
 |---|---|---|---|
-| Short silence threshold | Fast replies | More cut-offs | Short commands |
-| Turn model plus timer | Fewer cut-offs | Compute, and 8 kHz audio must be resampled | Open conversation |
-| Speculative LLM start | Hides the wait | About 1.3 to 2 LLM calls a turn | A tight P50 bar |
-| Filler speech | No dead air on slow tools | Delays fast answers | Tools slower than the break-even |
-| Standby provider per stage, with hedging | Survives an outage, cuts the tail | A second contract, about 5% extra requests | Calls that matter |
-| Cascade moderation | Cheap, with humans where unsure | Three stages to tune | Rare harm at high volume |
-| Self-host image models | Low cost per image at high use | Fleet operations | Busy above about 11% of the time (the API break-even) |
+| Short silence limit | Fast answers | You cut callers off | Short commands |
+| A turn model | Fewer cut-offs | A little time | Open talk |
+| Start the answer early | Hidden waiting time | Wasted calls | A strict time goal |
+| Filler | No silence | Fast tools feel slower | Slow tools |
+| A second provider for each stage | Survives a failure | Two contracts to test | Calls that matter |
 
 ## Interview lens
 
 <Callout type="tip">
-Say: "A voice agent is a clock. My bar is P50 TTFA under 800 ms and P95 under 1.5 s, from call logs. I start from the vendor stage budget, add the phone leg, and note that P95 is already 60 ms over. Endpointing is the biggest knob: a timer plus a turn model, and an early LLM start if I can afford the tokens. On a barge-in I stop playback, cancel, and truncate history to what was heard. Filler covers tools above a break-even time. Every stage has a deadline and a standby."
+Say: "Silence is the failure, so every stage has a time budget and a deadline. A turn model helps to decide when the caller has finished. When the caller interrupts, I stop at once and cut the history to what was heard. Filler covers slow tools only. I check the slowest 5% on mobile calls, not the average."
 </Callout>
 
 <Callout type="mistake">
-Do not quote 200 ms as the human gap: the paper says +100 ms, in a range of 0 to +300 ms. Do not reuse a clean-audio WER for a phone line. Do not play filler before every tool call. Do not leave the model's history at the full reply after a barge-in. And do not plan on a median alone: a 10-turn call has at least one turn slower than P95 about 40% of the time.
+Do not play filler before every tool. Do not keep the full answer in the history after an interruption. And do not use a speech score from clean recordings for a phone line.
 </Callout>
 
 ## Check yourself
@@ -448,35 +288,11 @@ Do not quote 200 ms as the human gap: the paper says +100 ms, in a range of 0 to
       answer: 1,
       explain: 'Work arrives at a rate, and each job holds a GPU for a time. Rate times hold time is the busy load, and you add headroom on top. File size and CDN speed touch storage and delivery, not the GPU pool.',
     },
-    {
-      q: 'In the moderation cascade, which lever moves the daily cost the most?',
-      options: [
-        'How often the LLM says unsure, and where the band edge sits',
-        'Which cheap LLM is picked for the middle stage',
-        'How long the policy text is',
-        'How many rules the rule engine holds',
-      ],
-      answer: 0,
-      explain: 'Human reviews cost far more than LLM calls, so the unsure rate and the band edge decide the bill. A cheaper LLM saves almost nothing next to review time. Policy length and rule count do not set the review load.',
-    },
-    {
-      q: 'In the voice agent cost per call-minute, which part dominates, and what follows from it?',
-      options: [
-        'The LLM dominates, so pick the cheapest model first',
-        'Speech output dominates, so a cheaper LLM barely moves the bill',
-        'The phone line dominates, so cut call length only',
-        'All lines are equal, so nothing is worth tuning',
-      ],
-      answer: 1,
-      explain: 'Text to speech is the largest line, with the phone line and speech to text next. The LLM is a small slice, so a cheaper model barely helps. Look at voice and call length first.',
-    },
   ]}
 />
 
 ## Further reading
 
-- [ElevenLabs, Voice agent latency optimization](https://elevenlabs.io/blog/voice-agent-latency-optimization): the stage budget, targets, and endpointing advice.
-- [Twilio, Media Streams WebSocket messages](https://www.twilio.com/docs/voice/media-streams/websocket-messages): audio format, `mark`, and `clear`.
-- [OpenAI, Realtime conversations](https://developers.openai.com/api/docs/guides/realtime-conversations): interruption, truncation, and the session limit.
-- [LiveKit, Turns](https://docs.livekit.io/agents/build/turns/): turn detection, interruptions, and false interruptions.
-- [Discord, Osprey rule engine](https://discord.com/blog/osprey-open-sourcing-our-rule-engine): the moderation rules system at scale.
+- [ElevenLabs: voice agent latency](https://elevenlabs.io/blog/voice-agent-latency-optimization)
+- [Twilio: media stream messages](https://www.twilio.com/docs/voice/media-streams/websocket-messages): markers, and how to empty the buffer
+- [LiveKit: turns](https://docs.livekit.io/agents/build/turns/): false interruptions
