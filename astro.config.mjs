@@ -23,5 +23,10 @@ export default defineConfig({
     '/learn/ai/a15-craft/driving-coding-agents': '/learn/backend/13-building-with-ai/driving-coding-agents/',
   },
   integrations: [react(), expressiveCode(), mdx()],
-  vite: { plugins: [tailwindcss()] },
+  vite: {
+    plugins: [tailwindcss()],
+    // phonon-tts starts its own module worker and WebAssembly file by URL. Pre-bundling breaks those paths.
+    optimizeDeps: { exclude: ['phonon-tts'] },
+    worker: { format: 'es' },
+  },
 });

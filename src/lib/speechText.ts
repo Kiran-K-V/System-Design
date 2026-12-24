@@ -87,12 +87,16 @@ const CUES: [string, string][] = [
   ['figure', 'Diagram on screen.'],
 ];
 
+const HIDDEN = '[aria-hidden="true"], [data-speech-skip], svg, script, style, .sr-only';
+/** Parts of a block whose own text is never spoken. */
+export const NOT_READ = [HIDDEN, 'astro-island', ...CUES.map(([selector]) => selector)].join(', ');
+
 const readable = (el: Element): string => {
   const copy = el.cloneNode(true) as HTMLElement;
   // The wrapper keeps the selectors below working when the block itself is the code or table.
   const box = document.createElement('div');
   box.append(copy);
-  box.querySelectorAll('[aria-hidden="true"], [data-speech-skip], svg, script, style, .sr-only').forEach((n) => n.remove());
+  box.querySelectorAll(HIDDEN).forEach((n) => n.remove());
   // Labels laid out side by side have no space between them in the markup.
   box.querySelectorAll('.flex > span').forEach((n) => n.before(' '));
   for (const [selector, cue] of CUES) {
@@ -128,22 +132,31 @@ const islandSpeech = (el: Element): Speech => {
 };
 
 /** Headings directly above a block belong to it. The first block also introduces the lesson. */
-const leadIn = (block: Element, first: boolean): string[] => {
-  const heads: string[] = [];
+export const leadElements = (block: Element, first: boolean): Element[] => {
+  const heads: Element[] = [];
   for (let n = block.previousElementSibling; n && /^H[2-4]$/.test(n.tagName); n = n.previousElementSibling) {
-    heads.unshift(n.textContent ?? '');
+    heads.unshift(n);
   }
   if (first) {
     const h1 = document.querySelector('.lesson-article h1');
-    heads.unshift(h1?.querySelector('[data-pagefind-meta]')?.textContent ?? '', h1?.nextElementSibling?.textContent ?? '');
+    heads.unshift(...[h1?.querySelector('[data-pagefind-meta]'), h1?.nextElementSibling].filter((el) => !!el));
   }
-  return heads.flatMap(toChunks);
+  return heads;
 };
+
+/** Join short sentences, so the voice has some context. A piece with no end mark is a heading and stays alone. */
+const joinShort = (chunks: string[]): string[] =>
+  chunks.reduce<string[]>((out, c) => {
+    const last = out.at(-1);
+    if (last && /[.!?:]["”’)]*$/.test(last) && last.length + c.length < MAX_CHUNK) out[out.length - 1] = `${last} ${c}`;
+    else out.push(c);
+    return out;
+  }, []);
 
 export function speechFor(block: Element, first: boolean): Speech {
   if (SKIP_SECTION.test(sectionOf(block) ?? '')) return { chunks: [], waits: false };
   const body = block.tagName === 'ASTRO-ISLAND' ? islandSpeech(block) : { chunks: toChunks(readable(block)), waits: false };
-  return { ...body, chunks: [...leadIn(block, first), ...body.chunks] };
+  return { ...body, chunks: joinShort([...leadElements(block, first).flatMap((el) => toChunks(el.textContent ?? '')), ...body.chunks]) };
 }
 
 /* ---- Voice choice ---- */

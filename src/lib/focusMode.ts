@@ -110,9 +110,9 @@ export const enterFocus = () => {
 export const lockFocus = (on: boolean) => {
   locked = on;
 };
-export const followBlock = (el: HTMLElement) => {
+export const followBlock = (el: HTMLElement, scroll = true) => {
   setActive(el);
-  scrollToBlock(el, 'auto');
+  if (scroll) scrollToBlock(el, 'auto');
 };
 
 const move = (step: 1 | -1) => {
