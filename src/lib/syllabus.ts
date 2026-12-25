@@ -343,9 +343,12 @@ export function buildSyllabus(
 /** Fails the build when a lesson file is not in the outline, or requires a missing or later lesson. */
 export function checkSyllabus(flat: SyllabusLesson[], written: { id: string; requires: string[] }[]) {
   const byId = new Map(flat.map((l) => [l.id, l]));
-  for (const list of Object.values(lists).flat()) {
+  for (const [track, list] of Object.entries(lists).flatMap(([t, all]) => all.map((l) => [t, l] as const))) {
     if (new Set(list.ids).size !== list.ids.length) throw new Error(`List "${list.slug}" has a duplicate lesson`);
-    for (const id of list.ids) if (!byId.get(id)?.written) throw new Error(`List "${list.slug}" has unknown lesson "${id}"`);
+    for (const id of list.ids) {
+      const l = byId.get(id);
+      if (!l?.written || l.track !== track) throw new Error(`List "${list.slug}" of track "${track}" has unknown lesson "${id}"`);
+    }
   }
   for (const w of written) {
     const self = byId.get(w.id);
