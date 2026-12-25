@@ -1,6 +1,16 @@
 // Single source of truth for lesson order and titles.
 // A lesson id is "<module.slug>/<lesson.slug>" (or "<lesson.folder>/<lesson.slug>") and matches the MDX path under src/content/lessons.
 
+import { coreIds, lists } from './lists';
+
+/** Core comes from the core list in lists.ts. Unset means a normal lesson. */
+export type Priority = 'core' | 'reference';
+
+export const priorityInfo: Record<Priority, { label: string }> = {
+  core: { label: 'Core lesson' },
+  reference: { label: 'Read when you need it' },
+};
+
 export interface LessonOutline {
   slug: string;
   title: string;
@@ -8,6 +18,8 @@ export interface LessonOutline {
   folder?: string;
   /** Ids of lessons in the other track that this lesson builds on. Not filled in Phase 0. */
   crossRequires?: string[];
+  /** Read only when a project needs it. Shows a bookmark. */
+  reference?: true;
 }
 
 export interface ModuleOutline {
@@ -118,13 +130,13 @@ export const syllabus: ModuleOutline[] = [
     lessons: [
       { slug: 'postgresql', title: 'PostgreSQL' },
       { slug: 'redis', title: 'Redis' },
-      { slug: 'cassandra', title: 'Cassandra' },
-      { slug: 'dynamodb', title: 'DynamoDB' },
-      { slug: 'elasticsearch', title: 'Elasticsearch' },
+      { slug: 'cassandra', title: 'Cassandra', reference: true },
+      { slug: 'dynamodb', title: 'DynamoDB', reference: true },
+      { slug: 'elasticsearch', title: 'Elasticsearch', reference: true },
       { slug: 'kafka', title: 'Kafka' },
-      { slug: 'flink', title: 'Flink' },
-      { slug: 'zookeeper', title: 'ZooKeeper / etcd' },
-      { slug: 'temporal', title: 'Temporal' },
+      { slug: 'flink', title: 'Flink', reference: true },
+      { slug: 'zookeeper', title: 'ZooKeeper / etcd', reference: true },
+      { slug: 'temporal', title: 'Temporal', reference: true },
       { slug: 'api-gateway', title: 'API Gateway' },
       { slug: 'blob-storage', title: 'Blob Storage and Large Files' },
     ],
@@ -145,10 +157,10 @@ export const syllabus: ModuleOutline[] = [
     slug: '10-advanced',
     title: 'Advanced Topics',
     lessons: [
-      { slug: 'proximity-search', title: 'Proximity Search' },
-      { slug: 'time-series', title: 'Time Series Databases' },
+      { slug: 'proximity-search', title: 'Proximity Search', reference: true },
+      { slug: 'time-series', title: 'Time Series Databases', reference: true },
       { slug: 'big-data-structures', title: 'Big-data Structures' },
-      { slug: 'vector-databases', title: 'Vector Databases' },
+      { slug: 'vector-databases', title: 'Vector Databases', reference: true },
       { slug: 'ids-and-time', title: 'Distributed IDs and Time' },
     ],
   },
@@ -158,7 +170,7 @@ export const syllabus: ModuleOutline[] = [
     slug: '14-data-patterns',
     title: 'Data Patterns at Scale',
     lessons: [
-      { slug: 'event-sourcing-cqrs', title: 'Event Sourcing and CQRS' },
+      { slug: 'event-sourcing-cqrs', title: 'Event Sourcing and CQRS', reference: true },
       { slug: 'analytics-storage', title: 'Analytics Storage: OLAP and Columnar Stores' },
       { slug: 'batch-processing', title: 'Batch Processing' },
     ],
@@ -169,7 +181,7 @@ export const syllabus: ModuleOutline[] = [
     lessons: [
       { slug: 'monolith-to-services', title: 'Monolith, Modular Monolith, Microservices' },
       { slug: 'data-ownership', title: 'Data Ownership Across Services' },
-      { slug: 'service-mesh', title: 'Service Discovery and Service Mesh' },
+      { slug: 'service-mesh', title: 'Service Discovery and Service Mesh', reference: true },
     ],
   },
   {
@@ -274,6 +286,7 @@ export interface SyllabusLesson {
   index: number;
   written: boolean;
   crossRequires: string[];
+  priority?: Priority;
 }
 
 export interface SyllabusModule {
@@ -317,6 +330,7 @@ export function buildSyllabus(
           index: offset + flat.length,
           written: written.some((w) => w.id === id),
           crossRequires: l.crossRequires ?? [],
+          priority: coreIds.has(id) ? 'core' : l.reference && 'reference',
         };
         flat.push(lesson);
         return lesson;
@@ -329,6 +343,10 @@ export function buildSyllabus(
 /** Fails the build when a lesson file is not in the outline, or requires a missing or later lesson. */
 export function checkSyllabus(flat: SyllabusLesson[], written: { id: string; requires: string[] }[]) {
   const byId = new Map(flat.map((l) => [l.id, l]));
+  for (const list of Object.values(lists).flat()) {
+    if (new Set(list.ids).size !== list.ids.length) throw new Error(`List "${list.slug}" has a duplicate lesson`);
+    for (const id of list.ids) if (!byId.get(id)?.written) throw new Error(`List "${list.slug}" has unknown lesson "${id}"`);
+  }
   for (const w of written) {
     const self = byId.get(w.id);
     if (!self) throw new Error(`Lesson "${w.id}" is not in src/lib/syllabus.ts or src/lib/ai-syllabus.ts`);
