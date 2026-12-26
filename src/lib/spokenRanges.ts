@@ -2,7 +2,7 @@
  * Where on the page each spoken piece is, so the voice can mark it.
  * Spoken text is not the page text ("p99" becomes "P 99"), so the pieces are matched to the page word by word, in order.
  */
-import { NOT_READ, leadElements } from './speechText';
+import { NOT_READ, leadElements, numberWord } from './speechText';
 
 interface Word {
   text: string;
@@ -41,7 +41,7 @@ export function rangesFor(block: Element, first: boolean, pieces: string[]): (Ra
     let end: Word | undefined;
     let hits = 0;
     for (const [text] of spoken) {
-      const i = page.slice(at, at + LOOKAHEAD).findIndex((w) => w.text === text);
+      const i = page.slice(at, at + LOOKAHEAD).findIndex((w) => w.text === text || numberWord(w.text) === text);
       if (i < 0) continue;
       end = page[at + i];
       start ??= end;

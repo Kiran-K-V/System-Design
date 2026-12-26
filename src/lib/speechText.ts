@@ -18,6 +18,16 @@ const SKIP_SECTION = /^(further reading|sources)$/i;
 /** Chrome cuts off long utterances from its network voices, so no chunk is longer than this. */
 const MAX_CHUNK = 200;
 
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
+/** "1" to "one", up to 12. Anything else comes back as it is. */
+export const numberWord = (text: string) => (/^\d{1,2}$/.test(text) && NUMBER_WORDS[Number(text)]) || text;
+
+/**
+ * A small whole number at the end of a phrase. The natural voice can read the full stop after a digit: "server 1." became "server one dot".
+ * Prices, decimals, versions and dates such as "May 5, 2025" do not match.
+ */
+const CLOSING_NUMBER = /(?<=^|[\s("“])(\d|1[0-2])(?=[)"”]*(?:$|[.!?:;](?:\s|$)|,\s(?!\d{4}\b)))/g;
+
 /** Written form to spoken form. Order matters: units and signs next to digits come first. */
 const SPOKEN: [RegExp, string][] = [
   [/(\d)\s*–\s*(?=\d)/g, '$1 to '],
@@ -49,7 +59,8 @@ const SPOKEN: [RegExp, string][] = [
 export const toSpoken = (text: string) =>
   SPOKEN.reduce((t, [from, to]) => t.replace(from, to), text)
     .replace(/\s+/g, ' ')
-    .trim();
+    .trim()
+    .replace(CLOSING_NUMBER, numberWord);
 
 const splitSentences = (text: string): string[] =>
   'Segmenter' in Intl
