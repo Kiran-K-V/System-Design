@@ -490,7 +490,7 @@ addEventListener('online', paintVoices);
 addEventListener('offline', paintVoices);
 const SKIP_KEYS: Record<string, number> = { ArrowLeft: -SKIP, ArrowUp: -SKIP, ArrowRight: SKIP, ArrowDown: SKIP };
 /** Things that use Space themselves. */
-const SPACE_OWNERS = 'button, a[href], input, textarea, select, summary, [contenteditable], [role="button"], [tabindex]:not([tabindex="-1"]), dialog[open], astro-island';
+const SPACE_OWNERS = 'video, button, a[href], input, textarea, select, summary, [contenteditable], [role="button"], [tabindex]:not([tabindex="-1"]), dialog[open], astro-island';
 // A mouse click leaves focus on a toolbar control. Space must still mean play or pause there, as in a video player.
 let pointed = false;
 addEventListener('pointerdown', () => (pointed = true), true);
